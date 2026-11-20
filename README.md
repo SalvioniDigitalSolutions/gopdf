@@ -132,8 +132,10 @@ go get github.com/SalvioniDigitalSolutions/gopdf
   routinely two different faces — drawn with each other's metrics, a
   heading comes out as one blot of ink
 - **Page rendering**: `RenderPage` draws a page to an image — paths,
-  fills, strokes with caps, joins and dashes, clips, colour spaces, axial
-  and radial shadings, mesh shadings, tiling and shading patterns, soft
+  fills, strokes with caps, joins and dashes, clips, colour spaces, axial,
+  radial and function-based shadings, mesh shadings, tiling and shading
+  patterns, spot colours through the functions that define them —
+  PostScript calculator programs included — soft
   masks, all fifteen blend modes, raster images, annotation appearances,
   and **text**, set from
   the outlines the document's own fonts carry. Layers the document
@@ -747,10 +749,12 @@ Stated plainly, because they matter when choosing a library:
 
 ## Roadmap
 
-Nothing outstanding from the original plan. Candidates, in no order:
-PAdES timestamps, public-key (certificate) security handlers, JPEG 2000
-decoding, linearization, and reflow that carries a paragraph onto the
-next page.
+**[docs/CONFORMANCE.md](docs/CONFORMANCE.md)** tables what of ISO 32000
+is read, written and drawn, clause by clause, and the order the rest is
+being added in. Next in that order: JPEG 2000 decoding, embedded Type 1
+font programs, Type 3 glyphs when drawing, the predefined CJK character
+maps and vertical writing. Outside the standard, and still wanted:
+reflow that carries a paragraph onto the next page.
 
 ## License
 
