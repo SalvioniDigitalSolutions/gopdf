@@ -40,7 +40,9 @@ jobs:
       # embed. Both are skipped when absent rather than failing, so
       # installing them is the difference between the suite running and
       # the suite quietly stepping over its most interesting parts.
-      - name: Install Poppler and a font
+      # OpenJPEG is the other independent implementation: the JPEG 2000
+      # decoder is compared with it stream by stream.
+      - name: Install Poppler, OpenJPEG and a font
         if: matrix.os == 'ubuntu-latest'
         # A package mirror that stops answering hangs the job until the
         # whole workflow times out, which has happened. Bound it, and try
@@ -49,7 +51,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if sudo apt-get update && sudo apt-get install -y \
-                --no-install-recommends poppler-utils fonts-dejavu-core; then
+                --no-install-recommends poppler-utils libopenjp2-tools fonts-dejavu-core; then
               exit 0
             fi
             echo "apt attempt $attempt failed; retrying"

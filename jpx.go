@@ -1,0 +1,746 @@
+package gopdf
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+// JPEG 2000 (ISO/IEC 15444-1), which a PDF carries under JPXDecode.
+//
+// The format is three things stacked. Outermost is a file of boxes that
+// says what the colours mean; inside it a codestream of marker segments
+// that says how the picture was cut up — into tiles, each tile's
+// components into resolutions by a wavelet transform, each resolution's
+// sub-bands into small code-blocks; and innermost the code-blocks
+// themselves, each one a run of bit-planes coded by the same arithmetic
+// coder JBIG2 uses. Between the last two sits the packet: one layer's
+// worth of one precinct of one resolution of one component, with a
+// header saying which code-blocks have something in it and how much.
+//
+// This file reads the boxes and the markers and the packets. The
+// bit-planes are decoded in jpx_t1.go and the wavelet is undone in
+// jpx_dwt.go.
+
+var errJPX = errors.New("gopdf: malformed JPEG 2000 stream")
+
+// jpxUnsupported names a feature of the standard that is met and not
+// decoded, so a caller is told what stood in the way.
+func jpxUnsupported(what string) error {
+	return fmt.Errorf("gopdf: JPEG 2000 stream uses %s, which is not decoded", what)
+}
+
+// jpxImage is a decoded picture: one plane of samples per component, all
+// brought to the picture's own size, and what the file said the
+// components mean.
+type jpxImage struct {
+	width, height int
+	depth         []int
+	signed        []bool
+	planes        [][]int32
+
+	// From the boxes around the codestream, when there are any.
+	enumCS    int // 16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK; 0 unsaid
+	alpha     int // the component that is opacity, or -1
+	palette   [][]int32
+	palDepth  []int
+	palMapped []int // for each output channel, the palette column, or -1
+}
+
+type jpxComp struct {
+	depth  int
+	signed bool
+	dx, dy int
+}
+
+// jpxCoding is how one component of one tile was coded.
+type jpxCoding struct {
+	levels     int
+	cbw, cbh   int // code-block size, as exponents
+	style      int
+	reversible bool
+	ppx, ppy   []int // precinct size per resolution, as exponents
+}
+
+// jpxQuant is the quantization of one component of one tile.
+type jpxQuant struct {
+	style int // 0 none, 1 derived from the first, 2 given for each
+	guard int
+	exp   []int
+	mant  []int
+}
+
+// jpxParams is what a tile inherits from the main header and may
+// replace in its own.
+type jpxParams struct {
+	prog, layers, mct int
+	sop, eph          bool
+	cod               []jpxCoding
+	qcd               []jpxQuant
+	roi               []int // per component, how far a region of interest is shifted up
+	poc               []jpxProgression
+}
+
+// jpxProgression is one stretch of a tile's packets: an order, and the
+// resolutions, components and layers it runs over. A tile ordinarily
+// has one that covers everything; a stream may give several, each
+// taking up where the ones before left off.
+type jpxProgression struct {
+	prog         int
+	res0, res1   int
+	comp0, comp1 int
+	layers       int
+}
+
+func (p jpxParams) clone() jpxParams {
+	out := p
+	out.cod = append([]jpxCoding(nil), p.cod...)
+	out.qcd = append([]jpxQuant(nil), p.qcd...)
+	out.roi = append([]int(nil), p.roi...)
+	out.poc = append([]jpxProgression(nil), p.poc...)
+	return out
+}
+
+type jpxDecoder struct {
+	xsiz, ysiz, xo, yo int
+	xt, yt, xto, yto   int
+	comps              []jpxComp
+	main               jpxParams
+	haveCOD, haveQCD   bool
+	tilesX, tilesY     int
+	tiles              map[int]*jpxTile
+	budget             int // code-blocks and precincts still allowed
+	// ppm holds packet headers the main header carries on behalf of the
+	// tile-parts, one length-prefixed run for each in the order they come.
+	ppm     map[int][]byte
+	ppmData []byte
+	// onPacket, where set, is told where each packet's header and body
+	// lay in its tile's bytes. Only tests set it.
+	onPacket func(tile, head, body, end int)
+}
+
+// The limits a stream is held to. Everything it declares is a number
+// somebody else chose, and each of these is something that would
+// otherwise be allocated or looped over on its say-so.
+//
+// The cap on samples is the cap every other stream in a document is
+// decoded under: a picture stored as plain samples could not be larger
+// than this either.
+const (
+	jpxMaxDim     = 1 << 16
+	jpxMaxSamples = maxDecodedStream
+	jpxMaxComps   = 32
+	jpxMaxParts   = 1 << 23 // precincts and code-blocks, all tiles together
+)
+
+// decodeJPX decodes a JPEG 2000 picture, bare or wrapped in its file
+// format.
+func decodeJPX(data []byte) (*jpxImage, error) {
+	img := &jpxImage{alpha: -1}
+	cs, err := jpxCodestream(data, img)
+	if err != nil {
+		return nil, err
+	}
+	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxParts}
+	if err := d.parse(cs); err != nil {
+		return nil, err
+	}
+	return d.decode(img)
+}
+
+// --- the file of boxes ---
+
+// jpxCodestream finds the codestream, reading what the boxes around it
+// say about colour on the way.
+func jpxCodestream(data []byte, img *jpxImage) ([]byte, error) {
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0x4F {
+		return data, nil
+	}
+	if len(data) < 12 || string(data[4:8]) != "jP  " {
+		// Neither shape. A stream with something ahead of its start
+		// marker is still read from that marker on.
+		if i := bytes.Index(data, []byte{0xFF, 0x4F, 0xFF, 0x51}); i >= 0 {
+			return data[i:], nil
+		}
+		return nil, errJPX
+	}
+	var cs []byte
+	err := jpxBoxes(data, func(kind string, body []byte) error {
+		switch kind {
+		case "jp2h":
+			return jpxBoxes(body, func(kind string, b []byte) error {
+				jpxHeaderBox(kind, b, img)
+				return nil
+			})
+		case "jp2c":
+			if cs == nil {
+				cs = body
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if cs == nil {
+		return nil, errJPX
+	}
+	return cs, nil
+}
+
+// jpxBoxes walks a sequence of boxes.
+func jpxBoxes(data []byte, visit func(kind string, body []byte) error) error {
+	for pos := 0; pos+8 <= len(data); {
+		size := int(binary.BigEndian.Uint32(data[pos:]))
+		kind := string(data[pos+4 : pos+8])
+		head := 8
+		switch size {
+		case 0:
+			size = len(data) - pos // the last box runs to the end
+		case 1:
+			if pos+16 > len(data) {
+				return errJPX
+			}
+			long := binary.BigEndian.Uint64(data[pos+8:])
+			if long > uint64(len(data)-pos) {
+				return errJPX
+			}
+			size, head = int(long), 16
+		}
+		if size < head || pos+size > len(data) {
+			return errJPX
+		}
+		if err := visit(kind, data[pos+head:pos+size]); err != nil {
+			return err
+		}
+		pos += size
+	}
+	return nil
+}
+
+// jpxHeaderBox reads one box of the header: the colour space, a palette
+// and how it is mapped, which channel is opacity.
+func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
+	switch kind {
+	case "colr":
+		// Only the first colour specification counts, and only an
+		// enumerated one says anything this reads.
+		if len(b) >= 7 && b[0] == 1 && img.enumCS == 0 {
+			img.enumCS = int(binary.BigEndian.Uint32(b[3:]))
+		}
+	case "pclr":
+		if len(b) < 3 {
+			return
+		}
+		entries, cols := int(binary.BigEndian.Uint16(b)), int(b[2])
+		if entries == 0 || entries > 1024 || cols == 0 || len(b) < 3+cols {
+			return
+		}
+		depths := make([]int, cols)
+		for i := range depths {
+			depths[i] = int(b[3+i]&0x7F) + 1
+		}
+		pos := 3 + cols
+		pal := make([][]int32, cols)
+		for i := range pal {
+			pal[i] = make([]int32, entries)
+		}
+		for e := 0; e < entries; e++ {
+			for c := 0; c < cols; c++ {
+				n := (depths[c] + 7) / 8
+				if pos+n > len(b) {
+					return
+				}
+				v := int32(0)
+				for k := 0; k < n; k++ {
+					v = v<<8 | int32(b[pos+k])
+				}
+				pal[c][e] = v
+				pos += n
+			}
+		}
+		img.palette, img.palDepth = pal, depths
+	case "cmap":
+		for pos := 0; pos+4 <= len(b); pos += 4 {
+			col := -1
+			if b[pos+2] == 1 {
+				col = int(b[pos+3])
+			}
+			img.palMapped = append(img.palMapped, col)
+		}
+	case "cdef":
+		if len(b) < 2 {
+			return
+		}
+		n := int(binary.BigEndian.Uint16(b))
+		for i := 0; i < n && 2+6*i+6 <= len(b); i++ {
+			e := b[2+6*i:]
+			ch, typ := int(binary.BigEndian.Uint16(e)), int(binary.BigEndian.Uint16(e[2:]))
+			if typ == 1 || typ == 2 {
+				img.alpha = ch
+			}
+		}
+	}
+}
+
+// --- the codestream's markers ---
+
+const (
+	jpxSOC = 0xFF4F
+	jpxSIZ = 0xFF51
+	jpxCOD = 0xFF52
+	jpxCOC = 0xFF53
+	jpxQCD = 0xFF5C
+	jpxQCC = 0xFF5D
+	jpxRGN = 0xFF5E
+	jpxPOC = 0xFF5F
+	jpxPPM = 0xFF60
+	jpxPPT = 0xFF61
+	jpxSOT = 0xFF90
+	jpxSOP = 0xFF91
+	jpxEPH = 0xFF92
+	jpxSOD = 0xFF93
+	jpxEOC = 0xFFD9
+)
+
+// parse reads the main header and gathers each tile's parts.
+func (d *jpxDecoder) parse(cs []byte) error {
+	if len(cs) < 4 || binary.BigEndian.Uint16(cs) != jpxSOC {
+		return errJPX
+	}
+	pos := 2
+	// The main header: every segment up to the first tile-part.
+	var segs []jpxSegment
+	for {
+		marker, body, next, err := jpxNextSegment(cs, pos)
+		if err != nil {
+			return err
+		}
+		if marker == jpxSOT {
+			break
+		}
+		if marker == jpxSOD || marker == jpxEOC {
+			return errJPX
+		}
+		segs = append(segs, jpxSegment{marker, body})
+		pos = next
+	}
+	if len(segs) == 0 || segs[0].marker != jpxSIZ {
+		return errJPX
+	}
+	if err := d.readSIZ(segs[0].body); err != nil {
+		return err
+	}
+	if err := d.applyHeader(&d.main, segs[1:], true); err != nil {
+		return err
+	}
+	if !d.haveCOD || !d.haveQCD {
+		return errJPX
+	}
+	d.ppmData = jpxJoinPacked(d.ppm)
+
+	// The tile-parts.
+	for pos+12 <= len(cs) {
+		if binary.BigEndian.Uint16(cs[pos:]) != jpxSOT {
+			break // the end of the codestream, or something after it
+		}
+		if binary.BigEndian.Uint16(cs[pos+2:]) != 10 {
+			return errJPX
+		}
+		index := int(binary.BigEndian.Uint16(cs[pos+4:]))
+		length := int(binary.BigEndian.Uint32(cs[pos+6:]))
+		end := pos + length
+		if length == 0 {
+			// The last tile-part may leave its length unsaid and run to
+			// the end of the codestream.
+			end = len(cs)
+			if end >= 2 && binary.BigEndian.Uint16(cs[end-2:]) == jpxEOC {
+				end -= 2
+			}
+		}
+		if index >= d.tilesX*d.tilesY || end > len(cs) || end < pos+14 {
+			// A part that claims more than there is: take what there is.
+			if index >= d.tilesX*d.tilesY || end < pos+14 {
+				return errJPX
+			}
+			end = len(cs)
+		}
+		t := d.tiles[index]
+		first := t == nil
+		if first {
+			t = &jpxTile{index: index, params: d.main.clone()}
+			d.tiles[index] = t
+		}
+		p := pos + 12
+		var tsegs []jpxSegment
+		for {
+			marker, body, next, err := jpxNextSegment(cs[:end], p)
+			if err != nil {
+				return err
+			}
+			if marker == jpxSOD {
+				p += 2
+				break
+			}
+			if marker == jpxSOT || marker == jpxEOC {
+				return errJPX
+			}
+			tsegs = append(tsegs, jpxSegment{marker, body})
+			p = next
+		}
+		if err := d.applyHeader(&t.params, tsegs, false); err != nil {
+			return err
+		}
+		// Packet headers kept apart from their packets: in this
+		// tile-part's own header, or in the main header on its behalf.
+		ppt := map[int][]byte{}
+		for _, s := range tsegs {
+			if s.marker == jpxPPT && len(s.body) >= 1 {
+				ppt[int(s.body[0])] = s.body[1:]
+			}
+		}
+		if len(ppt) > 0 {
+			t.packed = true
+			t.headers = append(t.headers, jpxJoinPacked(ppt)...)
+		} else if d.ppm != nil {
+			if len(d.ppmData) < 4 {
+				return errJPX
+			}
+			n := int(binary.BigEndian.Uint32(d.ppmData))
+			if n > len(d.ppmData)-4 {
+				return errJPX
+			}
+			t.packed = true
+			t.headers = append(t.headers, d.ppmData[4:4+n]...)
+			d.ppmData = d.ppmData[4+n:]
+		}
+		t.data = append(t.data, cs[p:end]...)
+		pos = end
+	}
+	if len(d.tiles) == 0 {
+		return errJPX
+	}
+	return nil
+}
+
+type jpxSegment struct {
+	marker int
+	body   []byte
+}
+
+// jpxJoinPacked puts numbered pieces of packed packet headers back in
+// order and end to end.
+func jpxJoinPacked(parts map[int][]byte) []byte {
+	if len(parts) == 0 {
+		return nil
+	}
+	var out []byte
+	for i := 0; i < 256; i++ {
+		out = append(out, parts[i]...)
+	}
+	return out
+}
+
+// jpxNextSegment reads the marker at pos and, where it has one, its
+// segment. Start-of-data and the like carry none.
+func jpxNextSegment(cs []byte, pos int) (marker int, body []byte, next int, err error) {
+	if pos+2 > len(cs) {
+		return 0, nil, 0, errJPX
+	}
+	marker = int(binary.BigEndian.Uint16(cs[pos:]))
+	if marker < 0xFF00 {
+		return 0, nil, 0, errJPX
+	}
+	switch {
+	case marker == jpxSOD, marker == jpxEOC, marker == jpxSOC, marker == jpxEPH,
+		marker >= 0xFF30 && marker <= 0xFF3F:
+		return marker, nil, pos + 2, nil
+	}
+	if pos+4 > len(cs) {
+		return 0, nil, 0, errJPX
+	}
+	n := int(binary.BigEndian.Uint16(cs[pos+2:]))
+	if n < 2 || pos+2+n > len(cs) {
+		return 0, nil, 0, errJPX
+	}
+	return marker, cs[pos+4 : pos+2+n], pos + 2 + n, nil
+}
+
+// readSIZ reads the picture's size, its tiling and its components.
+func (d *jpxDecoder) readSIZ(b []byte) error {
+	if len(b) < 36 {
+		return errJPX
+	}
+	u := func(i int) int { return int(binary.BigEndian.Uint32(b[i:])) }
+	d.xsiz, d.ysiz, d.xo, d.yo = u(2), u(6), u(10), u(14)
+	d.xt, d.yt, d.xto, d.yto = u(18), u(22), u(26), u(30)
+	n := int(binary.BigEndian.Uint16(b[34:]))
+	if n < 1 || n > jpxMaxComps || len(b) < 36+3*n {
+		return errJPX
+	}
+	w, h := d.xsiz-d.xo, d.ysiz-d.yo
+	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim || w*h*n > jpxMaxSamples {
+		return errJPX
+	}
+	if d.xt <= 0 || d.yt <= 0 || d.xto > d.xo || d.yto > d.yo ||
+		d.xto+d.xt <= d.xo || d.yto+d.yt <= d.yo {
+		return errJPX
+	}
+	for i := 0; i < n; i++ {
+		c := jpxComp{
+			depth:  int(b[36+3*i]&0x7F) + 1,
+			signed: b[36+3*i]&0x80 != 0,
+			dx:     int(b[37+3*i]),
+			dy:     int(b[38+3*i]),
+		}
+		if c.depth > 24 || c.dx < 1 || c.dy < 1 {
+			return errJPX
+		}
+		d.comps = append(d.comps, c)
+	}
+	d.tilesX = jpxCeilDiv(d.xsiz-d.xto, d.xt)
+	d.tilesY = jpxCeilDiv(d.ysiz-d.yto, d.yt)
+	if d.tilesX*d.tilesY > 65535 {
+		return errJPX
+	}
+	d.main.cod = make([]jpxCoding, n)
+	d.main.qcd = make([]jpxQuant, n)
+	d.main.roi = make([]int, n)
+	return nil
+}
+
+// applyHeader takes a header's segments into a set of parameters. The
+// segment for all components is applied before the ones for single
+// components, whichever came first, since that is what they mean.
+func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) error {
+	var poc []jpxProgression
+	for _, s := range segs {
+		switch s.marker {
+		case jpxCOD:
+			if err := d.readCOD(p, s.body); err != nil {
+				return err
+			}
+			if main {
+				d.haveCOD = true
+			}
+		case jpxQCD:
+			q, err := jpxReadQuant(s.body)
+			if err != nil {
+				return err
+			}
+			for i := range p.qcd {
+				p.qcd[i] = q
+			}
+			if main {
+				d.haveQCD = true
+			}
+		case jpxPOC:
+			more, err := d.readPOC(s.body)
+			if err != nil {
+				return err
+			}
+			poc = append(poc, more...)
+		case jpxPPM:
+			if !main || len(s.body) < 1 {
+				return errJPX
+			}
+			if d.ppm == nil {
+				d.ppm = map[int][]byte{}
+			}
+			d.ppm[int(s.body[0])] = s.body[1:]
+		case jpxRGN:
+			// A region of interest is coded by shifting its coefficients
+			// up past every other; the segment says by how many planes.
+			c, rest, ok := d.compIndex(s.body)
+			if !ok || len(rest) < 2 || rest[0] != 0 || rest[1] > 37 {
+				return errJPX
+			}
+			p.roi[c] = int(rest[1])
+		}
+	}
+	if poc != nil {
+		p.poc = poc
+	}
+	for _, s := range segs {
+		switch s.marker {
+		case jpxCOC:
+			c, rest, ok := d.compIndex(s.body)
+			if !ok || len(rest) < 1 {
+				return errJPX
+			}
+			cod, err := jpxReadCoding(rest[1:], rest[0]&1 != 0)
+			if err != nil {
+				return err
+			}
+			p.cod[c] = cod
+		case jpxQCC:
+			c, rest, ok := d.compIndex(s.body)
+			if !ok {
+				return errJPX
+			}
+			q, err := jpxReadQuant(rest)
+			if err != nil {
+				return err
+			}
+			p.qcd[c] = q
+		}
+	}
+	return nil
+}
+
+// compIndex reads the component a segment is for: one byte where there
+// are few components, two where there are many.
+func (d *jpxDecoder) compIndex(b []byte) (int, []byte, bool) {
+	c, n := 0, 1
+	if len(d.comps) > 256 {
+		n = 2
+	}
+	if len(b) < n {
+		return 0, nil, false
+	}
+	for i := 0; i < n; i++ {
+		c = c<<8 | int(b[i])
+	}
+	if c >= len(d.comps) {
+		return 0, nil, false
+	}
+	return c, b[n:], true
+}
+
+// readPOC reads the stretches a stream divides its packets into.
+func (d *jpxDecoder) readPOC(b []byte) ([]jpxProgression, error) {
+	wide := 1
+	if len(d.comps) > 256 {
+		wide = 2
+	}
+	size := 5 + 2*wide
+	if len(b) == 0 || len(b)%size != 0 {
+		return nil, errJPX
+	}
+	comp := func(b []byte) int {
+		if wide == 2 {
+			return int(binary.BigEndian.Uint16(b))
+		}
+		return int(b[0])
+	}
+	var out []jpxProgression
+	for ; len(b) >= size; b = b[size:] {
+		e := jpxProgression{
+			res0:   int(b[0]),
+			comp0:  comp(b[1:]),
+			layers: int(binary.BigEndian.Uint16(b[1+wide:])),
+			res1:   int(b[3+wide]),
+			comp1:  comp(b[4+wide:]),
+			prog:   int(b[4+2*wide]),
+		}
+		if e.comp1 == 0 {
+			e.comp1 = 256 // one byte cannot say 256, so nought does
+		}
+		if e.prog > 4 {
+			return nil, errJPX
+		}
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+func (d *jpxDecoder) readCOD(p *jpxParams, b []byte) error {
+	if len(b) < 10 {
+		return errJPX
+	}
+	scod := b[0]
+	p.sop, p.eph = scod&2 != 0, scod&4 != 0
+	p.prog = int(b[1])
+	p.layers = int(binary.BigEndian.Uint16(b[2:]))
+	p.mct = int(b[4])
+	if p.prog > 4 || p.layers < 1 {
+		return errJPX
+	}
+	cod, err := jpxReadCoding(b[5:], scod&1 != 0)
+	if err != nil {
+		return err
+	}
+	for i := range p.cod {
+		p.cod[i] = cod
+	}
+	return nil
+}
+
+// jpxReadCoding reads the part a COD and a COC have in common.
+func jpxReadCoding(b []byte, precincts bool) (jpxCoding, error) {
+	var c jpxCoding
+	if len(b) < 5 {
+		return c, errJPX
+	}
+	c.levels = int(b[0])
+	c.cbw, c.cbh = int(b[1]&0xF)+2, int(b[2]&0xF)+2
+	c.style = int(b[3])
+	c.reversible = b[4] == 1
+	if c.levels > 32 || c.cbw > 10 || c.cbh > 10 || c.cbw+c.cbh > 12 || b[4] > 1 {
+		return c, errJPX
+	}
+	c.ppx = make([]int, c.levels+1)
+	c.ppy = make([]int, c.levels+1)
+	for r := range c.ppx {
+		c.ppx[r], c.ppy[r] = 15, 15
+		if precincts {
+			if len(b) < 6+r {
+				return c, errJPX
+			}
+			c.ppx[r], c.ppy[r] = int(b[5+r]&0xF), int(b[5+r]>>4)
+			// Above the lowest resolution a precinct is halved to find
+			// its part of each sub-band, so it cannot be one sample.
+			if r > 0 && (c.ppx[r] == 0 || c.ppy[r] == 0) {
+				return c, errJPX
+			}
+		}
+	}
+	return c, nil
+}
+
+func jpxReadQuant(b []byte) (jpxQuant, error) {
+	var q jpxQuant
+	if len(b) < 1 {
+		return q, errJPX
+	}
+	q.style, q.guard = int(b[0]&0x1F), int(b[0]>>5)
+	b = b[1:]
+	switch q.style {
+	case 0:
+		for _, v := range b {
+			q.exp = append(q.exp, int(v>>3))
+			q.mant = append(q.mant, 0)
+		}
+	case 1, 2:
+		for i := 0; i+2 <= len(b); i += 2 {
+			v := int(binary.BigEndian.Uint16(b[i:]))
+			q.exp = append(q.exp, v>>11)
+			q.mant = append(q.mant, v&0x7FF)
+		}
+	default:
+		return q, errJPX
+	}
+	if len(q.exp) == 0 {
+		return q, errJPX
+	}
+	return q, nil
+}
+
+// --- arithmetic on the reference grid ---
+
+func jpxCeilDiv(a, b int) int { return (a + b - 1) / b }
+
+// jpxCeilPow2 and jpxFloorPow2 divide by a power of two, rounding up and
+// down, for numerators of either sign.
+func jpxCeilPow2(a int, n uint) int  { return (a + (1 << n) - 1) >> n }
+func jpxFloorPow2(a int, n uint) int { return a >> n }
+
+func jpxFloorLog2(n int) int {
+	l := 0
+	for n > 1 {
+		n >>= 1
+		l++
+	}
+	return l
+}

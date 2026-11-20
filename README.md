@@ -627,7 +627,7 @@ go run ./examples/redact -in case.pdf -list -text "Ada Lovelace"
 Coordinates are in points (1/72 inch) with the origin at the **top-left**
 of the page; `Mm`, `Cm` and `Inch` convert other units.
 
-- **554 tests** at **86% statement coverage**, covering the writer, the
+- **727 tests** at **85% statement coverage**, covering the writer, the
   parser, the font subsetter, the filters, encryption, editing, reflow,
   flow, forms, signatures, redaction, rendering and attachments
 - **Text extraction measured against `pdftotext`** over 918 real
@@ -679,6 +679,15 @@ of the page; `Mm`, `Cm` and `Inch` convert other units.
   99.9% of the glyphs a page asks for are drawn, and on the check that
   matters — ink where the reference has none — the median page scores
   zero and 99% are under two per cent
+- **The JPEG 2000 decoder is checked against OpenJPEG**, on streams
+  OpenJPEG wrote: 36 of them, one for each thing the standard lets a
+  stream do. A lossless one has to come back as the picture it was made
+  from, to the sample; a lossy one within a level of what OpenJPEG makes
+  of the same bytes. Streams with their packet headers kept apart, which
+  no encoder to hand writes, are made from ones without and handed to
+  OpenJPEG as well, so the test cannot pass on two mistakes that agree.
+  Every prefix of a stream and every single damaged byte has been tried
+  for a panic or a hang
 - **Validated against Poppler** in both directions: files gopdf writes are
   read by an independent implementation, and files other tools wrote are
   read, edited and rewritten by gopdf with their text preserved.
@@ -750,8 +759,17 @@ Stated plainly, because they matter when choosing a library:
   file's own; refinement of a symbol, of a region and of the page;
   halftone regions; and a region that does not say how long it is. The
   extended generic-region template of the format's later amendment is
-  reported rather than guessed at, and JPEG 2000 is not decoded at all;
-  those are dropped whole by redaction rather than part-scrubbed.
+  reported rather than guessed at, and a picture coded with it is
+  dropped whole by redaction rather than part-scrubbed.
+- A JPEG 2000 image is decoded in everything Part 1 of its standard
+  defines: the reversible and the irreversible wavelet, tiles and
+  tile-parts, precincts, quality layers, the five packet orders and
+  changes from one to another, every code-block style, regions of
+  interest, packet headers kept apart from their packets, components
+  sampled at different rates. The extensions of the standard's Part 2
+  are not; and where a file gives its colour as an ICC profile rather
+  than by name, the profile is not applied. JPEG 2000 is read, not
+  written.
 - Rendering draws a glyph from the outlines the document carries. A font
   the document names but does not embed has no outlines to draw, and a
   bare PostScript font is addressed by glyph name through the built-in
@@ -772,9 +790,9 @@ Stated plainly, because they matter when choosing a library:
 
 **[docs/CONFORMANCE.md](docs/CONFORMANCE.md)** tables what of ISO 32000
 is read, written and drawn, clause by clause, and the order the rest is
-being added in. Next in that order: JPEG 2000 decoding, embedded Type 1
-font programs, Type 3 glyphs when drawing, the predefined CJK character
-maps and vertical writing. Outside the standard, and still wanted:
+being added in. Next in that order: embedded Type 1 font programs, Type 3
+glyphs when drawing, the predefined CJK character maps and vertical
+writing. Outside the standard, and still wanted:
 reflow that carries a paragraph onto the next page.
 
 ## License

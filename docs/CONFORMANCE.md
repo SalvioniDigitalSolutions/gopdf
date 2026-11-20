@@ -29,7 +29,7 @@ moves to `yes` with the test that shows it.
 | 7.2–7.3 Lexical conventions, objects | yes | yes | – | |
 | 7.4 Filters: Flate, LZW, ASCII85, ASCIIHex, RunLength, Crypt | yes | part | – | Written streams are Flate or plain |
 | 7.4 Filters: DCT, CCITTFax, JBIG2 | yes | part | yes | JPEG is written; fax and JBIG2 are not. The JBIG2 extended template of the later amendment is not decoded |
-| 7.4.9 JPXDecode (JPEG 2000) | no | no | no | The whole decoder |
+| 7.4.9 JPXDecode (JPEG 2000) | yes | no | yes | Part 1 of the JPEG 2000 standard is decoded whole: both wavelets, tiles, precincts, layers, the five packet orders and changes between them, every code-block style, regions of interest, packet headers kept apart, subsampled components. Not its Part 2 extensions; and where the file gives its colour as an ICC profile the profile is not applied |
 | 7.5 File structure: cross-reference tables and streams, object streams, hybrid files, incremental updates | yes | yes | – | |
 | 7.5 Repair of damaged files | yes | – | – | |
 | 7.6 Encryption, standard handler: RC4, AES-128, AES-256 | yes | part | – | RC4 is read, not written |
@@ -163,7 +163,7 @@ files than before, and each lands with its tests.
 
 1. **What real files do that reads or draws wrongly today.**
    Calculator functions, functions of several inputs and function-based
-   shadings (done). Then: JPEG 2000 decoding; embedded Type 1 font
+   shadings (done). JPEG 2000 decoding (done). Then: embedded Type 1 font
    programs; Type 3 glyph procedures when drawing; the predefined CJK
    character maps; vertical writing; the JBIG2 extended template;
    verifying a signature; public-key security handlers.
