@@ -1304,8 +1304,8 @@ would have.</p>
 <tr><td>Blend modes</td><td>All fifteen, so a Multiply highlighter darkens the words under it instead of hiding them, and a Luminosity overlay keeps the colour beneath.</td></tr>
 <tr><td>Annotations</td><td>Opt-in with <code>IncludeAnnotations</code>: appearance streams fitted to their rectangles, states chosen by <code>/AS</code>, hidden ones left alone.</td></tr>
 <tr><td>Optional content</td><td>Layers the document switches off are not painted, whether marked in the content stream or carried on an XObject.</td></tr>
-<tr><td>Colour</td><td>Gray, RGB and CMYK; ICC by component count; indexed palettes; separations through their tint function.</td></tr>
-<tr><td>Shading</td><td>Axial and radial gradients, evaluated through sampled, exponential and stitching functions.</td></tr>
+<tr><td>Colour</td><td>Gray, RGB and CMYK; ICC by component count; indexed palettes; separations and DeviceN colours through their tint function, every ink reaching it.</td></tr>
+<tr><td>Shading</td><td>Axial and radial gradients and function-based shadings, evaluated through all four kinds of function: sampled tables of any number of inputs, exponential, stitching, and PostScript calculator programs.</td></tr>
 <tr><td>Meshes</td><td>Triangle meshes and Coons and tensor patches: the patch is evaluated on a grid, cut into triangles, and each filled with its corners spread across it.</td></tr>
 <tr><td>Patterns</td><td>Tiling patterns, run cell by cell across the area they fill; shading patterns painted through the path.</td></tr>
 <tr><td>Soft masks</td><td>A luminosity or alpha group rendered on its own and folded into the clip. A mask in force when a transparency group is drawn applies to the whole group and cannot be cleared from inside it, which is what Illustrator's output depends on.</td></tr>
