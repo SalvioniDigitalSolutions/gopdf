@@ -919,9 +919,13 @@ func TestStitchingFunction(t *testing.T) {
 
 func TestUnsupportedFunctionIsNil(t *testing.T) {
 	r := &Reader{}
-	// Type 4 is a PostScript program, which is not evaluated.
+	// A calculator is a program, and a dictionary alone carries none.
 	if f := loadFunction(r, Dict{"FunctionType": int64(4)}); f != nil {
-		t.Error("a calculator function should not claim to work")
+		t.Error("a calculator function without a program should not claim to work")
+	}
+	// The standard has four kinds.
+	if f := loadFunction(r, Dict{"FunctionType": int64(5)}); f != nil {
+		t.Error("a function of no known kind should not claim to work")
 	}
 }
 

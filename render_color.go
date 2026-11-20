@@ -154,7 +154,7 @@ func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
 		return c.base.toRGB(comps, prev)
 	}
 	if c.tint != nil && c.alt != nil {
-		return c.alt.toRGB(c.tint.eval(v[0]), prev)
+		return c.alt.toRGB(evalFunction(c.tint, v), prev)
 	}
 	if c.tint == nil && c.alt != nil && len(v) == 1 {
 		// A separation with no usable function: the tint is how dark it is.
@@ -238,6 +238,9 @@ func (rn *renderer) shadeDict(v any, gs *renderState) {
 		// A mesh that cannot be read is still better as one colour than
 		// as a hole in the artwork.
 		rn.shadeSolid(gs, space, fn)
+		return
+	}
+	if kind == 1 && fn != nil && rn.shadeFunction(gs, d, space, fn) {
 		return
 	}
 	if fn == nil || (kind != 2 && kind != 3) {
