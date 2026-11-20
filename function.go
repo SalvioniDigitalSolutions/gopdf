@@ -5,15 +5,33 @@ import "math"
 // Evaluating a PDF function.
 //
 // A shading does not carry colours; it carries a function from a position
-// along the gradient to a colour, and the colour has to be asked for. The
-// three kinds that appear in real files are here: a sampled table, an
-// exponential ramp between two colours, and a stitching of several
-// others end to end. The fourth kind is a small PostScript program, which
-// is not evaluated; a shading built on one falls back to a solid.
+// along the gradient to a colour, and the colour has to be asked for. All
+// four kinds the standard has are here: a sampled table, an exponential
+// ramp between two colours, a stitching of several others end to end,
+// and a small PostScript program (function_calc.go).
 
 // pdfFunction maps one input to a colour's components.
 type pdfFunction interface {
 	eval(t float64) []float64
+}
+
+// pdfFunctionN is a function of several inputs: the inks of a DeviceN
+// colour, or the two coordinates of a function-based shading. A sampled
+// table and a calculator can be one; a ramp and a stitching cannot.
+type pdfFunctionN interface {
+	evalN(in []float64) []float64
+}
+
+// evalFunction gives a function all of its inputs where it takes several
+// and the first where it takes one.
+func evalFunction(fn pdfFunction, in []float64) []float64 {
+	if n, ok := fn.(pdfFunctionN); ok {
+		return n.evalN(in)
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	return fn.eval(in[0])
 }
 
 // loadFunction reads whatever function an object describes, or an array
@@ -52,8 +70,10 @@ func loadFunctionDict(r *Reader, d Dict, stm *rawStream) pdfFunction {
 		return loadExponential(r, d, domain)
 	case 3:
 		return loadStitching(r, d, domain)
+	case 4:
+		return loadCalculator(r, d, stm, domain)
 	}
-	return nil // a PostScript calculator is left to the caller
+	return nil
 }
 
 // sideBySide runs several one-output functions and joins their results.
@@ -63,6 +83,14 @@ func (f *sideBySide) eval(t float64) []float64 {
 	out := make([]float64, 0, len(f.parts))
 	for _, p := range f.parts {
 		out = append(out, p.eval(t)...)
+	}
+	return out
+}
+
+func (f *sideBySide) evalN(in []float64) []float64 {
+	out := make([]float64, 0, len(f.parts))
+	for _, p := range f.parts {
+		out = append(out, evalFunction(p, in)...)
 	}
 	return out
 }
@@ -174,15 +202,23 @@ func (f *stitching) eval(t float64) []float64 {
 	return f.funcs[i].eval(x)
 }
 
-// sampled reads colours out of a table.
+// sampled reads colours out of a table. The table has one dimension for
+// each input — one for a ramp, four for a recipe that turns four inks
+// into three colours — and a value between its entries is interpolated
+// along every dimension at once.
 type sampled struct {
-	samples  []float64 // already scaled to 0..1
-	nOut     int
-	size     int
-	d0, d1   float64
-	decodeLo []float64
-	decodeHi []float64
+	samples []float64 // already scaled to 0..1, the first input varying fastest
+	nOut    int
+	sizes   []int
+	domain  []float64 // a pair for each input
+	encode  []float64 // a pair for each input: where the domain lands in the table
+	decode  []float64 // a pair for each output
+	rng     []float64 // a pair for each output
 }
+
+// sampledMaxInputs bounds the inputs of a table: interpolating takes two
+// entries to the power of their number.
+const sampledMaxInputs = 8
 
 func loadSampled(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunction {
 	if stm == nil {
@@ -195,58 +231,115 @@ func loadSampled(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunctio
 	sizes := floatArray(r, d["Size"])
 	bps, _ := toInt(r.resolve(d["BitsPerSample"]))
 	rng := floatArray(r, d["Range"])
-	if len(sizes) < 1 || bps <= 0 || len(rng) < 2 {
+	if len(sizes) < 1 || len(sizes) > sampledMaxInputs || bps <= 0 || len(rng) < 2 {
 		return nil
 	}
-	size := int(sizes[0])
 	nOut := len(rng) / 2
-	if size <= 0 || nOut <= 0 || size > 1<<20 {
-		return nil
+	f := &sampled{nOut: nOut, rng: rng[:2*nOut]}
+	total := nOut
+	for _, s := range sizes {
+		n := int(s)
+		if n <= 0 || n > 1<<20 {
+			return nil
+		}
+		f.sizes = append(f.sizes, n)
+		total *= n
+		if total > 1<<24 {
+			return nil
+		}
 	}
-	f := &sampled{nOut: nOut, size: size}
-	f.d0, f.d1 = domainOr(domain)
-	for i := 0; i < nOut; i++ {
-		f.decodeLo = append(f.decodeLo, rng[2*i])
-		f.decodeHi = append(f.decodeHi, rng[2*i+1])
+	m := len(f.sizes)
+	for i := 0; i < m; i++ {
+		lo, hi := 0.0, 1.0
+		if len(domain) >= 2*i+2 && domain[2*i] != domain[2*i+1] {
+			lo, hi = domain[2*i], domain[2*i+1]
+		}
+		f.domain = append(f.domain, lo, hi)
+	}
+	if enc := floatArray(r, d["Encode"]); len(enc) >= 2*m {
+		f.encode = enc[:2*m]
+	} else {
+		for _, n := range f.sizes {
+			f.encode = append(f.encode, 0, float64(n-1))
+		}
+	}
+	if dec := floatArray(r, d["Decode"]); len(dec) >= 2*nOut {
+		f.decode = dec[:2*nOut]
+	} else {
+		f.decode = f.rng
 	}
 	max := float64(uint64(1)<<uint(bps) - 1)
 	br := &sampleBits{data: data}
-	total := size * nOut
 	f.samples = make([]float64, 0, total)
 	for i := 0; i < total; i++ {
 		v, ok := br.read(bps)
 		if !ok {
-			break
+			return nil
 		}
 		f.samples = append(f.samples, float64(v)/max)
-	}
-	if len(f.samples) < total {
-		return nil
 	}
 	return f
 }
 
-func (f *sampled) eval(t float64) []float64 {
-	t = normalize(t, f.d0, f.d1)
-	pos := t * float64(f.size-1)
-	i0 := int(pos)
-	if i0 < 0 {
-		i0 = 0
-	}
-	if i0 > f.size-1 {
-		i0 = f.size - 1
-	}
-	i1 := i0 + 1
-	if i1 > f.size-1 {
-		i1 = f.size - 1
-	}
-	frac := pos - float64(i0)
+func (f *sampled) eval(t float64) []float64 { return f.evalN([]float64{t}) }
+
+func (f *sampled) evalN(in []float64) []float64 {
+	m := len(f.sizes)
 	out := make([]float64, f.nOut)
+	if len(in) < m {
+		for c := range out {
+			out[c] = clampRange(0, f.rng[2*c], f.rng[2*c+1])
+		}
+		return out
+	}
+	// Where each input falls in the table: the entry below it, and how
+	// far towards the next.
+	var lower [sampledMaxInputs]int
+	var frac [sampledMaxInputs]float64
+	for i := 0; i < m; i++ {
+		t := normalize(in[i], f.domain[2*i], f.domain[2*i+1])
+		pos := f.encode[2*i] + t*(f.encode[2*i+1]-f.encode[2*i])
+		last := float64(f.sizes[i] - 1)
+		if pos < 0 {
+			pos = 0
+		}
+		if pos > last {
+			pos = last
+		}
+		lower[i] = int(pos)
+		if lower[i] >= f.sizes[i]-1 && f.sizes[i] > 1 {
+			lower[i] = f.sizes[i] - 2
+		}
+		frac[i] = pos - float64(lower[i])
+	}
+	// The corners of the cell around the point, each weighted by how near
+	// the point is to it.
+	for corner := 0; corner < 1<<uint(m); corner++ {
+		weight := 1.0
+		index, stride := 0, 1
+		for i := 0; i < m; i++ {
+			at := lower[i]
+			if corner>>uint(i)&1 == 1 {
+				weight *= frac[i]
+				if at < f.sizes[i]-1 {
+					at++
+				}
+			} else {
+				weight *= 1 - frac[i]
+			}
+			index += at * stride
+			stride *= f.sizes[i]
+		}
+		if weight == 0 {
+			continue
+		}
+		for c := 0; c < f.nOut; c++ {
+			out[c] += weight * f.samples[index*f.nOut+c]
+		}
+	}
 	for c := 0; c < f.nOut; c++ {
-		a := f.samples[i0*f.nOut+c]
-		b := f.samples[i1*f.nOut+c]
-		v := a + frac*(b-a)
-		out[c] = f.decodeLo[c] + v*(f.decodeHi[c]-f.decodeLo[c])
+		v := f.decode[2*c] + out[c]*(f.decode[2*c+1]-f.decode[2*c])
+		out[c] = clampRange(v, f.rng[2*c], f.rng[2*c+1])
 	}
 	return out
 }

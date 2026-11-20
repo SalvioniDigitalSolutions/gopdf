@@ -291,3 +291,30 @@ func FuzzJBIG2(f *testing.F) {
 		decodeJBIG2(data, globals, 64, 64)
 	})
 }
+
+// FuzzCalculator feeds arbitrary text to the calculator-function
+// compiler and runs whatever compiles. A program has no loops, so one
+// that compiles must finish, with as many outputs as its range has.
+func FuzzCalculator(f *testing.F) {
+	f.Add([]byte("{ dup 0.5 mul exch 1 exch sub }"), 0.5, 0.25)
+	f.Add([]byte("{ 2 copy gt { exch } if pop 16#FF and 3 -1 roll }"), 1.0, 0.0)
+	f.Add([]byte("{ 360 mul sin 2 div 0.5 add dup 0 lt { neg } { 2 index atan } ifelse }"), 0.1, 0.9)
+	f.Add([]byte("{ { { { } if } if } if }"), 0.0, 0.0)
+	f.Add([]byte("{ 1000000 copy 99999 -7 roll 1e308 dup mul }"), 0.0, 1.0)
+	f.Fuzz(func(t *testing.T, prog []byte, a, b float64) {
+		steps, ok := compileCalculator(prog)
+		if !ok {
+			return
+		}
+		fn := &calculator{prog: steps, domain: []float64{0, 1, 0, 1}, rng: []float64{0, 1, -1, 1, 0, 255}}
+		out := fn.evalN([]float64{a, b})
+		if len(out) != 3 {
+			t.Fatalf("%d outputs, want 3", len(out))
+		}
+		for i, v := range out {
+			if v != v || v < fn.rng[2*i] || v > fn.rng[2*i+1] {
+				t.Fatalf("output %d = %v, outside its range", i, v)
+			}
+		}
+	})
+}
