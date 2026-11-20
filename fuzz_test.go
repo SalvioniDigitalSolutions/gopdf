@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"os"
 	"testing"
@@ -314,6 +315,49 @@ func FuzzCalculator(f *testing.F) {
 		for i, v := range out {
 			if v != v || v < fn.rng[2*i] || v > fn.rng[2*i+1] {
 				t.Fatalf("output %d = %v, outside its range", i, v)
+			}
+		}
+	})
+}
+
+// FuzzJPX throws arbitrary bytes at the JPEG 2000 decoder. Everything
+// about a picture's shape — its size, its tiles, how many resolutions,
+// how small the code-blocks and precincts are, how many layers — is a
+// number in the stream, and the packets that follow say how many bytes
+// each code-block is owed. None of it may be a panic, and none of it
+// may be taken at its word for how much to allocate or how long to run.
+func FuzzJPX(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte{0xFF, 0x4F, 0xFF, 0x51})
+	for _, name := range []string{"ll_grey.j2k", "ll_colour.jp2", "tiles_lossy.j2k",
+		"style_all.j2k", "stretches.j2k", "region.j2k", "sop_eph.j2k", "dot.j2k"} {
+		if data, err := os.ReadFile("testdata/jpx/" + name); err == nil {
+			f.Add(data)
+		}
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// A stream may honestly declare a picture of tens of millions of
+		// samples, and decoding one takes a second and a quarter of a
+		// gigabyte. That is the decoder working as meant, tested on its
+		// own; here it would only mean a few slow inputs a second
+		// instead of thousands of quick ones.
+		if w, h, ok := jpxSize(data); ok && w*h > 1<<14 {
+			return
+		}
+		if i := bytes.Index(data, []byte{0xFF, 0x4F, 0xFF, 0x51}); i >= 0 && len(data) >= i+44 &&
+			binary.BigEndian.Uint16(data[i+42:]) > 4 {
+			return // nor one in dozens of components
+		}
+		img, err := decodeJPX(data)
+		if err != nil {
+			return
+		}
+		if img.width <= 0 || img.height <= 0 || len(img.planes) == 0 {
+			t.Fatalf("a picture of %dx%d in %d components", img.width, img.height, len(img.planes))
+		}
+		for _, p := range img.planes {
+			if len(p) != img.width*img.height {
+				t.Fatalf("a plane of %d samples for %dx%d", len(p), img.width, img.height)
 			}
 		}
 	})

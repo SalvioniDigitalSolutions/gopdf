@@ -239,11 +239,11 @@ func colorSpaceName(r *Reader, v any) string {
 
 // Decode returns the image's pixels.
 //
-// JPEG data is handed to the standard decoder, CCITT Group 3/4 fax data
-// to the package's own; other images are decoded from their samples.
-// Where the image has a soft mask, it is applied as the alpha channel.
-// JBIG2 and JPEG 2000 images report an error: their codecs are not
-// implemented.
+// JPEG data is handed to the standard decoder; CCITT Group 3/4 fax,
+// JBIG2 and JPEG 2000 data to the package's own; other images are
+// decoded from their samples. Where the image has a soft mask, it is
+// applied as the alpha channel. A coding within one of those formats
+// that is not decoded is reported by name rather than guessed at.
 func (im ImageRef) Decode() (image.Image, error) {
 	if im.stream == nil || im.r == nil {
 		return nil, fmt.Errorf("gopdf: image reference is not bound to a document")
@@ -267,9 +267,22 @@ func (im ImageRef) decodeBase() (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n := len(filters); n > 0 && filters[n-1] == "JPXDecode" {
+		data, err := im.unwrapOuter(filters)
+		if err != nil {
+			return nil, err
+		}
+		j, err := decodeJPX(data)
+		if err != nil {
+			return nil, err
+		}
+		return im.fromJPX(j)
+	}
 	for _, f := range filters {
 		if f == "JPXDecode" {
-			return nil, fmt.Errorf("gopdf: JPEG 2000 images are not decoded")
+			// A JPEG 2000 file is a file, not a stage: something meant to
+			// be applied after it has nothing to be applied to.
+			return nil, fmt.Errorf("gopdf: JPXDecode is followed by another filter")
 		}
 	}
 	// A JBIG2 scan is decoded by the generic-region decoder; a file that
@@ -390,9 +403,9 @@ func (im ImageRef) HoldsUnshownPixels() bool {
 }
 
 // FitDecoded cuts pixels decoded from this image's stream by another
-// decoder (a JPEG 2000 codec the package does not carry) to the
-// image's declared size, as Decode does with its own: what lies
-// outside is on no page and must not be read, drawn or re-encoded.
+// decoder to the image's declared size, as Decode does with its own:
+// what lies outside is on no page and must not be read, drawn or
+// re-encoded.
 func (im ImageRef) FitDecoded(m image.Image) image.Image {
 	if m == nil {
 		return nil
