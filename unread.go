@@ -106,14 +106,26 @@ func (run *TextRun) unreadBoxes() [][4]float64 {
 }
 
 // unreadInWords counts, among a run's unread glyphs, those that stand in
-// a word: right beside a glyph that reads as a letter or a digit, or
-// beside another unread glyph. A bullet before a line, a symbol on its
-// own, an ornament are unread and say nothing; a glyph that reads as
-// nothing inside "Gri?n" or "0765?320" is a character missing from a
-// word or a number, which is then no longer the word or the number the
-// page shows. "Right beside" is by the glyphs' places where the run's
-// codes are placed (less than 0.15 em between them), and by standing in
-// the same string where they are not.
+// a word: a glyph that reads as nothing inside "Gri?n" or "0765?320" is
+// a character missing from a word or a number, which is then no longer
+// the word or the number the page shows.
+//
+// Unread glyphs that stand right beside one another are taken together,
+// and they stand in a word when a letter or a digit is read right beside
+// them on both sides, or two in a row on one side. A bullet before a
+// line, an ornament, a symbol on its own are unread and say nothing; so
+// are the signs of a formula, which a font of symbols draws two and
+// three in a row with no character for any of them, and a sign that
+// follows a single letter ("j" and a bar): pages of formulas were taken
+// for pages whose words lack characters, and a scientific paper that
+// had always been saved in place was read from its rendering and
+// refused. A font none of whose glyphs read is another matter, and is
+// told by what its text reads as (the caller's own check of a font that
+// reads as no writing).
+//
+// "Right beside" is by the glyphs' places where the run's codes are
+// placed (less than 0.15 em between them), and by standing in the same
+// string where they are not.
 func (run *TextRun) unreadInWords() int {
 	if len(run.unreadAt) == 0 {
 		return 0
@@ -150,29 +162,57 @@ func (run *TextRun) unreadInWords() int {
 		return piece(a) == piece(b)
 	}
 	wordChar := func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }
+	// before and after count the letters and digits read right before
+	// code k and right after it, each beside the next, up to two.
+	before := func(k int) int {
+		n := 0
+		for i := k - 1; i >= 0 && n < 2 && !unread[i] && beside(i, i+1); i-- {
+			s := text[offs[i]:offs[i+1]]
+			if s == "" {
+				break
+			}
+			for s != "" && n < 2 {
+				r, size := utf8.DecodeLastRuneInString(s)
+				if !wordChar(r) {
+					return n
+				}
+				n, s = n+1, s[:len(s)-size]
+			}
+		}
+		return n
+	}
+	after := func(k int) int {
+		n := 0
+		for i := k + 1; i < len(codeText) && n < 2 && !unread[i] && beside(i-1, i); i++ {
+			s := text[offs[i]:offs[i+1]]
+			if s == "" {
+				break
+			}
+			for s != "" && n < 2 {
+				r, size := utf8.DecodeRuneInString(s)
+				if !wordChar(r) {
+					return n
+				}
+				n, s = n+1, s[size:]
+			}
+		}
+		return n
+	}
 	n := 0
-	for _, k := range run.unreadAt {
-		if k < 0 || k >= len(codeText) {
-			continue
+	for i := 0; i < len(run.unreadAt); {
+		first := run.unreadAt[i]
+		j := i
+		for j+1 < len(run.unreadAt) && run.unreadAt[j+1] == run.unreadAt[j]+1 &&
+			run.unreadAt[j+1] < len(codeText) && beside(run.unreadAt[j], run.unreadAt[j+1]) {
+			j++
 		}
-		in := false
-		if k > 0 && beside(k-1, k) {
-			if unread[k-1] {
-				in = true
-			} else if r, _ := utf8.DecodeLastRuneInString(text[offs[k-1]:offs[k]]); offs[k] > offs[k-1] && wordChar(r) {
-				in = true
+		last := run.unreadAt[j]
+		if first >= 0 && last < len(codeText) {
+			if l, r := before(first), after(last); (l >= 1 && r >= 1) || l >= 2 || r >= 2 {
+				n += j - i + 1
 			}
 		}
-		if !in && k+1 < len(codeText) && beside(k, k+1) {
-			if unread[k+1] {
-				in = true
-			} else if r, _ := utf8.DecodeRuneInString(text[offs[k+1]:offs[k+2]]); offs[k+2] > offs[k+1] && wordChar(r) {
-				in = true
-			}
-		}
-		if in {
-			n++
-		}
+		i = j + 1
 	}
 	return n
 }
@@ -188,10 +228,11 @@ type PageReading struct {
 	// for all of them).
 	Unread   int
 	UnreadAt [][4]float64
-	// UnreadInWords is how many of them stand in a word: right beside a
-	// glyph that reads as a letter or a digit, or beside another unread
-	// glyph in the same run. A word or a number of the page's text lacks
-	// a character there.
+	// UnreadInWords is how many of them stand in a word: with a letter
+	// or a digit read right beside them on both sides, or two in a row
+	// on one side, in the same run. A word or a number of the page's
+	// text lacks a character there. The signs of a formula, which stand
+	// beside one another or beside a single letter, are not counted.
 	UnreadInWords int
 	// Differing is the number of spans whose replacement text and whose
 	// glyphs say different things, spaces, hyphens and the case of
@@ -258,12 +299,16 @@ func (r *Reader) PageReading(page int) (reading PageReading, err error) {
 }
 
 // differs reports a span whose replacement text and whose glyphs say
-// different things, spaces, hyphens and the case of letters aside.
+// different things: their letters and digits are not the same, the case
+// of letters aside. What else they hold — spaces, hyphens, the dot a
+// table of contents puts as the text of a leader drawn as a space — is
+// no part of a word or a number, and a span that differs in that alone
+// shows nothing its text does not say.
 func (span *actualSpan) differs() bool {
 	if !saysSomething(span.text) {
 		return false
 	}
-	return !strings.EqualFold(lettersOnly(span.text), lettersOnly(span.glyphText()))
+	return !sameLetters(span.text, span.glyphText())
 }
 
 // glyphText is what the glyphs of a span read as.
@@ -299,13 +344,12 @@ func (span *actualSpan) reading() SpanReading {
 	return out
 }
 
-// lettersOnly returns a text without its spaces, hyphens and dashes.
+// lettersOnly returns the letters and the digits of a text.
 func lettersOnly(s string) string {
 	return strings.Map(func(r rune) rune {
-		switch {
-		case unicode.IsSpace(r), unicode.IsControl(r), unicode.Is(unicode.Pd, r), r == 0x00AD, r == 0x200B, r == 0xFEFF:
-			return -1
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return r
 		}
-		return r
+		return -1
 	}, s)
 }

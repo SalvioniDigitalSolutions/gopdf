@@ -429,3 +429,100 @@ func TestReplacementText_TheSameLettersInTheOtherCase(t *testing.T) {
 		t.Errorf("barred: %q", got)
 	}
 }
+
+// A mark written another way: a writer draws a dash in a telephone
+// number and puts "-" over it as replacement text, and puts "." or
+// " . . " over the space of a leader. Letters and digits are the same in
+// both — none, or as many characters of them: the page reads as it is
+// drawn, as it always did, and is no page read two ways. (Read as the replacement text, the number was
+// spelled otherwise here than on a page that draws the same dash without
+// a span, and a replacement in place was refused.)
+func TestReplacementText_AMarkWrittenAnotherWayReadsAsItIsDrawn(t *testing.T) {
+	const number = "621–0390" // with the en dash the page draws
+	doc := New()
+	doc.SetInfo(Info{})
+	pg := doc.AddPage()
+	pg.SetFont(Helvetica, 11)
+	x := 56.0
+	pg.Text(x, 80, "tel. 621")
+	x += Helvetica.TextWidth("tel. 621", 11)
+	pg.op("/Span << /ActualText (-) >> BDC")
+	pg.Text(x, 80, "–")
+	pg.op("EMC")
+	x += Helvetica.TextWidth("–", 11)
+	pg.Text(x, 80, "0390")
+	pg.Text(56, 100, "Indice")
+	pg.op("/Span << /ActualText (.) >> BDC")
+	pg.Text(56+Helvetica.TextWidth("Indice", 11), 100, " ")
+	pg.op("EMC")
+	pg.Text(56+Helvetica.TextWidth("Indice ", 11), 100, "12")
+	// A place a line may break, noted as a soft hyphen after the digit
+	// the span is put over.
+	pg.Text(56, 140, "dal 1")
+	pg.op("/Span << /ActualText <FEFF003500AD> >> BDC")
+	pg.Text(56+Helvetica.TextWidth("dal 1", 11), 140, "5")
+	pg.op("EMC")
+	pg.Text(56+Helvetica.TextWidth("dal 15", 11), 140, "–17 agosto")
+	// And a leader that says more marks than it draws.
+	pg.Text(56, 120, "Sommario")
+	pg.op("/Span << /ActualText ( . . ) >> BDC")
+	pg.Text(56+Helvetica.TextWidth("Sommario", 11), 120, " ")
+	pg.op("EMC")
+	pg.Text(56+Helvetica.TextWidth("Sommario ", 11), 120, "14")
+	src := docBytes(t, doc)
+	r := NewReaderOrFail(t, src)
+	text, _ := r.PageText(0)
+	if !strings.Contains(text, number) {
+		t.Errorf("page text %q, want the number with the dash the page draws", text)
+	}
+	if strings.Contains(text, "Indice.") || strings.Contains(text, " . ") {
+		t.Errorf("page text %q: a leader reads as its replacement text", text)
+	}
+	if !strings.Contains(text, "Indice 12") || !strings.Contains(text, "Sommario 14") {
+		t.Errorf("page text %q, want the leaders read as the spaces they are drawn as", text)
+	}
+	if !strings.Contains(text, "dal 15–17 agosto") {
+		t.Errorf("page text %q, want the days read as they are drawn, without the soft hyphen", text)
+	}
+	if got := strings.Join(drawnStrings(t, src), ""); !strings.Contains(got, number) {
+		t.Errorf("drawn strings %q, want the number with the dash the page draws", got)
+	}
+	if reading, _ := r.PageReading(0); reading.ReadTwoWays() || reading.Differing != 0 {
+		t.Errorf("reading %+v: a mark written another way is one reading", reading)
+	}
+	if got := barred(t, src, number); strings.Contains(got, "0390") || strings.Contains(got, "621") {
+		t.Errorf("barred: the number is still read: %q", got)
+	}
+	if got := replaced(t, src, number); strings.Contains(got, "0390") || !strings.Contains(got, "[X]") {
+		t.Errorf("replaced: %q", got)
+	}
+}
+
+// The signs of a formula: a font of symbols draws two and three in a row
+// with no character for any of them, or one after a single letter. They
+// are unread and stand in no word. A glyph that reads as nothing with a
+// letter or a digit read on both sides of it, or with two in a row on
+// one side, is a character a word lacks.
+func TestUnreadGlyph_TheSignsOfAFormulaAreInNoWord(t *testing.T) {
+	one, four, nine := shapedDigit('1'), shapedDigit('4'), shapedDigit('9')
+	for _, c := range []struct {
+		name, line      string
+		unread, inWords int
+	}{
+		{"three signs in a row", shapedPlain("Sia ") + fmt.Sprintf("<%02X%02X%02X> Tj\n", one, four, nine) + shapedPlain(" dato"), 3, 0},
+		{"a sign after one letter", shapedPlain("dove ") + fmt.Sprintf("<6A%02X> Tj\n", one) + shapedPlain(" vale"), 1, 0},
+		{"a sign before one letter", shapedPlain("dove ") + fmt.Sprintf("<%02X6A> Tj\n", one) + shapedPlain(" vale"), 1, 0},
+		{"a glyph after two letters", fmt.Sprintf("<6162%02X> Tj\n", four), 1, 1},
+		{"a glyph before two digits", fmt.Sprintf("<%02X%02X%02X> Tj\n", nine, shapedDigit('2'), shapedDigit('5')), 1, 1},
+		{"a glyph between two letters", fmt.Sprintf("<61%02X62> Tj\n", four), 1, 1},
+		{"two glyphs between two digits", fmt.Sprintf("<%02X%02X%02X%02X> Tj\n", shapedDigit('7'), one, four, shapedDigit('3')), 2, 2},
+	} {
+		reading, err := NewReaderOrFail(t, shapedDoc(c.line)).PageReading(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reading.Unread != c.unread || reading.UnreadInWords != c.inWords || reading.ReadTwoWays() != (c.inWords > 0) {
+			t.Errorf("%s: reading %+v, want %d unread, %d of them in a word", c.name, reading, c.unread, c.inWords)
+		}
+	}
+}

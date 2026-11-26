@@ -110,12 +110,66 @@ func saysSomething(s string) bool {
 }
 
 // replacementReads reports whether replacement text is the text of its
-// span: it says something, and something else than the glyphs do. The
-// same letters in the other case are the same: small capitals are
-// written as capitals under replacement text in small letters, and the
-// page shows capitals.
+// span: it says something, and something else than the glyphs do
+// (saysTheSame).
 func replacementReads(replacement, glyphs string) bool {
-	return saysSomething(replacement) && !strings.EqualFold(replacement, glyphs)
+	return saysSomething(replacement) && !saysTheSame(replacement, glyphs)
+}
+
+// saysTheSame reports replacement text that says what the glyphs under
+// it read as: the same letters and digits, the case of letters aside,
+// in as many characters — or no letter and no digit in either. They
+// differ, if at all, in which mark stands where a mark stands, and the
+// span then reads as its glyphs do, as it always did:
+//
+//   - small capitals are written as capitals under replacement text in
+//     small letters, and the page shows capitals;
+//
+//   - a writer puts "-" over the non-breaking hyphen it draws in a
+//     telephone number. The same number stands on another page of the
+//     document with its hyphen as it is drawn, and a value is looked
+//     for as it was read: read as the replacement text here, it was
+//     found on the one page and not on the other, where only the glyphs
+//     spelled it, and a replacement in place was refused
+//     (valueUnderOtherText) in a document that had always been saved;
+//
+//   - a table of contents puts "." or " . " over the space of a leader:
+//     marks over a mark, whatever their number.
+//
+//   - a writer notes where a line may break: "5" and a soft hyphen over
+//     the "5" of "15–17". Characters that are not shown (shownCount) are
+//     no part of the count.
+//
+// Replacement text with letters or digits in another number of
+// characters says something else even where the letters agree: a font
+// that shapes its text reads the joined "tt" as "tt." by its map, and
+// the replacement text "tt" is what the page shows.
+func saysTheSame(replacement, glyphs string) bool {
+	if !sameLetters(replacement, glyphs) {
+		return false
+	}
+	return lettersOnly(replacement) == "" || shownCount(replacement) == shownCount(glyphs)
+}
+
+// shownCount is the number of characters of a text that a page shows or
+// leaves room for: all but control codes, the soft hyphen, the zero-width
+// space and the byte-order mark.
+func shownCount(s string) int {
+	n := 0
+	for _, r := range s {
+		if unicode.IsControl(r) || r == 0x00AD || r == 0x200B || r == 0xFEFF {
+			continue
+		}
+		n++
+	}
+	return n
+}
+
+// sameLetters reports two texts with the same letters and digits, the
+// case of letters aside: they differ, if at all, in spaces, hyphens and
+// other marks.
+func sameLetters(a, b string) bool {
+	return strings.EqualFold(lettersOnly(a), lettersOnly(b))
 }
 
 // (apply reads it also where both say the same and a glyph inside reads
@@ -147,7 +201,7 @@ func (span *actualSpan) apply() {
 	// Where the glyphs say the same, the replacement text still speaks
 	// for those among them that read as nothing: the map of a font that
 	// shapes its text gives a group's text to its first glyph.
-	if codes == 0 || !saysSomething(span.text) || (strings.EqualFold(span.text, glyphs.String()) && !silent) {
+	if codes == 0 || !saysSomething(span.text) || (saysTheSame(span.text, glyphs.String()) && !silent) {
 		return
 	}
 	span.applied = true
