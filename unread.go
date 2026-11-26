@@ -196,8 +196,18 @@ type PageReading struct {
 	// Differing is the number of spans whose replacement text and whose
 	// glyphs say different things, spaces, hyphens and the case of
 	// letters aside: one of the two is not what the page shows, and the
-	// text alone does not say which.
+	// text alone does not say which. Spans holds them.
 	Differing int
+	Spans     []SpanReading
+}
+
+// SpanReading is a span whose replacement text and whose glyphs say
+// different things: both readings, and where the span is drawn — left,
+// top, right and bottom in points from the top-left of the page.
+type SpanReading struct {
+	Text   string
+	Glyphs string
+	Box    [4]float64
 }
 
 // ReadTwoWays reports a page whose text is not all there is to what it
@@ -240,6 +250,7 @@ func (r *Reader) PageReading(page int) (reading PageReading, err error) {
 		for _, span := range t.spans {
 			if span.differs() {
 				reading.Differing++
+				reading.Spans = append(reading.Spans, span.reading())
 			}
 		}
 	}
@@ -252,6 +263,11 @@ func (span *actualSpan) differs() bool {
 	if !saysSomething(span.text) {
 		return false
 	}
+	return !strings.EqualFold(lettersOnly(span.text), lettersOnly(span.glyphText()))
+}
+
+// glyphText is what the glyphs of a span read as.
+func (span *actualSpan) glyphText() string {
 	var glyphs strings.Builder
 	for _, run := range span.runs {
 		if run.glyphs != nil {
@@ -260,7 +276,27 @@ func (span *actualSpan) differs() bool {
 			glyphs.WriteString(run.Text)
 		}
 	}
-	return !strings.EqualFold(lettersOnly(span.text), lettersOnly(glyphs.String()))
+	return glyphs.String()
+}
+
+// reading returns both readings of a span and the box its runs are
+// drawn in.
+func (span *actualSpan) reading() SpanReading {
+	out := SpanReading{Text: span.text, Glyphs: span.glyphText()}
+	for i, run := range span.runs {
+		w := run.Width
+		if w <= 0 {
+			w = run.FontSize
+		}
+		box := [4]float64{run.X, run.Y - run.FontSize, run.X + w, run.Y + run.FontSize*0.3}
+		if i == 0 {
+			out.Box = box
+			continue
+		}
+		out.Box[0], out.Box[1] = minF(out.Box[0], box[0]), minF(out.Box[1], box[1])
+		out.Box[2], out.Box[3] = maxF(out.Box[2], box[2]), maxF(out.Box[3], box[3])
+	}
+	return out
 }
 
 // lettersOnly returns a text without its spaces, hyphens and dashes.

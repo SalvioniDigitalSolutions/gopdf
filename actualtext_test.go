@@ -255,8 +255,15 @@ func TestReplacementText_TheGlyphsAreReadToo(t *testing.T) {
 	if text, _ := r.PageText(0); !strings.Contains(text, "il sottoscritto") || strings.Contains(text, name) {
 		t.Fatalf("fixture: the page text is the replacement text, got %q", text)
 	}
-	if reading, _ := r.PageReading(0); reading.Differing != 1 {
+	reading, _ := r.PageReading(0)
+	if reading.Differing != 1 || len(reading.Spans) != 1 {
 		t.Fatalf("fixture: reading %+v, want one span whose readings differ", reading)
+	}
+	// Both readings, and where the span is drawn: the line at 80 points
+	// from the top, from the left margin on.
+	if sp := reading.Spans[0]; sp.Text != "il sottoscritto" || sp.Glyphs != name ||
+		sp.Box[0] < 55 || sp.Box[0] > 57 || sp.Box[2] <= sp.Box[0]+50 || sp.Box[1] > 80 || sp.Box[3] < 80 {
+		t.Errorf("span reading %+v", sp)
 	}
 	rd := Redact(r)
 	rd.Text(name)
