@@ -56,6 +56,13 @@ type FlowSpan struct {
 	// the document made, not one its column did (wrapKept).
 	line int
 	hard bool
+	// tabTo, on a space, says the gap it stands for is a wide one — the
+	// gap between two columns of a table, a label and its value, a tab
+	// made of spaces — and where the word after it begins, in text
+	// space from the start of its line; tabGap is how wide the gap was
+	// drawn. A line written again keeps the word there (wrapKept): set
+	// as a space, the gap closed up and every column after it moved.
+	tabTo, tabGap float64
 }
 
 // flowStyle is everything needed to draw a span the way the source did.
@@ -195,6 +202,9 @@ type Flow struct {
 	// know of each of them (wrapKept). Nil where a line could not be
 	// measured.
 	kept []keptLine
+	// drawn is how far each line's runs carry the pen as the document
+	// set them, one after the other, in text space.
+	drawn []float64
 }
 
 // keptLine is a line of a paragraph as the document set it.
@@ -298,12 +308,26 @@ func (f *Flow) SetSpans(spans []FlowSpan) error {
 // planSpans works out a rewrite without applying it, so a page can total
 // up how far each paragraph moves before anything is written.
 func (f *Flow) planSpans(spans []FlowSpan) (*flowPlan, error) {
-	return f.planSpansAs(spans, false)
+	return f.planSpansAs(spans, planHow{})
 }
 
-// planSpansAs is planSpans; with keep, the paragraph's lines are kept
-// as the document set them wherever they still hold (wrapKept).
-func (f *Flow) planSpansAs(spans []FlowSpan, keep bool) (*flowPlan, error) {
+// planHow says how a rewrite is planned (planSpansAs).
+type planHow struct {
+	// keep keeps the paragraph's lines as the document set them
+	// wherever they still hold (wrapKept).
+	keep bool
+	// hair draws a line that is over its width narrower only where it
+	// is a hair over (keptWrap.narrow).
+	hair bool
+	// whole, with keep, keeps every line a line whatever it has come to
+	// measure, drawn as narrow as it must be: for a paragraph in a box
+	// that has no room for a line more (replaceFlows).
+	whole bool
+}
+
+// planSpansAs is planSpans, planned as how says.
+func (f *Flow) planSpansAs(spans []FlowSpan, how planHow) (*flowPlan, error) {
+	keep := how.keep
 	clean := make([]FlowSpan, 0, len(spans))
 	for _, s := range spans {
 		if s.Text == "" {
@@ -323,18 +347,26 @@ func (f *Flow) planSpansAs(spans []FlowSpan, keep bool) (*flowPlan, error) {
 	var lines [][]FlowSpan
 	var indents []float64
 	var same []bool
+	// A paragraph wrapped anew sets every word a space after the one
+	// before it: a word that stood at a place of its own has lost it.
+	tabsLost := hasTabs(clean)
 	if keep && f.kept != nil {
 		// A line a hair over what it may measure stays a line and is
 		// drawn that much narrower (kernSlack, as wrapTight has it for
 		// a paragraph that would grow): a token set at the floor is a
 		// point or two wider than its value, and the line's last word
 		// is not sent to the next line for that.
-		kw, err := f.wrapKept(clean, kernSlack)
+		slack := kernSlack
+		if how.whole {
+			slack = math.Inf(1)
+		}
+		kw, err := f.wrapKept(clean, slack)
 		if err != nil {
 			return nil, err
 		}
-		kw.narrow()
+		kw.narrow(how.hair && !how.whole, how.whole)
 		lines, indents, same = kw.lines, kw.indents, kw.same
+		tabsLost = kw.tabsLost
 	} else {
 		var err error
 		lines, err = f.wrap(clean)
@@ -358,9 +390,10 @@ func (f *Flow) planSpansAs(spans []FlowSpan, keep bool) (*flowPlan, error) {
 		}
 	}
 	plan := &flowPlan{spans: clean, delta: len(lines) - f.curLines, lines: len(lines),
-		indents: indents, same: same}
+		indents: indents, same: same, tabsLost: tabsLost}
 	plan.ops = make([]string, len(lines))
 	plan.ends = make([]*flowStyle, len(lines))
+	plan.reach = make([]float64, len(lines))
 	for i, line := range lines {
 		s, err := f.lineOps(line)
 		if err != nil {
@@ -368,8 +401,24 @@ func (f *Flow) planSpansAs(spans []FlowSpan, keep bool) (*flowPlan, error) {
 		}
 		plan.ops[i] = s
 		plan.ends[i] = endStyle(line)
+		plan.reach[i] = plan.indent(i) + setWidth(line)
 	}
 	return plan, nil
+}
+
+// setWidth is how far a line's spans carry the pen, in text space.
+func setWidth(line []FlowSpan) float64 {
+	total := 0.0
+	for _, s := range line {
+		if s.gap != 0 {
+			total += s.gap
+			continue
+		}
+		if w, ok := s.style.advance(s.Text); ok {
+			total += w
+		}
+	}
+	return total
 }
 
 // endStyle is the style a line's operations leave in force: that of the
@@ -418,6 +467,24 @@ type flowPlan struct {
 	// are nil for a paragraph wrapped anew (wrapKept sets them).
 	indents []float64
 	same    []bool
+	// reach is how far from its line's start each line's last word
+	// ends, in text space (checkClips).
+	reach []float64
+	// tabsLost says a word that stood at a place of its own after a
+	// wide gap — a column of a row — does not stand there as the plan
+	// writes the paragraph (roomFor).
+	tabsLost bool
+}
+
+// hasTabs reports whether any of the spans is a wide gap that carries
+// the place of the word after it.
+func hasTabs(spans []FlowSpan) bool {
+	for _, s := range spans {
+		if s.tabTo > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // indent is how far from its line's start line i begins.
@@ -784,14 +851,34 @@ type keptWrap struct {
 	// same marks the lines that are the document's own line of that
 	// index, unchanged.
 	same []bool
+	// tabbed marks the lines on which a word was set at the place it
+	// stood after a wide gap, and tabsLost says a word that stood at
+	// such a place could not be: what is set before it reaches into
+	// it, or it went to another line (flow_tabs.go).
+	tabbed   []bool
+	tabsLost bool
 }
 
 // narrow draws each line that is written again and is over its limit
-// narrower by as much, as wrapTight does.
-func (kw *keptWrap) narrow() {
+// narrower by as much, as wrapTight does. A line with a word at a place
+// of its own is not drawn narrower: the place would move with it. And
+// with hair, only a line a hair over its limit is (kernSlack): one
+// further over stays as wide as it is, for the caller to judge — in a
+// box the page cuts the paragraph to, a token alone on its line was
+// drawn as narrow as its value, at any cost to its letters, where the
+// shorter stand-in or a bar was the answer.
+//
+// With whole, every line over its limit is drawn as narrow as it must
+// be, its columns with it: the last resort for a stand-in that is
+// matched and not read, in a box that holds no line more
+// (planHow.whole).
+func (kw *keptWrap) narrow(hair, whole bool) {
 	for i, w := range kw.widths {
 		set := w - kw.indents[i]
-		if kw.same[i] || w <= kw.limits[i]+1e-6 || set <= 0 {
+		if kw.same[i] || w <= kw.limits[i]+1e-6 || set <= 0 || (kw.tabbed[i] && !whole) {
+			continue
+		}
+		if hair && w > kw.limits[i]*kernSlack {
 			continue
 		}
 		by := (kw.limits[i] - kw.indents[i]) / set
@@ -840,6 +927,13 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 	var used, indent, limit float64
 	open, carried, changed := false, false, false
 	origin, cur := -1, 0
+	// tabs says the line being filled begins as the document's line cur
+	// began: the words of that line that stood after a wide gap are set
+	// where they stood (flowWord.tabTo).
+	tabs := false
+	// tabbed says a word of the line being filled was set at such a
+	// place, and lost that one could not be.
+	tabbed, lost := false, false
 
 	measure := func(k int) (in, lim float64) {
 		lim = f.widthTS
@@ -855,12 +949,40 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 	begin := func(k, from int) {
 		open, line, texts, changed = true, nil, nil, false
 		origin = from
+		tabs, tabbed, lost = from >= 0, false, false
 		indent, limit = measure(k)
 		used = indent
 	}
 	end := func() {
 		if !open {
 			return
+		}
+		// A line with words at places of their own that has come to
+		// measure more than it may gives the excess back out of the wide
+		// gaps before what grew, the last first, each down to a space:
+		// an amount set against the right-hand side of its column ends
+		// where it ended, and begins further left.
+		if tabbed && changed && used > limit+1e-6 {
+			over := used - limit
+			grown := -1
+			for k := len(line) - 1; k >= 0; k-- {
+				if line[k].inserted {
+					grown = k
+					break
+				}
+			}
+			for k := grown - 1; k >= 0 && over > 1e-6; k-- {
+				if line[k].gap <= 0 || line[k].tabTo <= 0 {
+					continue
+				}
+				give := math.Min(over, line[k].gap-line[k].tabGap)
+				if give <= 0 {
+					continue
+				}
+				line[k].gap -= give
+				used -= give
+				over -= give
+			}
 		}
 		j := len(kw.lines)
 		kw.lines = append(kw.lines, mergeSpans(line))
@@ -876,8 +998,15 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 		}
 		kw.limits = append(kw.limits, to)
 		kw.indents = append(kw.indents, indent)
-		kw.same = append(kw.same, origin == j && !changed && j < len(f.kept) &&
-			strings.Join(texts, " ") == f.kept[j].text)
+		same := origin == j && !changed && j < len(f.kept) &&
+			strings.Join(texts, " ") == f.kept[j].text
+		kw.same = append(kw.same, same)
+		kw.tabbed = append(kw.tabbed, tabbed)
+		// A line that is not written again stands as the document drew
+		// it, whatever its words measure set one after the other.
+		if lost && !same {
+			kw.tabsLost = true
+		}
 		open = false
 	}
 	blank := func() {
@@ -887,6 +1016,7 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 		kw.limits = append(kw.limits, f.widthTS)
 		kw.indents = append(kw.indents, 0)
 		kw.same = append(kw.same, j < len(f.kept) && f.kept[j].text == "")
+		kw.tabbed = append(kw.tabbed, false)
 	}
 	for i, w := range words {
 		if w.newline {
@@ -919,6 +1049,7 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 			// What the line before could not hold runs on into this
 			// one, which begins where the document began it.
 			cur, carried = w.line, false
+			tabs = false
 			in, lim := measure(cur)
 			used += in - indent
 			indent, limit = in, lim
@@ -927,6 +1058,7 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 			begin(cur, -1) // after a line break in the text itself
 		}
 		gap, joiner := 0.0, ""
+		kept, space := false, 0.0
 		if len(line) > 0 {
 			gap, joiner = w.spaceWidth, w.spaceText
 			if joiner == "" && gap <= 0 {
@@ -934,17 +1066,38 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 					"nor say how wide one is, so the words in this paragraph "+
 					"cannot be separated", w.spaceStyle.fontName)
 			}
+			// A word that stood after a wide gap stands where it stood,
+			// while what is set before it leaves it a space: the columns
+			// of a row keep their places whatever a value in one of them
+			// became. Where it does not, the word follows at a space.
+			if tabs && w.tabTo > 0 && w.at == cur {
+				if to := w.tabTo - used; to >= gap && to > 0 {
+					space = gap
+					gap, joiner, kept = to, "", true
+				}
+			}
 			if used+gap+w.width > limit*slack {
 				end()
 				begin(cur, -1)
 				carried = true
-				gap, joiner = 0, ""
+				gap, joiner, kept = 0, "", false
+			}
+			if w.tabTo > 0 {
+				if kept {
+					tabbed = true
+				} else {
+					lost = true
+				}
 			}
 		}
 		switch {
 		case joiner != "":
 			line = append(line, FlowSpan{Text: joiner, style: w.spaceStyle,
 				FontName: string(w.spaceStyle.fontName)})
+		case gap > 0 && kept:
+			// A wide gap, with the space it may shrink to (end).
+			line = append(line, FlowSpan{gap: gap, style: w.spaceStyle,
+				FontName: string(w.spaceStyle.fontName), tabTo: w.tabTo, tabGap: space})
 		case gap > 0:
 			line = append(line, FlowSpan{gap: gap, style: w.spaceStyle,
 				FontName: string(w.spaceStyle.fontName)})
@@ -963,7 +1116,7 @@ func (f *Flow) wrapKept(spans []FlowSpan, slack float64) (*keptWrap, error) {
 	}
 	if len(kw.lines) == 0 {
 		kw.lines, kw.widths, kw.limits = [][]FlowSpan{{spans[0]}}, []float64{0}, []float64{f.widthTS}
-		kw.indents, kw.same = []float64{0}, []bool{false}
+		kw.indents, kw.same, kw.tabbed = []float64{0}, []bool{false}, []bool{false}
 	}
 	return kw, nil
 }
@@ -1003,6 +1156,11 @@ type flowWord struct {
 	breaks int
 	hard   bool
 	line   int
+	// tabTo is where the word begins on the line the document set it
+	// in, where a wide gap stands before it (FlowSpan.tabTo), and at
+	// the index of that line among the paragraph's.
+	tabTo float64
+	at    int
 }
 
 // flowWords splits styled spans into words, keeping each word's styling.
@@ -1017,6 +1175,7 @@ func flowWords(spans []FlowSpan, fallback func(flowStyle) (flowStyle, bool)) ([]
 	}
 	var last flowStyle
 	breaks, hard, at := 0, false, 0
+	tab := 0.0
 	for _, span := range spans {
 		if span.lineBreak {
 			flush()
@@ -1024,7 +1183,11 @@ func flowWords(spans []FlowSpan, fallback func(flowStyle) (flowStyle, bool)) ([]
 			hard = hard || span.hard || breaks > 1
 			at = span.line
 			last = span.style
+			tab = 0
 			continue
+		}
+		if span.tabTo > 0 {
+			tab = span.tabTo
 		}
 		// The decision to fall back is made once for the whole span, not
 		// word by word. A token set partly in the document's font and
@@ -1069,7 +1232,8 @@ func flowWords(spans []FlowSpan, fallback func(flowStyle) (flowStyle, bool)) ([]
 					cur.styleOfHead = style
 					cur.fittedHead = span.fitted
 					cur.breaks, cur.hard, cur.line = breaks, hard, at
-					breaks, hard = 0, false
+					cur.tabTo, cur.at = tab, at
+					breaks, hard, tab = 0, false, 0
 				}
 				cur.parts = append(cur.parts, FlowSpan{
 					Text: chunk, style: style,
@@ -1146,7 +1310,7 @@ func mergeSpans(in []FlowSpan) []FlowSpan {
 		// already had, and with it permission to restyle that text.
 		if n := len(out); n > 0 && out[n-1].style.sameAs(s.style) &&
 			out[n-1].inserted == s.inserted && out[n-1].gap == 0 && s.gap == 0 &&
-			!out[n-1].lineBreak && !s.lineBreak {
+			!out[n-1].lineBreak && !s.lineBreak && out[n-1].tabTo == 0 && s.tabTo == 0 {
 			out[n-1].Text += s.Text
 			continue
 		}
@@ -1247,6 +1411,9 @@ func replaceInSpans(spans []FlowSpan, old, new string, mode matchMode,
 				line:      spans[s].line,
 				hard:      spans[s].hard,
 			})
+			if at == starts[s] && end == starts[s]+len(spans[s].Text) {
+				out[len(out)-1].tabTo, out[len(out)-1].tabGap = spans[s].tabTo, spans[s].tabGap
+			}
 			at = end
 		}
 	}
@@ -1264,6 +1431,12 @@ func replaceInSpans(spans []FlowSpan, old, new string, mode matchMode,
 			w, ok := spans[s].style.advance(text[at:end])
 			if !ok {
 				return 0, false
+			}
+			// A value that runs over a wide gap took the gap as it was
+			// drawn, not what its spaces measure.
+			if spans[s].tabTo > 0 && spans[s].tabGap > w &&
+				at == starts[s] && end == starts[s]+len(spans[s].Text) {
+				w = spans[s].tabGap
 			}
 			total += w
 			at = end
@@ -1343,8 +1516,16 @@ func groupLines(runs []*TextRun) []flowLine {
 	var out []flowLine
 	for i := 0; i < len(runs); {
 		j := i + 1
+		// What a page draws in a box of its own — a cell of a table —
+		// is no part of the line beside it (clip.go): written again as
+		// one line, the row stood in its first cell's box, and all of it
+		// that the box cut away was in the file and not on the page.
+		// Nor is what the page draws over a background it has painted
+		// since it drew the piece before: written in that piece's place,
+		// it would lie under the background (paintedOver).
 		for j < len(runs) && math.Abs(runs[j].Y-runs[i].Y) < 0.5 &&
-			runs[j].target == runs[i].target {
+			runs[j].target == runs[i].target && runs[j].clip.same(runs[i].clip) &&
+			!paintedOver(runs[j-1], runs[j]) {
 			j++
 		}
 		group := append([]*TextRun(nil), runs[i:j]...)
@@ -1364,7 +1545,7 @@ func groupLines(runs []*TextRun) []flowLine {
 // leading that does not change part-way down.
 func continuesFlow(first, prev, next flowLine, leading float64) (float64, bool) {
 	a, b := first.runs[0], next.runs[0]
-	if a.target != b.target || math.Abs(a.X-b.X) > 0.5 {
+	if a.target != b.target || math.Abs(a.X-b.X) > 0.5 || !a.clip.same(b.clip) {
 		return 0, false
 	}
 	size := a.FontSize
@@ -1430,43 +1611,14 @@ func newFlow(lines []flowLine, onChange func()) *Flow {
 			f.spans = append(f.spans, FlowSpan{Text: " ", lineBreak: true, line: i,
 				style: styleOf(line.runs[0]), FontName: line.runs[0].FontName})
 		}
-		var prev *TextRun
-		for _, run := range line.runs {
-			if run.Text == "" {
-				continue
-			}
-			// A document may set a line one fragment at a time, with the
-			// gaps that make the words carried by positioning rather than
-			// by spaces. Reading those runs straight through gives
-			// "ContractwithMarcoBianchi" and nothing matches. The gap is
-			// judged by the rule extraction uses, so a paragraph reads
-			// here the way PageText reports it.
-			if prev != nil {
-				gap := run.X - (prev.X + prev.Width)
-				if needsSpace(prev.Text, run.Text, gap, prev.spaceWidthPts()) {
-					f.spans = append(f.spans, FlowSpan{Text: " ",
-						style: styleOf(prev), FontName: prev.FontName})
-				}
-			}
-			// A run can carry gaps of its own, where one operation drew
-			// "9.2.1" and then moved the pen before "Messaggio". The
-			// reader sees two words there and so must this, or a
-			// replacement of the second one finds nothing to replace.
-			// The pieces are emitted with the same space between them
-			// that a gap between two runs gets.
-			for i, piece := range splitAtGaps(run) {
-				if i > 0 {
-					f.spans = append(f.spans, FlowSpan{Text: " ",
-						style: styleOf(run), FontName: run.FontName})
-				}
-				f.spans = append(f.spans, FlowSpan{
-					Text: piece, style: styleOf(run),
-					FontName: run.FontName, FontSize: run.FontSize,
-				})
-			}
-			prev = run
-		}
+		// The paragraph's own width stays what its runs measure, one
+		// after the other: what stands under which paragraph on the page
+		// is judged by it (columnShifts), as it always was. A line set
+		// in columns is measured with its gaps where it is written
+		// again (describeLines).
+		f.lineSpans(line)
 	}
+	f.drawn = drawn
 	f.describeLines(lines, drawn)
 	f.spans = mergeSpans(f.spans)
 	if len(f.spans) == 0 {
@@ -1512,6 +1664,7 @@ func (f *Flow) describeLines(lines []flowLine, drawn []float64) {
 			return
 		}
 		var texts []string
+		indent := lineIndent(lines[k])
 		set := 0.0
 		for i, w := range words {
 			if w.newline {
@@ -1520,12 +1673,17 @@ func (f *Flow) describeLines(lines []flowLine, drawn []float64) {
 			if i == 0 {
 				head[k] = w.spaceWidth + w.width
 			} else {
-				set += w.spaceWidth
+				gap := w.spaceWidth
+				// As wrapKept sets it: a word after a wide gap where
+				// it stood.
+				if to := w.tabTo - (indent + set); w.tabTo > 0 && to >= gap {
+					gap = to
+				}
+				set += gap
 			}
 			set += w.width
 			texts = append(texts, w.text())
 		}
-		indent := lineIndent(lines[k])
 		kept[k] = keptLine{text: strings.Join(texts, " "), indent: indent, natural: indent + set}
 		end[k] = math.Max(drawn[k], kept[k].natural)
 		col = math.Max(col, end[k])
@@ -1700,13 +1858,13 @@ func replaceFlows(flows []*Flow, old, new string, pageHeight float64,
 	// wider (replaceInSpans). With anew, the paragraphs an earlier
 	// replacement left with their lines kept are wrapped anew as well:
 	// the lines they then give back are room on the page.
-	plan := func(keep, short, anew bool) ([]*flowPlan, int, error) {
+	plan := func(keep, short, anew, whole bool) ([]*flowPlan, int, error) {
 		plans := make([]*flowPlan, len(flows))
 		n := 0
 		for i, f := range flows {
 			if !f.holds(old) {
 				if anew && f.lastPlan != nil && f.lastPlan.same != nil {
-					if p, err := f.planSpansAs(f.spans, false); err == nil {
+					if p, err := f.planSpansAs(f.spans, planHow{}); err == nil {
 						plans[i] = p
 					}
 				}
@@ -1718,9 +1876,32 @@ func replaceFlows(flows []*Flow, old, new string, pageHeight float64,
 			if count == 0 {
 				continue
 			}
-			p, err := f.planSpansAs(spans, keep && fitted)
+			// In a box of its own (flow_clip.go), a token meant to be
+			// read is not drawn narrower than the hair a line is
+			// allowed: one that is alone on its line was drawn as narrow
+			// as its value, at any cost to its letters, where the
+			// shorter stand-in or the caller's bar was the answer. A
+			// token set below the size a reader reads — a stand-in that
+			// is matched, not read — is drawn into its value's place as
+			// it always was.
+			how := planHow{keep: keep && fitted, hair: f.clip() != nil && !matched(floor, f)}
+			// And where the page has had no room for it any other way,
+			// such a stand-in keeps the lines of its box as they are
+			// (whole): the box holds no line more, and a line of it
+			// is drawn as narrow as it must be.
+			if whole && f.clip() != nil && fitted {
+				how = planHow{keep: true, whole: true}
+			}
+			p, err := f.planSpansAs(spans, how)
 			if err != nil {
 				return nil, 0, err
+			}
+			// A replacement that is not fitted lays its paragraph out
+			// again, as it always has; only one fitted to its value —
+			// the page a reader had, with a phrase replaced — is held
+			// to the columns of a line.
+			if !fitted {
+				p.tabsLost = false
 			}
 			plans[i] = p
 			n++
@@ -1733,20 +1914,35 @@ func replaceFlows(flows []*Flow, old, new string, pageHeight float64,
 	// value wrapped anew around that token; then every paragraph of
 	// the page wrapped anew, which is what a page was always given and
 	// takes the fewest lines; then the same three with the shorter
-	// stand-in, where the caller named one. Room is the two checks
-	// below, asked before anything is written (roomFor). Where no plan
-	// has room the last is written, and the checks refuse it.
-	type attempt struct{ keep, short, anew bool }
-	tries := []attempt{{true, false, false}, {false, false, false}, {false, false, true}}
+	// stand-in, where the caller named one. Room is the checks below,
+	// asked before anything is written (roomFor). Where no plan has
+	// room the last is written, and the checks refuse it.
+	//
+	// Of the plans the page has room for, one that leaves every column
+	// of a row where it stood is taken before one that does not (the
+	// shorter stand-in in a cell, before the token and the cell after
+	// it moved over); where none does, the first with room is written,
+	// as it always was.
+	type attempt struct{ keep, short, anew, whole bool }
+	tries := []attempt{{keep: true}, {}, {anew: true}}
 	if alt != "" {
-		tries = append(tries, attempt{true, true, false}, attempt{false, true, false}, attempt{false, true, true})
+		tries = append(tries, attempt{keep: true, short: true}, attempt{short: true}, attempt{short: true, anew: true})
 	}
-	var plans []*flowPlan
-	var down []float64
-	var n int
+	// Last, for a stand-in that is matched and not read: the lines of a
+	// box kept whole (planHow.whole).
+	for _, f := range flows {
+		if f.clip() != nil && matched(floor, f) {
+			tries = append(tries, attempt{keep: true, whole: true})
+			break
+		}
+	}
+	var plans, roomy []*flowPlan
+	var down, roomyDown []float64
+	var n, roomyN int
 	var firstErr error
+	settled := false
 	for _, t := range tries {
-		p, m, err := plan(t.keep, t.short, t.anew)
+		p, m, err := plan(t.keep, t.short, t.anew, t.whole)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -1760,12 +1956,20 @@ func replaceFlows(flows []*Flow, old, new string, pageHeight float64,
 		// then leave it room (columnShifts).
 		d := columnShifts(flows, p)
 		plans, n, down = p, m, d
-		if roomFor(flows, p, d, pageHeight, pictures) {
+		room, columns := roomFor(flows, p, d, pageHeight, pictures)
+		if room && columns {
+			settled = true
 			break
+		}
+		if room && roomy == nil {
+			roomy, roomyN, roomyDown = p, m, d
 		}
 	}
 	if plans == nil {
 		return 0, firstErr
+	}
+	if !settled && roomy != nil {
+		plans, n, down = roomy, roomyN, roomyDown
 	}
 	for i, f := range flows {
 		extra := 0.0
@@ -1789,6 +1993,10 @@ func replaceFlows(flows []*Flow, old, new string, pageHeight float64,
 	// And one that grew into a picture has put its last lines under it,
 	// or over it: the same answer.
 	if err := checkPictures(flows, pictures); err != nil {
+		return 0, err
+	}
+	// And one that left the box its page cuts it to (flow_clip.go).
+	if err := checkClips(flows); err != nil {
 		return 0, err
 	}
 	return n, nil

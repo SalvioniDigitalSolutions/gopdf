@@ -180,11 +180,17 @@ func checkPictures(flows []*Flow, pictures []pictureBox) error {
 }
 
 // roomFor says whether the page holds the paragraphs as plans would
-// write them, each moved down by what down gives it: the two checks
-// above, asked before anything is written. A paragraph with no plan
-// stands in the lines it has.
+// write them, each moved down by what down gives it: the checks above
+// and that of flow_clip.go, asked before anything is written. A
+// paragraph with no plan stands in the lines it has.
+//
+// columns says, of a page that has room, that every word a plan writes
+// stands where it stood after a wide gap (flow_tabs.go). That is a
+// preference among the plans a page has room for, not a refusal: a row
+// with a column moved over is the copy the page was always given.
 func roomFor(flows []*Flow, plans []*flowPlan, down []float64,
-	pageHeight float64, pictures []pictureBox) bool {
+	pageHeight float64, pictures []pictureBox) (room, columns bool) {
+	columns = true
 	for i, f := range flows {
 		s := standing{lines: f.curLines}
 		if plans[i] != nil {
@@ -196,13 +202,23 @@ func roomFor(flows []*Flow, plans []*flowPlan, down []float64,
 			s.shift = down[i]
 		}
 		if _, off := f.below(s, pageHeight); off {
-			return false
+			return false, false
 		}
 		if _, in := f.intoPicture(s, pictures); in {
-			return false
+			return false, false
+		}
+		p := plans[i]
+		if p == nil {
+			p = f.lastPlan
+		}
+		if _, out := f.outOfClip(s, p); out {
+			return false, false
+		}
+		if plans[i] != nil && plans[i].tabsLost {
+			columns = false
 		}
 	}
-	return true
+	return true, columns
 }
 
 // --- fitting a token to the width it replaces ---

@@ -116,6 +116,16 @@ type TextRun struct {
 	// than the resource name the page happens to give it.
 	renderMode int
 	baseFont   string
+	// clip is the box the page cuts its drawing to where the run is
+	// drawn (clipBox), nil where it cuts to nothing narrower than the
+	// page; upright says its baseline runs from left to right across
+	// the page, which is what the box is measured against.
+	clip    *clipBox
+	upright bool
+	// paint is the record of what the page paints (paintLog), and
+	// painted how much of it had been painted when the run was drawn.
+	paint   *paintLog
+	painted int
 
 	// style carries a pending restyle, applied when the run is written.
 	style *TextStyle
@@ -343,6 +353,12 @@ type runScanner struct {
 	// pattern paints its cell as often as the filled area takes, and
 	// says what it says once.
 	patterns map[*rawStream]bool
+	// outer is the clip in force where the form being read is drawn:
+	// what it draws is cut to it as well.
+	outer *clipBox
+	// paint records the areas the page fills, in the order it fills
+	// them (clip.go).
+	paint *paintLog
 }
 
 // contentToken is a lexed content-stream token with its byte span.
@@ -471,6 +487,15 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 	tm, tlm := identityMatrix, identityMatrix
 	st := textState{horizScale: 1}
 	var stStack []textState
+	// The clip in force, and the path under construction that may
+	// become one (clip.go).
+	clip := sc.outer
+	var clipStack []*clipBox
+	var path pathBox
+	clipPending := false
+	if sc.paint == nil {
+		sc.paint = &paintLog{}
+	}
 
 	tokens, cut := tokenizeContentLimited(target.content)
 	if cut {
@@ -635,6 +660,10 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			horizScale:  st.horizScale,
 			fontSizeRaw: st.fontSize,
 			fillOp:      st.fillOp,
+			clip:        clip,
+			upright:     full[0] > 0 && math.Abs(full[1]) <= 1e-6*math.Abs(full[0]),
+			paint:       sc.paint,
+			painted:     len(sc.paint.fills),
 		}
 		if placed {
 			run.codeAt, run.codeW = codeAt, codeW
@@ -665,12 +694,51 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			if len(ctmStack) < 64 {
 				ctmStack = append(ctmStack, ctm)
 				stStack = append(stStack, st)
+				clipStack = append(clipStack, clip)
 			}
 		case "Q":
 			if n := len(ctmStack); n > 0 {
-				ctm, st = ctmStack[n-1], stStack[n-1]
-				ctmStack, stStack = ctmStack[:n-1], stStack[:n-1]
+				ctm, st, clip = ctmStack[n-1], stStack[n-1], clipStack[n-1]
+				ctmStack, stStack, clipStack = ctmStack[:n-1], stStack[:n-1], clipStack[:n-1]
 			}
+		case "m", "l":
+			path.add(ctm, num(0), num(1))
+		case "c":
+			path.add(ctm, num(0), num(1))
+			path.add(ctm, num(2), num(3))
+			path.add(ctm, num(4), num(5))
+		case "v", "y":
+			path.add(ctm, num(0), num(1))
+			path.add(ctm, num(2), num(3))
+		case "re":
+			x, y, w, h := num(0), num(1), num(2), num(3)
+			path.add(ctm, x, y)
+			path.add(ctm, x+w, y)
+			path.add(ctm, x+w, y+h)
+			path.add(ctm, x, y+h)
+		case "W", "W*":
+			clipPending = true
+		case "n", "f", "F", "f*", "S", "s", "B", "B*", "b", "b*":
+			// A path that is filled covers what was drawn under it.
+			if c := string(op)[0]; c == 'f' || c == 'F' || c == 'B' || c == 'b' {
+				sc.paint.fill(path.onPage(sc.mediaBox), clip)
+			}
+			// The operator that ends a path makes the clip asked for
+			// while it was built.
+			if clipPending {
+				clip = path.clipWithin(clip, sc.mediaBox)
+			}
+			path, clipPending = pathBox{}, false
+		case "sh":
+			// A shading fills what the clip leaves of the page.
+			sc.paint.fill(clip, nil)
+		case "EI":
+			// An inline image covers the unit square it is drawn in.
+			var unit pathBox
+			for _, c := range [][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}} {
+				unit.add(ctm, c[0], c[1])
+			}
+			sc.paint.fill(unit.onPage(sc.mediaBox), clip)
 		case "cm":
 			if len(operands) >= 6 {
 				var m matrix
@@ -682,7 +750,18 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		case "Do":
 			if len(operands) >= 1 {
 				if n, ok := operands[0].val.(Name); ok {
+					// A picture covers the unit square it is drawn in.
+					if sc.isImage(n, resources) {
+						var unit pathBox
+						for _, c := range [][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}} {
+							unit.add(ctm, c[0], c[1])
+						}
+						sc.paint.fill(unit.onPage(sc.mediaBox), clip)
+					}
+					was := sc.outer
+					sc.outer = clip
 					sc.scanForm(n, resources, ctm, depth)
+					sc.outer = was
 				}
 			}
 		case "BT":
@@ -813,6 +892,20 @@ func arrayElementSpans(data []byte, tok contentToken) [][2]int {
 		out = append(out, [2]int{body + t.start, body + t.end})
 	}
 	return out
+}
+
+// isImage reports whether a name the page draws with Do is a picture.
+func (sc *runScanner) isImage(name Name, resources any) bool {
+	res, ok := sc.r.resolve(resources).(Dict)
+	if !ok {
+		return false
+	}
+	xobjects, ok := sc.r.resolve(res["XObject"]).(Dict)
+	if !ok {
+		return false
+	}
+	stm, ok := sc.r.resolve(xobjects[name]).(*rawStream)
+	return ok && sc.r.resolve(stm.dict["Subtype"]) == Name("Image")
 }
 
 // scanForm descends into a form XObject, making its copied content stream
@@ -955,7 +1048,12 @@ func (sc *runScanner) scanPattern(name Name, resources any, base matrix, depth i
 	}
 	target := &editTarget{content: content, resources: patRes, stream: writable, tiled: true}
 	sc.targets = append(sc.targets, target)
+	// A cell is painted wherever its pattern fills: no one clip of the
+	// page is its own.
+	was := sc.outer
+	sc.outer = nil
 	sc.scan(target, patRes, inner, depth+1)
+	sc.outer = was
 }
 
 // copiedStream returns a document's copy of a source stream, creating it
