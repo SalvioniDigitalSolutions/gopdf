@@ -13,6 +13,14 @@ import (
 type fontInfo struct {
 	decoder *fontDecoder
 	name    Name // resource name in the page's /Font dictionary
+	// src and dict are the document and the font's dictionary, kept for
+	// what is asked of the font program only when a code reads as
+	// nothing (unread.go); ink remembers the answers.
+	src       *Reader
+	dict      Dict
+	ink       map[uint32]bool
+	shapes    *glyphFont
+	shapesSet bool
 
 	cid      bool
 	encode   map[rune][]byte // text -> character code(s)
@@ -59,6 +67,8 @@ type fontInfo struct {
 // newFontInfo builds encoding and metric tables for one font resource.
 func newFontInfo(r *Reader, name Name, dict Dict, decoder *fontDecoder) *fontInfo {
 	fi := &fontInfo{
+		src:      r,
+		dict:     dict,
 		decoder:  decoder,
 		name:     name,
 		cid:      decoder.cid,

@@ -631,9 +631,24 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	// Text. Literal and pattern matches are found across runs first, so
 	// a word a content stream split in two is still caught.
 	matched := rd.matchesInChains(sc.runs)
+	// And the page as its glyphs read where a span's replacement text
+	// says otherwise: a value found in either reading takes the span,
+	// whole (actualtext.go).
+	var inGlyphs map[*TextRun][][2]int
+	if alt := glyphReadingRuns(sc.runs); alt != nil {
+		inGlyphs = rd.matchesInChains(alt)
+	}
+	unread := spansTakenWhole(matched, inGlyphs)
 	for _, run := range sc.runs {
 		if err := rd.redactRun(page, run, areas, matched[run]); err != nil {
 			return err
+		}
+	}
+	for _, run := range unread {
+		run.target.splices = append(run.target.splices, splice{run.start, run.end, nil})
+		run.replaced = true
+		if run.glyphs != nil {
+			rd.removedText = append(rd.removedText, run.glyphs.text)
 		}
 	}
 
@@ -702,7 +717,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	rd.planPaths(page, pageTarget, areas, pi.mediaBox)
 
 	// Write the redacted content back.
-	newContent, err := applySplices(pageTarget.content, pageTarget.splices)
+	newContent, err := applySplices(pageTarget.content, pageTarget.settledSplices())
 	if err != nil {
 		return err
 	}
@@ -736,7 +751,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		if !ok {
 			continue
 		}
-		data, err := applySplices(target.content, target.splices)
+		data, err := applySplices(target.content, target.settledSplices())
 		if err != nil {
 			return err
 		}
@@ -874,6 +889,13 @@ func (rd *Redactor) redactRun(page int, run *TextRun, areas []rect, matched [][2
 // measured with the run's own font metrics — and, in a run whose own
 // moves part its words, where its codes were drawn (movedCharSpans).
 func runSpanX(run *TextRun, lo, hi int) (float64, float64) {
+	// A run in a span whose text is not shared out code by code goes
+	// whole, and is as wide as it was drawn: its text is not what its
+	// codes spell, and measuring it by the font's map measured other
+	// glyphs.
+	if run.inSpanAsOne() {
+		return run.X, run.X + run.Width
+	}
 	if spans := movedCharSpans(run); spans != nil && lo < hi && hi <= len(spans) {
 		return run.X + spans[lo][0], run.X + spans[hi-1][1]
 	}

@@ -748,12 +748,14 @@ func (u *Updater) materialize() error {
 				// untouched.
 				p.formEdited = true
 			}
-			content, err := applySplices(t.content, t.splices)
+			content, err := applySplices(t.content, t.settledSplices())
 			if err != nil {
 				return err
 			}
 			t.content = content
 			t.splices = nil
+			// The spans stood where the content was; it is another now.
+			t.spans = nil
 			if t.stream != nil {
 				// A form XObject: rewrite the object's own stream.
 				t.stream.data = content

@@ -127,6 +127,19 @@ type TextRun struct {
 	paint   *paintLog
 	painted int
 
+	// span is the marked-content sequence with replacement text the run
+	// stands in, nil for any other run; glyphs is what the run read as
+	// before that text was put over it (actualtext.go), and glyphOf, on
+	// the copy of a run made to match that reading, the run it is of.
+	// pieceCodes gives, for each of pieces, the codes it drew.
+	span       *actualSpan
+	glyphs     *glyphReading
+	glyphOf    *TextRun
+	pieceCodes [][2]int
+	// unreadAt holds the places, among the run's codes, of those that
+	// read as nothing and draw something (unread.go).
+	unreadAt []int
+
 	// style carries a pending restyle, applied when the run is written.
 	style *TextStyle
 	// owner registers new fonts when a restyle changes the typeface.
@@ -143,6 +156,9 @@ type editTarget struct {
 	// tiled marks the cell of a tiling pattern: what it draws stands
 	// wherever the pattern is painted, not at one place on the page.
 	tiled bool
+	// spans are the marked-content sequences with replacement text that
+	// hold a show-text operation (actualtext.go).
+	spans []*actualSpan
 }
 
 type splice struct {
@@ -359,6 +375,12 @@ type runScanner struct {
 	// paint records the areas the page fills, in the order it fills
 	// them (clip.go).
 	paint *paintLog
+	// unread counts the glyphs drawn visibly that read as nothing and
+	// stand in no span with replacement text, and unreadAt holds where
+	// they are drawn (unread.go).
+	unread        int
+	unreadAt      [][4]float64
+	unreadInWords int
 }
 
 // contentToken is a lexed content-stream token with its byte span.
@@ -504,6 +526,38 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 	var operands []contentToken
 	opStart := 0
 
+	// The marked-content sequences open at this point of the stream: for
+	// each, the span it opened or nil. Of nested spans the outermost is
+	// the one read: its text stands for everything inside.
+	var marked []*actualSpan
+	var active *actualSpan
+	spanFrom := 0
+	closeSpan := func() {
+		span := active
+		active = nil
+		span.apply()
+		// What reads as nothing in a span whose text is read is spoken
+		// for by that text.
+		if !span.applied {
+			for _, run := range span.runs {
+				sc.unread += len(run.unreadAt)
+				sc.unreadAt = append(sc.unreadAt, run.unreadBoxes()...)
+				sc.unreadInWords += run.unreadInWords()
+			}
+		}
+		// The page's runs are those that read as something.
+		kept := sc.runs[:spanFrom]
+		for _, run := range sc.runs[spanFrom:] {
+			if run.Text != "" {
+				kept = append(kept, run)
+			}
+		}
+		sc.runs = kept
+		if len(span.runs) > 0 {
+			target.spans = append(target.spans, span)
+		}
+	}
+
 	translateLine := func(tx, ty float64) {
 		tlm = matrix{tlm[0], tlm[1], tlm[2], tlm[3],
 			tx*tlm[0] + ty*tlm[2] + tlm[4], tx*tlm[1] + ty*tlm[3] + tlm[5]}
@@ -537,6 +591,8 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		// the run's own text it follows a digit.
 		var spaceAt, tightAt []int
 		var drawn []textPiece
+		var pieceCodes [][2]int
+		var unreadAt []int
 		pendingGap := 0.0
 		for pi, piece := range pieces {
 			switch v := piece.(type) {
@@ -606,6 +662,18 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 						start: pieceSpans[pi][0], end: pieceSpans[pi][1],
 						from: at, to: text.Len(),
 					})
+					pieceCodes = append(pieceCodes, [2]int{len(codeText), len(codeText) + len(spans)})
+				}
+				// Mode 3 draws nothing, and mode 7 only cuts.
+				if st.renderMode != 3 && st.renderMode != 7 {
+					for _, n := range spans {
+						if n == 0 {
+							for _, k := range fi.unreadCodes(v, spans) {
+								unreadAt = append(unreadAt, len(codeText)+k)
+							}
+							break
+						}
+					}
 				}
 				codeText = append(codeText, spans...)
 				encoded = append(encoded, v...)
@@ -669,8 +737,25 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			run.codeAt, run.codeW = codeAt, codeW
 			run.emPts = st.fontSize * st.horizScale / 1000 * math.Hypot(full[0], full[1])
 		}
-		if run.Text != "" {
+		run.unreadAt = unreadAt
+		run.pieceCodes = pieceCodes
+		noteUnread := func() {
+			sc.unread += len(run.unreadAt)
+			sc.unreadAt = append(sc.unreadAt, run.unreadBoxes()...)
+			sc.unreadInWords += run.unreadInWords()
+		}
+		switch {
+		case active != nil:
+			// A run in a span is kept until the span closes, whatever it
+			// reads as: the span's text is put over all of them.
+			run.span = active
+			active.runs = append(active.runs, run)
 			sc.runs = append(sc.runs, run)
+		case run.Text != "":
+			sc.runs = append(sc.runs, run)
+			noteUnread()
+		default:
+			noteUnread()
 		}
 		tm = matrix{1, 0, 0, 1, widthText, 0}.mul(tm)
 	}
@@ -690,6 +775,25 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			opStart = tok.start
 		}
 		switch string(op) {
+		case "BMC":
+			marked = append(marked, nil)
+		case "BDC":
+			var opened *actualSpan
+			if active == nil && len(operands) >= 2 {
+				if text, props, ok := actualTextOf(r, resources, operands[1].val); ok {
+					opened = &actualSpan{text: text, props: props,
+						propStart: operands[1].start, propEnd: operands[1].end}
+					active, spanFrom = opened, len(sc.runs)
+				}
+			}
+			marked = append(marked, opened)
+		case "EMC":
+			if n := len(marked); n > 0 {
+				if marked[n-1] != nil && marked[n-1] == active {
+					closeSpan()
+				}
+				marked = marked[:n-1]
+			}
 		case "q":
 			if len(ctmStack) < 64 {
 				ctmStack = append(ctmStack, ctm)
@@ -866,6 +970,10 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			}
 		}
 		operands = operands[:0]
+	}
+	// A span the stream never closes ends with the stream.
+	if active != nil {
+		closeSpan()
 	}
 }
 
@@ -1190,12 +1298,14 @@ func (run *TextRun) applySplice(codes []byte, mode FitMode) {
 func (e *EditablePage) flush() error {
 	for _, t := range e.targets {
 		if len(t.splices) > 0 {
-			content, err := applySplices(t.content, t.splices)
+			content, err := applySplices(t.content, t.settledSplices())
 			if err != nil {
 				return err
 			}
 			t.content = content
 			t.splices = nil
+			// The spans stood where the content was; it is another now.
+			t.spans = nil
 			if t.stream != nil {
 				// Rewrite the copied XObject with the edited content.
 				data, err := flateCompress(content)

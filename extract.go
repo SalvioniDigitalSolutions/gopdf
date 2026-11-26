@@ -93,6 +93,32 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		tm = matrix{1, 0, 0, 1, dx, 0}.mul(tm)
 	}
 
+	// A marked-content sequence with replacement text reads as that text
+	// where it says something and something else than its glyphs do
+	// (actualtext.go). What is shown inside one is held back until it
+	// closes: spanGlyphs is what the glyphs read, spanLead what stands
+	// before the first of them (a line break, a space, or nothing), and
+	// spanCodes how many codes were shown.
+	var marked []bool
+	inSpan, spanCodes := false, 0
+	spanText, spanLead := "", ""
+	var spanGlyphs strings.Builder
+	closeSpan := func() {
+		inSpan = false
+		if spanCodes == 0 {
+			return
+		}
+		text := spanGlyphs.String()
+		if replacementReads(spanText, text) {
+			text = spanText
+		}
+		if text != "" {
+			ex.sb.WriteString(spanLead)
+			ex.sb.WriteString(text)
+			ex.started = true
+		}
+	}
+
 	show := func(s String) {
 		if cur == nil || ex.sb.Len() > maxExtractedText {
 			return
@@ -111,7 +137,33 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		across := -dx*uy + dy*ux
 
 		text := cur.decode(s)
-		if text != "" {
+		if inSpan {
+			step := 1
+			if cur.cid {
+				step = 2
+			}
+			first := spanCodes == 0
+			spanCodes += len(s) / step
+			lead := ""
+			before := ex.sb.String()
+			if spanGlyphs.Len() > 0 {
+				before = spanGlyphs.String()
+			}
+			switch {
+			case (ex.started || !first) && math.Abs(across) > 0.5:
+				lead = "\n"
+			case (ex.started || !first) && text != "" && needsSpace(before, text, along,
+				cur.spaceWidth(fontSize, horizScale)*scale):
+				lead = " "
+			}
+			if first {
+				spanLead = lead
+			} else {
+				spanGlyphs.WriteString(lead)
+			}
+			spanGlyphs.WriteString(text)
+			ex.lastY = y
+		} else if text != "" {
 			switch {
 			case ex.started && math.Abs(across) > 0.5:
 				ex.sb.WriteByte('\n')
@@ -132,6 +184,10 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 	for {
 		tok, err := p.next()
 		if err == io.EOF {
+			// A span the stream never closes ends with the stream.
+			if inSpan {
+				closeSpan()
+			}
 			return
 		}
 		if err != nil {
@@ -156,6 +212,25 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 			return 0
 		}
 		switch string(op) {
+		case "BMC":
+			marked = append(marked, false)
+		case "BDC":
+			opens := false
+			if !inSpan && len(operands) >= 2 {
+				if text, _, ok := actualTextOf(ex.r, resources, operands[1]); ok {
+					opens, inSpan, spanCodes = true, true, 0
+					spanText, spanLead = text, ""
+					spanGlyphs.Reset()
+				}
+			}
+			marked = append(marked, opens)
+		case "EMC":
+			if n := len(marked); n > 0 {
+				if marked[n-1] && inSpan {
+					closeSpan()
+				}
+				marked = marked[:n-1]
+			}
 		case "q":
 			if len(gsStack) < 64 {
 				gsStack = append(gsStack, saved{ctm, cur, fontSize,
@@ -414,6 +489,13 @@ type fontDecoder struct {
 	// info carries the font's advance widths, so extraction can tell a
 	// gap that is a space from one that merely continues a word.
 	info *fontInfo
+	// guessed marks a simple font that carries a /ToUnicode map and whose
+	// encoding table is no more than a guess: a TrueType font that names
+	// no encoding picks its glyphs by its own character map, and the
+	// table read for it is the Windows one whatever it draws. A code its
+	// map leaves out reads as nothing there, not as the character the
+	// guess has at that number (unread.go).
+	guessed bool
 }
 
 func newFontDecoders(r *Reader, resources any) *fontDecoders {
@@ -440,6 +522,8 @@ func (fd *fontDecoders) get(name Name) *fontDecoder {
 			d.encoding = textEncoding(fd.r, f)
 			d.named = namedEncoding(fd.r, f, d.encoding)
 			d.shown = shownEncoding(fd.r, f, d.encoding)
+			d.guessed = d.toUnicode != nil && fd.r.resolve(f["Encoding"]) == nil &&
+				fd.r.resolve(f["Subtype"]) == Name("TrueType")
 		}
 		d.info = newFontInfo(fd.r, name, f, d)
 	}
@@ -505,6 +589,9 @@ func (d *fontDecoder) decodeSpans(s String) (string, []int) {
 		switch {
 		case tu != "":
 			sb.WriteString(tu)
+		case d.guessed:
+			// Unread: what the glyph is, the map does not say and the
+			// table cannot know.
 		case d.encoding != nil:
 			if r := d.encoding[byte(code)]; r != 0 {
 				sb.WriteRune(r)

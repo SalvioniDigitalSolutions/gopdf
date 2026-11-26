@@ -193,6 +193,11 @@ func pseudonymize(r *Reader, w io.Writer, subs []Pseudonym, acrossLines bool) (P
 		if err != nil {
 			return PseudonymizeResult{}, fmt.Errorf("gopdf: page %d: %w", i, err)
 		}
+		// A value drawn under replacement text that says something else
+		// is in no text this writes again (actualtext.go).
+		if err := page.valueUnderOtherText(clean, matchWords); err != nil {
+			return PseudonymizeResult{}, fmt.Errorf("gopdf: page %d: %w", i, err)
+		}
 		// Every width-fitted substitution on the page is settled at once.
 		// Each run is rewritten from the bytes the document holds, so
 		// doing one mapping and then another would build the second

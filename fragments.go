@@ -133,6 +133,13 @@ func (r *Reader) PageTextFragments(page int) (frags []TextFragment, err error) {
 	for _, run := range sc.runs {
 		text := spacedFragmentText(run)
 		advances, widths := fragmentAdvances(run, text)
+		if run.inSpanAsOne() {
+			// The text of a span stands over the run as one piece: its
+			// characters share the run's width evenly, and the codes it
+			// was not shared out to are no holes in it.
+			text = run.Text
+			advances, widths = evenAdvances(run, text)
+		}
 		out = append(out, TextFragment{
 			Text:       text,
 			Advances:   advances,
@@ -301,4 +308,18 @@ func fragmentText(run *TextRun) string {
 		at += n
 	}
 	return b.String()
+}
+
+// evenAdvances places the characters of text evenly over a run's width.
+func evenAdvances(run *TextRun, text string) (advances, widths []float64) {
+	n := utf8.RuneCountInString(text)
+	if n == 0 {
+		return nil, nil
+	}
+	w := run.Width / float64(n)
+	for i := 0; i < n; i++ {
+		advances = append(advances, w*float64(i))
+		widths = append(widths, w)
+	}
+	return append(advances, run.Width), widths
 }

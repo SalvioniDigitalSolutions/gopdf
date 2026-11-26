@@ -41,8 +41,13 @@ func TestRedact_MarkedContentAndXFA(t *testing.T) {
 		if bytes.Contains(body, []byte("xfa:datasets")) {
 			seenXFA = true
 		}
-		if bytes.Contains(body, []byte("ActualText")) {
+		// The span is still there; its replacement text, which named
+		// the value, is not (actualtext.go).
+		if bytes.Contains(body, []byte("BDC")) {
 			seenSpan = true
+			if bytes.Contains(body, []byte("ActualText")) {
+				t.Fatalf("a span taken out kept its replacement text:\n%s", body)
+			}
 		}
 	}
 	if !seenXFA || !seenSpan {

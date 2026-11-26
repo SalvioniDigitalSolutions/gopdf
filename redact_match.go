@@ -416,6 +416,11 @@ func (c runChain) chainRanges(lo, hi int) map[*TextRun][][2]int {
 			to += c.elided[i]
 		}
 		if from < to {
+			// Any part of a run in a span whose text is not shared out
+			// code by code is all of it (actualtext.go).
+			if run.inSpanAsOne() {
+				from, to = 0, len(run.Text)
+			}
 			out[run] = append(out[run], [2]int{from, to})
 		}
 	}
