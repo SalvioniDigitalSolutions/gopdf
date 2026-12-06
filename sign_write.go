@@ -3,7 +3,10 @@ package gopdf
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"fmt"
+	"hash"
 	"strings"
 )
 
@@ -44,8 +47,15 @@ func (u *Updater) Sign(opts SignOptions) error {
 	if opts.ReservedBytes <= 0 {
 		opts.ReservedBytes = defaultSigReserve
 	}
+	if opts.CertifyPermissions < 0 || opts.CertifyPermissions > 3 {
+		return fmt.Errorf("gopdf: CertifyPermissions must be 0, 1, 2, or 3")
+	}
+	existing := u.r.Signatures()
+	if opts.CertifyPermissions > 0 && len(existing) > 0 {
+		return fmt.Errorf("gopdf: a certifying signature must be the first signature on the document")
+	}
 	// A certifying signature may forbid the very change being made.
-	for _, s := range u.r.Signatures() {
+	for _, s := range existing {
 		if s.Certified && s.Permissions == 1 {
 			return fmt.Errorf("gopdf: %q certifies the document and forbids any change",
 				s.Field)
@@ -59,11 +69,28 @@ func (u *Updater) Sign(opts SignOptions) error {
 // hangs the field off the document's form and first page.
 func (u *Updater) prepareSignature() error {
 	opts := u.signing
+	subFilter := Name("adbe.pkcs7.detached")
+	if opts.PAdES {
+		subFilter = Name("ETSI.CAdES.detached")
+	}
 	sig := Dict{
 		"Type":      Name("Sig"),
 		"Filter":    Name("Adobe.PPKLite"),
-		"SubFilter": Name("adbe.pkcs7.detached"),
+		"SubFilter": subFilter,
 		"M":         String(strings.Trim(pdfDate(opts.signingTime()), "()")),
+	}
+	if opts.CertifyPermissions > 0 {
+		sig["Reference"] = Array{
+			Dict{
+				"Type":            Name("SigRef"),
+				"TransformMethod": Name("DocMDP"),
+				"TransformParams": Dict{
+					"Type": Name("TransformParams"),
+					"P":    int64(opts.CertifyPermissions),
+					"V":    Name("1.2"),
+				},
+			},
+		}
 	}
 	for key, value := range map[Name]string{
 		"Name": opts.Name, "Reason": opts.Reason,
@@ -102,6 +129,12 @@ func (u *Updater) prepareSignature() error {
 
 	newRoot := cloneDict(root)
 	newRoot["AcroForm"] = newAcro
+	if opts.CertifyPermissions > 0 {
+		perms, _ := u.r.resolve(newRoot["Perms"]).(Dict)
+		newPerms := cloneDict(perms)
+		newPerms["DocMDP"] = Ref{Num: u.sigValueNum}
+		newRoot["Perms"] = newPerms
+	}
 	u.set(rootRef.Num, newRoot)
 
 	pageNum, ok := u.r.pageObjectNumber(0)
@@ -175,7 +208,10 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	}
 	copy(file[at+len(sigByteRangeKey):], text.String())
 
-	digest := sha256.New()
+	var digest hash.Hash = sha256.New()
+	if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
+		digest = sha512.New()
+	}
 	digest.Write(file[:open])
 	digest.Write(file[contentsEnd:])
 

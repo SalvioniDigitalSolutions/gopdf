@@ -194,12 +194,14 @@ footer { border-top: 1px solid var(--border); margin-top: 4rem; padding-top: 1.5
   <div class="badges">
     <span class="badge">No cgo</span>
     <span class="badge">Zero dependencies</span>
+    <span class="badge">100% offline</span>
     <span class="badge plain">MIT licensed</span>
     <span class="badge plain">Go 1.22+</span>
   </div>
   <p>The document writer, the file parser, the TrueType subsetter, the stream
   filters and the encryption are all implemented in this repository. Nothing
-  wraps a native PDF library.</p>
+  wraps a native PDF library, and nothing ever makes a network request or
+  sends data off the device.</p>
 </header>
 
 <h2 id="install">Install</h2>
@@ -1135,8 +1137,10 @@ process. Only its <code>Sign</code> method is called, once, over a SHA-256
 digest.</p>
 
 <h3>What actually gets signed</h3>
-<p>The signature blob is detached PKCS#7 (<code>adbe.pkcs7.detached</code>) over
-a SHA-256 digest of the whole file <em>except the blob itself</em>. That
+<p>The signature blob is detached CMS/PKCS#7 — either
+<code>adbe.pkcs7.detached</code> or PAdES (<code>ETSI.CAdES.detached</code>
+when <code>PAdES: true</code>) — supporting RSA, ECDSA (SHA-256) and Ed25519
+(SHA-512) over the whole file <em>except the blob itself</em>. That
 exclusion is the awkward part of signing a PDF: the file has to be laid out
 first, the signature computed over the finished bytes, and the result patched
 back in without moving anything. gopdf writes fixed-width placeholders for
@@ -1146,18 +1150,31 @@ offset the cross-reference table records stays correct.</p>
 <p><code>ReservedBytes</code> sizes the placeholder and defaults to 8&nbsp;KiB,
 which fits an ordinary certificate chain. If the blob does not fit, signing
 fails with a message telling you the size it needed rather than producing a
-truncated signature.</p>
+truncated signature. Set <code>CertifyPermissions</code> (1, 2 or 3) to apply
+a certifying <code>/DocMDP</code> signature, <code>TimestampFunc</code> with
+<code>BuildTimestampToken</code> to embed a local offline RFC&nbsp;3161
+timestamp, and <code>Updater.AddDSS</code> to append a PAdES-LTV
+<code>/DSS</code> validation store.</p>
 
-<h3>Reading signatures</h3>
-<p>Reading works on any file, not just ones gopdf wrote.</p>
+<h3>Reading and verifying signatures</h3>
+<p>Reading and verification work on any file, not just ones gopdf wrote.</p>
 <pre><code><span class="k">for</span> _, s := <span class="k">range</span> r.<span class="f">Signatures</span>() {
-	fmt.<span class="f">Printf</span>(<span class="s">"%s signed %s at %s\n"</span>, s.Signer, s.Reason, s.When)
+	err := s.<span class="f">Verify</span>()   <span class="c">// ByteRange, file digest, and CMS signature</span>
+	fmt.<span class="f">Printf</span>(<span class="s">"%s signed %s at %s (valid=%v)\n"</span>, s.Signer, s.Reason, s.When, err == <span class="k">nil</span>)
 	<span class="k">if</span> !s.CoversWholeFile {
 		fmt.<span class="f">Println</span>(<span class="s">"  ⚠ the file was changed after this signature"</span>)
 	}
 	<span class="k">if</span> s.Certified {
 		fmt.<span class="f">Printf</span>(<span class="s">"  certifying, DocMDP level %d\n"</span>, s.Permissions)
 	}
+	<span class="c">// Validate the signing chain strictly offline against explicit roots:</span>
+	chains, err := s.<span class="f">VerifyWith</span>(x509.VerifyOptions{Roots: rootPool})
+	<span class="c">// If an RFC 3161 timestamp is present:</span>
+	<span class="k">if</span> s.Timestamp != <span class="k">nil</span> {
+		_ = s.<span class="f">VerifyTimestamp</span>()
+		_, _ = s.<span class="f">VerifyTimestampWith</span>(x509.VerifyOptions{Roots: rootPool})
+	}
+	_, _ = chains, err
 }</code></pre>
 <p><code>CoversWholeFile</code> is the field to check. A signature whose
 <code>ByteRange</code> stops short of the end of the file was signed before
@@ -1166,18 +1183,24 @@ something else was appended, and only vouches for the part it covers.
 restricts later changes; gopdf refuses to modify a document certified at level
 1, which forbids any change at all.</p>
 <div class="note warn">
-<p><strong>Validity is not trust.</strong> <code>Signatures</code> reports what
-a document claims and whether the bytes still match it. Deciding whether the
-signing certificate is one you trust — chain building, revocation, policy — is
-your application's job, with <code>crypto/x509</code>. gopdf hands you the
-certificate; it does not vouch for it.</p>
+<p><strong>Strictly offline verification.</strong> <code>Verify</code> checks
+cryptographic integrity without validating trust. <code>VerifyWith</code> and
+<code>VerifyTimestampWith</code> validate the certificate chain purely
+offline using Go's verifier and require an explicit, non-nil
+<code>x509.NewCertPool()</code> in <code>opts.Roots</code>. Passing
+<code>nil</code> roots or an OS-backed <code>x509.SystemCertPool()</code> is
+refused so verification can never delegate to platform trust engines that
+might perform outbound AIA, OCSP or CRL network fetches.</p>
 </div>
-<p>Signing adds no timestamp from a time-stamping authority: the recorded time
-is what the signer claimed. A signature is <code>adbe.pkcs7.detached</code>
-with SHA-256, which every current viewer understands.</p>
+<p>gopdf never contacts a remote time-stamping authority or revocation server
+on its own: timestamps and <code>/DSS</code> validation data are constructed,
+embedded and verified completely locally.</p>
 
 <h2 id="design">Design notes</h2>
 <ul>
+<li><strong>Air-gapped by construction:</strong> the library imports no
+networking packages, collects no telemetry, and enforces offline-only X.509
+certificate verification so nothing ever leaves the local device.</li>
 <li>The writer emits objects in a single pass with pre-assigned object
 numbers, then writes the cross-reference table from recorded offsets.
 Unencrypted output is byte-for-byte <strong>deterministic</strong>.</li>
@@ -1491,7 +1514,8 @@ this is the shape of it.</p>
 <tr><td><code>Merge</code>, <code>ExtractPages</code></td><td>Join documents, or pull pages out.</td></tr>
 <tr><td><code>Rewrite</code></td><td>Emit only what the document still reaches, dropping superseded objects.</td></tr>
 <tr><td><code>Encrypt</code></td><td>AES-128 or AES-256 with per-field permissions.</td></tr>
-<tr><td><code>Updater.Sign</code>, <code>SignOptions</code>, <code>Signature</code></td><td>Sign, and read the signatures already there.</td></tr>
+<tr><td><code>Updater.Sign</code>, <code>SignOptions</code>, <code>Signature</code>, <code>Verify</code>, <code>VerifyWith</code></td><td>Sign (PKCS#7 or PAdES), read, and verify signatures offline against explicit roots.</td></tr>
+<tr><td><code>BuildTimestampToken</code>, <code>VerifyTimestamp</code>, <code>VerifyTimestampWith</code>, <code>Reader.DSS</code>, <code>Updater.AddDSS</code></td><td>Local offline RFC&nbsp;3161 timestamps and PAdES-LTV <code>/DSS</code> validation stores.</td></tr>
 </tbody>
 </table>
 
@@ -1535,12 +1559,13 @@ matrix and their text extracts — but authoring one is not supported.</li>
 <li>Redaction removes content, not structural names such as a font's
 <code>/BaseFont</code>. Vector artwork straddling the edge of an area is
 covered but not deleted; <code>PartialArtwork</code> reports it.</li>
-<li>Signing produces the blob and the byte range; trust decisions and
-timestamps from a TSA are left to the caller.</li>
+<li>Signature and timestamp verification run strictly offline against
+caller-supplied <code>x509.NewCertPool()</code> roots; querying remote TSA,
+OCSP or CRL servers is intentionally left out of the library.</li>
 </ul>
 
 <h3>Roadmap</h3>
-<p>CID-keyed CFF subsetting · PAdES timestamps · certificate security
+<p>CID-keyed CFF subsetting · certificate security
 handlers · mesh shadings and tiling patterns · PDF/A conformance ·
 linearization · reflow that cascades across pages.</p>
 
