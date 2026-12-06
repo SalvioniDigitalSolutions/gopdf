@@ -41,8 +41,9 @@ type jpxImage struct {
 	planes        [][]int32
 
 	// From the boxes around the codestream, when there are any.
-	enumCS    int // 16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK; 0 unsaid
-	alpha     int // the component that is opacity, or -1
+	enumCS    int    // 16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK; 0 unsaid
+	icc       []byte // embedded ICC profile from colr box (meth 2 or 3)
+	alpha     int    // the component that is opacity, or -1
 	palette   [][]int32
 	palDepth  []int
 	palMapped []int // for each output channel, the palette column, or -1
@@ -224,10 +225,12 @@ func jpxBoxes(data []byte, visit func(kind string, body []byte) error) error {
 func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 	switch kind {
 	case "colr":
-		// Only the first colour specification counts, and only an
-		// enumerated one says anything this reads.
-		if len(b) >= 7 && b[0] == 1 && img.enumCS == 0 {
+		// First colour specification wins: meth 1 is enumerated CS,
+		// meth 2/3 carry an embedded ICC profile (ISO/IEC 15444-1 §I.5.3.3).
+		if len(b) >= 7 && b[0] == 1 && img.enumCS == 0 && len(img.icc) == 0 {
 			img.enumCS = int(binary.BigEndian.Uint32(b[3:]))
+		} else if len(b) > 3 && (b[0] == 2 || b[0] == 3) && img.enumCS == 0 && len(img.icc) == 0 {
+			img.icc = append([]byte(nil), b[3:]...)
 		}
 	case "pclr":
 		if len(b) < 3 {

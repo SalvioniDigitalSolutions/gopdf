@@ -3,6 +3,7 @@ package gopdf
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image/png"
 	"math/rand"
 	"os"
@@ -395,6 +396,109 @@ func TestJBIG2IntermediateRegionIsHeld(t *testing.T) {
 	only := joinSegs(jbig2PageInfo(jbW, jbH), encodeGenericSeg(1, 36, full, pic, 0, false))
 	if _, err := decodeJBIG2(only, nil, jbW, jbH); err == nil {
 		t.Error("a stream that draws nothing decoded without complaint")
+	}
+}
+
+// TestJBIG2TPGDONContextOrderAgainstPoppler verifies that genericContext
+// puts every template's adaptive pixels in the exact bit positions ITU-T
+// T.88 Figures 3–6 specify. When a pixel's neighbourhood produces the
+// fixed typical-prediction context (0x9B25, 0x0795, 0x00E5, 0x0195),
+// both pixel coding and TPGDON share that probability state; any other
+// bit permutation desynchronizes the MQ coder relative to Poppler.
+func TestJBIG2TPGDONContextOrderAgainstPoppler(t *testing.T) {
+	const w, h = 64, 48
+	for template := 0; template < 4; template++ {
+		src := newBitmap(w, h)
+		state := uint32(0x12345678 + template)
+		for y := 0; y < h; y++ {
+			if y >= 24 && y < 32 {
+				copy(src.pix[y*w:(y+1)*w], src.pix[(y-1)*w:y*w])
+				continue
+			}
+			for x := 0; x < w; x++ {
+				state = state*1664525 + 1013904223
+				if state>>31 != 0 {
+					src.set(x, y, 1)
+				}
+			}
+		}
+		// Explicitly plant the exact T.88 neighbourhood for tpgdonContext(template)
+		// around (16, 10) so the TPGDON probability state is guaranteed to be hit
+		// during normal pixel coding.
+		at := defaultAT(template)
+		wantCtx := tpgdonContext(template)
+		cx, cy := 16, 10
+		setBit := func(dx, dy, bit int) {
+			src.set(cx+dx, cy+dy, byte((wantCtx>>bit)&1))
+		}
+		switch template {
+		case 0:
+			setBit(at[3][0], at[3][1], 15)
+			setBit(-1, -2, 14)
+			setBit(0, -2, 13)
+			setBit(1, -2, 12)
+			setBit(at[2][0], at[2][1], 11)
+			setBit(at[1][0], at[1][1], 10)
+			setBit(-2, -1, 9)
+			setBit(-1, -1, 8)
+			setBit(0, -1, 7)
+			setBit(1, -1, 6)
+			setBit(2, -1, 5)
+			setBit(at[0][0], at[0][1], 4)
+			setBit(-4, 0, 3)
+			setBit(-3, 0, 2)
+			setBit(-2, 0, 1)
+			setBit(-1, 0, 0)
+		case 1:
+			setBit(-1, -2, 12)
+			setBit(0, -2, 11)
+			setBit(1, -2, 10)
+			setBit(2, -2, 9)
+			setBit(-2, -1, 8)
+			setBit(-1, -1, 7)
+			setBit(0, -1, 6)
+			setBit(1, -1, 5)
+			setBit(2, -1, 4)
+			setBit(at[0][0], at[0][1], 3)
+			setBit(-3, 0, 2)
+			setBit(-2, 0, 1)
+			setBit(-1, 0, 0)
+		case 2:
+			setBit(-1, -2, 9)
+			setBit(0, -2, 8)
+			setBit(1, -2, 7)
+			setBit(-2, -1, 6)
+			setBit(-1, -1, 5)
+			setBit(0, -1, 4)
+			setBit(1, -1, 3)
+			setBit(at[0][0], at[0][1], 2)
+			setBit(-2, 0, 1)
+			setBit(-1, 0, 0)
+		case 3:
+			setBit(-3, -1, 9)
+			setBit(-2, -1, 8)
+			setBit(-1, -1, 7)
+			setBit(0, -1, 6)
+			setBit(1, -1, 5)
+			setBit(at[0][0], at[0][1], 4)
+			setBit(-4, 0, 3)
+			setBit(-3, 0, 2)
+			setBit(-2, 0, 1)
+			setBit(-1, 0, 0)
+		}
+		if got := genericContext(src, cx, cy, template, at); got != wantCtx {
+			t.Fatalf("template %d planted context = 0x%x, want 0x%x", template, got, wantCtx)
+		}
+		stream := joinSegs(jbig2PageInfo(w, h),
+			encodeGenericSeg(1, 38, jbig2Region{w: w, h: h}, src, template, true))
+		pix, err := decodeJBIG2(stream, nil, w, h)
+		if err != nil {
+			t.Fatalf("template %d: %v", template, err)
+		}
+		mine := &bitmap{w: w, h: h, pix: pix}
+		comparePixels(t, fmt.Sprintf("dense TPGDON template %d vs original", template), mine, src)
+		comparePixels(t, fmt.Sprintf("dense TPGDON template %d vs Poppler", template), mine,
+			popplerDecodeJBIG2(t, stream, w, h))
 	}
 }
 

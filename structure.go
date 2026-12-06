@@ -34,6 +34,8 @@ type StructNode struct {
 	// Lang is the element's language, where it differs from the
 	// document's.
 	Lang string
+	// Namespace is the PDF 2.0 namespace URI (/NS) of this element, if any.
+	Namespace string
 	// Page is the page the element's content sits on, or -1 when the
 	// element has no content of its own.
 	Page int
@@ -136,6 +138,11 @@ func (s *structReader) node(d Dict, depth int) *StructNode {
 	n.ActualText = text("ActualText")
 	if l, ok := s.r.resolve(d["Lang"]).(String); ok {
 		n.Lang = decodeTextString(l)
+	}
+	if nsDict, ok := s.r.resolve(d["NS"]).(Dict); ok {
+		if uri, ok := s.r.resolve(nsDict["NS"]).(String); ok {
+			n.Namespace = decodeTextString(uri)
+		}
 	}
 	if pg, ok := d["Pg"].(Ref); ok {
 		n.Page = s.r.pageIndexOf(pg)

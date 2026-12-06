@@ -29,8 +29,7 @@ func (rn *renderer) drawAnnotations(page Dict, base matrix, depth int) {
 		if rn.annotationSkipped(a) {
 			continue
 		}
-		stm := rn.appearanceStream(a)
-		if stm == nil || rn.layerHidden(a["OC"]) {
+		if rn.layerHidden(a["OC"]) {
 			continue
 		}
 		rect := floatArray(rn.r, a["Rect"])
@@ -38,6 +37,11 @@ func (rn *renderer) drawAnnotations(page Dict, base matrix, depth int) {
 			continue
 		}
 		normalizeRect(rect)
+		stm := rn.appearanceStream(a)
+		if stm == nil {
+			rn.drawSynthesizedAnnotation(a, rect, base)
+			continue
+		}
 		content, err := rn.r.decodeStream(stm.dict, stm.data)
 		if err != nil {
 			continue
@@ -173,4 +177,239 @@ func boxPath(bb []float64, m matrix) *rasterPath {
 	}
 	p.close()
 	return &p
+}
+
+// drawSynthesizedAnnotation paints a clean fallback appearance for an
+// annotation dictionary that omits /AP /N (ISO 32000-1 §12.5.5).
+func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matrix) {
+	sub, _ := rn.r.resolve(a["Subtype"]).(Name)
+	if sub == "" {
+		return
+	}
+	rgb := [3]float64{1, 0.92, 0.24} // sensible default yellow
+	switch sub {
+	case "Underline", "StrikeOut", "Squiggly", "Square", "Circle", "Line", "Polygon", "PolyLine", "Stamp", "Redact":
+		rgb = [3]float64{0.86, 0.2, 0.2}
+	case "Ink":
+		rgb = [3]float64{0.08, 0.24, 0.7}
+	case "Caret":
+		rgb = [3]float64{0, 0.47, 0.84}
+	case "FreeText":
+		rgb = [3]float64{1, 0.98, 0.86}
+	case "Watermark":
+		rgb = [3]float64{0.6, 0.6, 0.6}
+	}
+	if arr := floatArray(rn.r, a["C"]); len(arr) > 0 {
+		rgb = componentsToRGB(arr, rgb)
+	}
+	alpha := 1.0
+	if ca, ok := toFloat(rn.r.resolve(a["CA"])); ok {
+		alpha = clamp01(ca)
+	}
+	borderW := 1.0
+	if bs, ok := rn.r.resolve(a["BS"]).(Dict); ok {
+		if w, ok := toFloat(rn.r.resolve(bs["W"])); ok && w >= 0 {
+			borderW = w
+		}
+	} else if bd := floatArray(rn.r, a["Border"]); len(bd) >= 3 {
+		borderW = bd[2]
+	}
+
+	strokeW := borderW * matrixScale(base)
+	if strokeW < 0.75 {
+		strokeW = 0.75
+	}
+	strokePath := func(p *rasterPath, col [3]float64, al float64) {
+		if p.empty() {
+			return
+		}
+		out := strokeOutline(p, strokeStyle{width: strokeW, miterLimit: 10, cap: 1, join: 1})
+		rn.paint(out, false, col, al, nil, blendNormal)
+	}
+
+	// Helper extracting quad rectangles from /QuadPoints, falling back to /Rect.
+	quads := func() [][4]float64 {
+		qp := floatArray(rn.r, a["QuadPoints"])
+		if len(qp) >= 8 {
+			var out [][4]float64
+			for i := 0; i+7 < len(qp); i += 8 {
+				minX, maxX := qp[i], qp[i]
+				minY, maxY := qp[i+1], qp[i+1]
+				for k := 2; k < 8; k += 2 {
+					if qp[i+k] < minX {
+						minX = qp[i+k]
+					}
+					if qp[i+k] > maxX {
+						maxX = qp[i+k]
+					}
+					if qp[i+k+1] < minY {
+						minY = qp[i+k+1]
+					}
+					if qp[i+k+1] > maxY {
+						maxY = qp[i+k+1]
+					}
+				}
+				out = append(out, [4]float64{minX, minY, maxX, maxY})
+			}
+			return out
+		}
+		return [][4]float64{{rect[0], rect[1], rect[2], rect[3]}}
+	}
+
+	switch sub {
+	case "Highlight":
+		al := alpha
+		if _, hasCA := a["CA"]; !hasCA {
+			al = 0.4
+		}
+		for _, q := range quads() {
+			rn.paint(boxPath(q[:], base), false, rgb, al, nil, blendMultiply)
+		}
+	case "Underline":
+		for _, q := range quads() {
+			var p rasterPath
+			x0, y0 := base.apply(q[0], q[1]+0.5)
+			x1, y1 := base.apply(q[2], q[1]+0.5)
+			p.moveTo(point{x0, y0})
+			p.lineTo(point{x1, y1})
+			strokePath(&p, rgb, alpha)
+		}
+	case "StrikeOut":
+		for _, q := range quads() {
+			var p rasterPath
+			ym := (q[1] + q[3]) / 2
+			x0, y0 := base.apply(q[0], ym)
+			x1, y1 := base.apply(q[2], ym)
+			p.moveTo(point{x0, y0})
+			p.lineTo(point{x1, y1})
+			strokePath(&p, rgb, alpha)
+		}
+	case "Squiggly":
+		for _, q := range quads() {
+			var p rasterPath
+			step := 3.0
+			amp := 1.5
+			first := true
+			up := false
+			for ux := q[0]; ux <= q[2]; ux += step {
+				uy := q[1]
+				if up {
+					uy += amp
+				}
+				up = !up
+				dx, dy := base.apply(ux, uy)
+				if first {
+					p.moveTo(point{dx, dy})
+					first = false
+				} else {
+					p.lineTo(point{dx, dy})
+				}
+			}
+			strokePath(&p, rgb, alpha)
+		}
+	case "Square", "FreeText", "Stamp", "Redact", "Watermark":
+		if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
+			fillAl := alpha
+			if sub == "Redact" {
+				fillAl = alpha * 0.25
+			}
+			rn.paint(boxPath(rect, base), false, componentsToRGB(ic, rgb), fillAl, nil, blendNormal)
+		} else if sub == "FreeText" || sub == "Watermark" {
+			fillAl := alpha
+			if sub == "Watermark" {
+				fillAl = alpha * 0.35
+			}
+			rn.paint(boxPath(rect, base), false, rgb, fillAl, nil, blendNormal)
+		}
+		strokePath(boxPath(rect, base), rgb, alpha)
+	case "Circle":
+		cx, cy := (rect[0]+rect[2])/2, (rect[1]+rect[3])/2
+		rx, ry := (rect[2]-rect[0])/2, (rect[3]-rect[1])/2
+		const k = 0.5522847498
+		var p rasterPath
+		pt := func(ux, uy float64) point {
+			x, y := base.apply(ux, uy)
+			return point{x, y}
+		}
+		p.moveTo(pt(cx+rx, cy))
+		p.curveTo(pt(cx+rx, cy+ry*k), pt(cx+rx*k, cy+ry), pt(cx, cy+ry))
+		p.curveTo(pt(cx-rx*k, cy+ry), pt(cx-rx, cy+ry*k), pt(cx-rx, cy))
+		p.curveTo(pt(cx-rx, cy-ry*k), pt(cx-rx*k, cy-ry), pt(cx, cy-ry))
+		p.curveTo(pt(cx+rx*k, cy-ry), pt(cx+rx, cy-ry*k), pt(cx+rx, cy))
+		p.close()
+		if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
+			rn.paint(&p, false, componentsToRGB(ic, rgb), alpha, nil, blendNormal)
+		}
+		strokePath(&p, rgb, alpha)
+	case "Line":
+		if l := floatArray(rn.r, a["L"]); len(l) >= 4 {
+			var p rasterPath
+			x0, y0 := base.apply(l[0], l[1])
+			x1, y1 := base.apply(l[2], l[3])
+			p.moveTo(point{x0, y0})
+			p.lineTo(point{x1, y1})
+			strokePath(&p, rgb, alpha)
+		}
+	case "Polygon", "PolyLine":
+		if v := floatArray(rn.r, a["Vertices"]); len(v) >= 4 {
+			var p rasterPath
+			for i := 0; i+1 < len(v); i += 2 {
+				dx, dy := base.apply(v[i], v[i+1])
+				if i == 0 {
+					p.moveTo(point{dx, dy})
+				} else {
+					p.lineTo(point{dx, dy})
+				}
+			}
+			if sub == "Polygon" {
+				p.close()
+				if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
+					rn.paint(&p, false, componentsToRGB(ic, rgb), alpha, nil, blendNormal)
+				}
+			}
+			strokePath(&p, rgb, alpha)
+		}
+	case "Ink":
+		if il, ok := rn.r.resolve(a["InkList"]).(Array); ok {
+			for _, st := range il {
+				coords := floatArray(rn.r, st)
+				if len(coords) < 4 {
+					continue
+				}
+				var p rasterPath
+				for i := 0; i+1 < len(coords); i += 2 {
+					dx, dy := base.apply(coords[i], coords[i+1])
+					if i == 0 {
+						p.moveTo(point{dx, dy})
+					} else {
+						p.lineTo(point{dx, dy})
+					}
+				}
+				strokePath(&p, rgb, alpha)
+			}
+		}
+	case "Text":
+		// Classic sticky-note icon: filled rectangle with dark border + 3 lines.
+		rn.paint(boxPath(rect, base), false, rgb, alpha, nil, blendNormal)
+		strokePath(boxPath(rect, base), [3]float64{0.2, 0.2, 0.2}, alpha)
+		w, h := rect[2]-rect[0], rect[3]-rect[1]
+		for _, frac := range []float64{0.3, 0.5, 0.7} {
+			var ln rasterPath
+			x0, y0 := base.apply(rect[0]+w*0.2, rect[1]+h*frac)
+			x1, y1 := base.apply(rect[2]-w*0.2, rect[1]+h*frac)
+			ln.moveTo(point{x0, y0})
+			ln.lineTo(point{x1, y1})
+			strokePath(&ln, [3]float64{0.2, 0.2, 0.2}, alpha)
+		}
+	case "Caret":
+		var p rasterPath
+		x0, y0 := base.apply(rect[0], rect[1])
+		xm, ym := base.apply((rect[0]+rect[2])/2, rect[3])
+		x1, y1 := base.apply(rect[2], rect[1])
+		p.moveTo(point{x0, y0})
+		p.lineTo(point{xm, ym})
+		p.lineTo(point{x1, y1})
+		p.close()
+		rn.paint(&p, false, rgb, alpha, nil, blendNormal)
+	}
 }

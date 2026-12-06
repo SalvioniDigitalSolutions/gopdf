@@ -103,8 +103,15 @@ func indexOf(list []int, v int) int {
 // rebuildPageTree writes the flattened /Pages node and pins each surviving
 // page's inherited attributes onto the page itself.
 func (u *Updater) rebuildPageTree() error {
-	if u.pageOrder == nil {
+	if u.pageOrder == nil && len(u.appendedPages) == 0 {
 		return nil
+	}
+	order := u.pageOrder
+	if order == nil {
+		order = make([]int, u.r.NumPages())
+		for i := range order {
+			order[i] = i
+		}
 	}
 	root, _ := u.r.resolve(u.r.trailer["Root"]).(Dict)
 	pagesRef, ok := root["Pages"].(Ref)
@@ -116,8 +123,8 @@ func (u *Updater) rebuildPageTree() error {
 		return fmt.Errorf("gopdf: malformed page tree root")
 	}
 
-	kids := make(Array, 0, len(u.pageOrder))
-	for _, idx := range u.pageOrder {
+	kids := make(Array, 0, len(order)+len(u.appendedPages))
+	for _, idx := range order {
 		num, _ := u.r.pageObjectNumber(idx)
 		pi := u.r.pages[idx]
 		dict := cloneDict(u.pageDict(num, idx))
@@ -137,6 +144,15 @@ func (u *Updater) rebuildPageTree() error {
 		}
 		u.set(num, dict)
 		kids = append(kids, Ref{Num: num})
+		for _, ap := range u.appendedPages {
+			if ap.afterPage == idx {
+				if pd, ok := u.changed[ap.pageNum].(Dict); ok {
+					pd["Parent"] = pagesRef
+					u.set(ap.pageNum, pd)
+				}
+				kids = append(kids, Ref{Num: ap.pageNum})
+			}
+		}
 	}
 
 	newRoot := cloneDict(pagesDict)

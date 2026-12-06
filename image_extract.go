@@ -547,6 +547,7 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
+	csObj := readColorSpace(r, im.stream.dict["ColorSpace"], 0)
 	maxVal := float64(int(1)<<uint(bpc) - 1)
 	if bpc == 16 {
 		// The reader reports 16-bit samples at 8-bit precision.
@@ -560,13 +561,39 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 	// numbers for each component; [1 0] turns a component around. An
 	// indexed image's pair maps to palette indices instead, where
 	// anything but the identity is vanishingly rare, so it is left be.
-	// unit returns component c's sample as a colour value in 0..1.
+	// unit returns component c's sample as a colour value in 0..1 (or
+	// in Lab's natural range when no /Decode overrides it).
+	dec := floatArray(r, im.stream.dict["Decode"])
 	unit := func(c int) float64 { return float64(px[c]) / maxVal }
-	if dec := floatArray(r, im.stream.dict["Decode"]); space != "Indexed" && len(dec) >= 2*comps {
+	if space != "Indexed" && len(dec) >= 2*comps {
 		unit = func(c int) float64 {
 			lo, hi := dec[2*c], dec[2*c+1]
-			return clamp01(lo + float64(px[c])/maxVal*(hi-lo))
+			v := lo + float64(px[c])/maxVal*(hi-lo)
+			if csObj != nil && csObj.lab != nil {
+				return v
+			}
+			return clamp01(v)
 		}
+	} else if csObj != nil && csObj.lab != nil && comps >= 3 {
+		rng := csObj.lab.rng
+		unit = func(c int) float64 {
+			t := float64(px[c]) / maxVal
+			switch c {
+			case 0:
+				return t * 100
+			case 1:
+				return rng[0] + t*(rng[1]-rng[0])
+			case 2:
+				return rng[2] + t*(rng[3]-rng[2])
+			}
+			return t
+		}
+	}
+
+	useCal := csObj != nil && csObj.isCalibrated()
+	var compBuf []float64
+	if useCal {
+		compBuf = make([]float64, comps)
 	}
 
 	for y := 0; y < h; y++ {
@@ -575,6 +602,23 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 		for x := 0; x < w; x++ {
 			for c := 0; c < comps; c++ {
 				px[c] = rd.next()
+			}
+			if useCal {
+				if space == "Indexed" {
+					compBuf[0] = float64(px[0])
+				} else {
+					for c := 0; c < comps; c++ {
+						compBuf[c] = unit(c)
+					}
+				}
+				rgb := csObj.toRGB(compBuf, [3]float64{})
+				out.SetNRGBA(x, y, color.NRGBA{
+					clampByte(rgb[0] * 255),
+					clampByte(rgb[1] * 255),
+					clampByte(rgb[2] * 255),
+					255,
+				})
+				continue
 			}
 			var col color.NRGBA
 			switch space {

@@ -1,0 +1,392 @@
+package gopdf
+
+import (
+	"bytes"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// Graphics writing parity (ISO 32000-1 §8.6.6, §8.7.3, §9.6.5, §11.3–11.4):
+// blend modes, transparency groups, tiling patterns, CMYK and spot/separation
+// colours, and Type 3 font authoring.
+
+// --- Blend Modes (§11.3.5) ---
+
+// BlendMode names a PDF transparency blend mode for Page.SetBlendMode.
+type BlendMode string
+
+const (
+	BlendNormal     BlendMode = "Normal"
+	BlendMultiply   BlendMode = "Multiply"
+	BlendScreen     BlendMode = "Screen"
+	BlendOverlay    BlendMode = "Overlay"
+	BlendDarken     BlendMode = "Darken"
+	BlendLighten    BlendMode = "Lighten"
+	BlendColorDodge BlendMode = "ColorDodge"
+	BlendColorBurn  BlendMode = "ColorBurn"
+	BlendHardLight  BlendMode = "HardLight"
+	BlendSoftLight  BlendMode = "SoftLight"
+	BlendDifference BlendMode = "Difference"
+	BlendExclusion  BlendMode = "Exclusion"
+	BlendHue        BlendMode = "Hue"
+	BlendSaturation BlendMode = "Saturation"
+	BlendColor      BlendMode = "Color"
+	BlendLuminosity BlendMode = "Luminosity"
+)
+
+// SetBlendMode sets the transparency blend mode (/BM) in the graphics state.
+// Use between Push and Pop to keep the effect scoped.
+func (p *Page) SetBlendMode(mode BlendMode) {
+	if mode == "" {
+		mode = BlendNormal
+	}
+	p.state.blend = mode
+	idx := p.doc.addExtGState(alphaState{
+		fill:        p.state.fillAlphaVal(),
+		stroke:      p.state.strokeAlphaVal(),
+		blend:       p.state.blend,
+		blackPtComp: p.state.blackPtComp,
+	})
+	p.op("/%s gs", p.resName("GS", idx+1))
+}
+
+// SetBlackPointCompensation sets PDF 2.0 /UseBlackPtComp ("ON", "OFF", or
+// "Default") in the graphics state (ISO 32000-2 §8.6.5.9).
+func (p *Page) SetBlackPointCompensation(mode string) {
+	p.state.blackPtComp = mode
+	idx := p.doc.addExtGState(alphaState{
+		fill:        p.state.fillAlphaVal(),
+		stroke:      p.state.strokeAlphaVal(),
+		blend:       p.state.blend,
+		blackPtComp: p.state.blackPtComp,
+	})
+	p.op("/%s gs", p.resName("GS", idx+1))
+}
+
+func (g gstate) fillAlphaVal() float64 {
+	if g.hasAlpha {
+		return g.fillAlpha
+	}
+	return 1
+}
+
+func (g gstate) strokeAlphaVal() float64 {
+	if g.hasAlpha {
+		return g.strokeAlpha
+	}
+	return 1
+}
+
+// --- Transparency Groups (§11.4) ---
+
+type pendingGroup struct {
+	buf      bytes.Buffer
+	state    gstate
+	stack    []gstate
+	isolated bool
+	knockout bool
+}
+
+// BeginGroup begins capturing drawing commands into a PDF transparency group
+// Form XObject (/Group << /S /Transparency /I isolated /K knockout >>).
+// Call EndGroup to finalize and paint the group onto the page.
+func (p *Page) BeginGroup(isolated, knockout bool) {
+	p.groupStack = append(p.groupStack, pendingGroup{
+		buf:      p.buf,
+		state:    p.state,
+		stack:    p.stack,
+		isolated: isolated,
+		knockout: knockout,
+	})
+	p.buf = bytes.Buffer{}
+	p.state = newGstate()
+	p.stack = nil
+}
+
+// EndGroup closes the innermost BeginGroup, registers the Form XObject with
+// its transparency group dictionary, and invokes it on the parent page.
+func (p *Page) EndGroup() {
+	n := len(p.groupStack)
+	if n == 0 {
+		return
+	}
+	saved := p.groupStack[n-1]
+	p.groupStack = p.groupStack[:n-1]
+	content := append([]byte(nil), p.buf.Bytes()...)
+	p.buf = saved.buf
+	p.state = saved.state
+	p.stack = saved.stack
+
+	xo := &formXObject{
+		bbox: [4]float64{0, 0, p.w, p.h},
+		group: Dict{
+			"Type": Name("Group"),
+			"S":    Name("Transparency"),
+			"CS":   Name("DeviceRGB"),
+			"I":    saved.isolated,
+			"K":    saved.knockout,
+		},
+		content:         content,
+		useDocResources: true,
+	}
+	idx := len(p.doc.xobjects)
+	p.doc.xobjects = append(p.doc.xobjects, xo)
+	p.op("/%s Do", p.resName("X", idx+1))
+}
+
+// --- Tiling Patterns (§8.7.3) ---
+
+// TilingPattern is a repeating vector cell created via Document.NewTilingPattern.
+type TilingPattern struct {
+	doc     *Document
+	index   int
+	w, h    float64
+	content []byte
+}
+
+// NewTilingPattern defines a colored repeating tiling pattern of size (w, h)
+// points. The draw callback receives a scratch Page sized (w, h) in standard
+// top-left coordinates.
+func (d *Document) NewTilingPattern(w, h float64, draw func(*Page)) *TilingPattern {
+	if w <= 0 {
+		w = 10
+	}
+	if h <= 0 {
+		h = 10
+	}
+	cell := &Page{doc: d, w: w, h: h, state: newGstate()}
+	if draw != nil {
+		draw(cell)
+	}
+	pat := &TilingPattern{
+		doc:     d,
+		index:   len(d.patterns),
+		w:       w,
+		h:       h,
+		content: append([]byte(nil), cell.buf.Bytes()...),
+	}
+	d.patterns = append(d.patterns, pat)
+	return pat
+}
+
+// SetFillPattern sets the fill colour space to /Pattern using pat.
+func (p *Page) SetFillPattern(pat *TilingPattern) {
+	if pat == nil {
+		return
+	}
+	p.state.fill = nil
+	p.op("/Pattern cs /%s scn", p.resName("P", pat.index+1))
+}
+
+// SetStrokePattern sets the stroke colour space to /Pattern using pat.
+func (p *Page) SetStrokePattern(pat *TilingPattern) {
+	if pat == nil {
+		return
+	}
+	p.state.stroke = nil
+	p.op("/Pattern CS /%s SCN", p.resName("P", pat.index+1))
+}
+
+// --- CMYK & Spot/Separation Colours (§8.6.4, §8.6.6.4) ---
+
+// SetFillCMYK sets the fill colour in DeviceCMYK (components in 0..1).
+func (p *Page) SetFillCMYK(c, m, y, k float64) {
+	p.state.fill = nil
+	p.op("%s %s %s %s k", fl(clamp01(c)), fl(clamp01(m)), fl(clamp01(y)), fl(clamp01(k)))
+}
+
+// SetStrokeCMYK sets the stroke colour in DeviceCMYK (components in 0..1).
+func (p *Page) SetStrokeCMYK(c, m, y, k float64) {
+	p.state.stroke = nil
+	p.op("%s %s %s %s K", fl(clamp01(c)), fl(clamp01(m)), fl(clamp01(y)), fl(clamp01(k)))
+}
+
+// SpotColor is a named Separation colour space with a DeviceCMYK fallback,
+// created via Document.DefineSpotColor.
+type SpotColor struct {
+	doc      *Document
+	index    int
+	name     string
+	fallback [4]float64
+}
+
+// DefineSpotColor registers a /Separation colour space named name (for example
+// "PANTONE 185 C") using fallbackCMYK as its alternate DeviceCMYK tint color.
+func (d *Document) DefineSpotColor(name string, fallbackCMYK [4]float64) *SpotColor {
+	if name == "" {
+		name = "Spot"
+	}
+	sc := &SpotColor{
+		doc:   d,
+		index: len(d.spotColors),
+		name:  name,
+		fallback: [4]float64{
+			clamp01(fallbackCMYK[0]), clamp01(fallbackCMYK[1]),
+			clamp01(fallbackCMYK[2]), clamp01(fallbackCMYK[3]),
+		},
+	}
+	d.spotColors = append(d.spotColors, sc)
+	return sc
+}
+
+// SetFillSpot sets the fill colour to a tint (0..1) of the spot colour sc.
+func (p *Page) SetFillSpot(sc *SpotColor, tint float64) {
+	if sc == nil {
+		return
+	}
+	p.state.fill = nil
+	p.op("/%s cs %s scn", p.resName("CS", sc.index+1), fl(clamp01(tint)))
+}
+
+// SetStrokeSpot sets the stroke colour to a tint (0..1) of the spot colour sc.
+func (p *Page) SetStrokeSpot(sc *SpotColor, tint float64) {
+	if sc == nil {
+		return
+	}
+	p.state.stroke = nil
+	p.op("/%s CS %s SCN", p.resName("CS", sc.index+1), fl(clamp01(tint)))
+}
+
+// --- Type 3 Font Authoring (§9.6.5) ---
+
+type type3Glyph struct {
+	r       rune
+	code    byte
+	name    string
+	width   float64
+	colored bool // true => d0 (glyph owns color), false => d1 (inherits fill color)
+	stream  []byte
+}
+
+// Type3Font builds a custom PDF Type 3 vector font whose glyphs are authored
+// with normal Page drawing commands and usable with Page.SetFont / Page.Text.
+type Type3Font struct {
+	doc        *Document
+	font       *Font
+	unitsPerEm float64
+	glyphs     map[rune]*type3Glyph
+	order      []*type3Glyph
+	nextCode   byte
+}
+
+// NewType3Font creates a custom Type 3 font on the document. unitsPerEm sets
+// the glyph coordinate square (commonly 1000). Call AddGlyph or AddMaskGlyph
+// to define glyphs, then pass t3.Font() to Page.SetFont.
+func (d *Document) NewType3Font(name string, unitsPerEm float64) *Type3Font {
+	if name == "" {
+		name = "CustomType3"
+	}
+	if unitsPerEm <= 0 {
+		unitsPerEm = 1000
+	}
+	t3 := &Type3Font{
+		doc:        d,
+		unitsPerEm: unitsPerEm,
+		glyphs:     make(map[rune]*type3Glyph),
+		nextCode:   1,
+	}
+	t3.font = &Font{
+		name:         name,
+		defaultWidth: int16(unitsPerEm * 0.6),
+		type3:        t3,
+	}
+	return t3
+}
+
+// Font returns the *Font handle to pass to Page.SetFont.
+func (t *Type3Font) Font() *Font { return t.font }
+
+// AddGlyph defines a coloured (d0) glyph for rune r with advance width (in
+// glyph units) drawn by draw on a scratch Page sized (unitsPerEm, unitsPerEm).
+func (t *Type3Font) AddGlyph(r rune, width float64, draw func(*Page)) {
+	t.addGlyph(r, width, true, draw)
+}
+
+// AddMaskGlyph defines an uncoloured (d1) glyph for rune r that inherits the
+// active fill colour wherever it is painted.
+func (t *Type3Font) AddMaskGlyph(r rune, width float64, draw func(*Page)) {
+	t.addGlyph(r, width, false, draw)
+}
+
+func (t *Type3Font) addGlyph(r rune, width float64, colored bool, draw func(*Page)) {
+	if int(t.nextCode) > 255 {
+		return
+	}
+	scratch := &Page{doc: t.doc, w: t.unitsPerEm, h: t.unitsPerEm, state: newGstate()}
+	if draw != nil {
+		draw(scratch)
+	}
+	var proc bytes.Buffer
+	if colored {
+		fmt.Fprintf(&proc, "%s 0 d0\n", fl(width))
+	} else {
+		fmt.Fprintf(&proc, "%s 0 0 0 %s %s d1\n", fl(width), fl(t.unitsPerEm), fl(t.unitsPerEm))
+	}
+	proc.Write(scratch.buf.Bytes())
+
+	if existing, ok := t.glyphs[r]; ok {
+		existing.width = width
+		existing.colored = colored
+		existing.stream = proc.Bytes()
+		return
+	}
+	code := t.nextCode
+	t.nextCode++
+	g := &type3Glyph{
+		r:       r,
+		code:    code,
+		name:    fmt.Sprintf("g%04X", r),
+		width:   width,
+		colored: colored,
+		stream:  proc.Bytes(),
+	}
+	t.glyphs[r] = g
+	t.order = append(t.order, g)
+}
+
+func (t *Type3Font) encode(s string) []byte {
+	out := make([]byte, 0, len(s))
+	for _, r := range s {
+		if g, ok := t.glyphs[r]; ok {
+			out = append(out, g.code)
+		} else {
+			out = append(out, 0)
+		}
+	}
+	return out
+}
+
+func (t *Type3Font) textWidth(s string, size float64) float64 {
+	total := 0.0
+	for _, r := range s {
+		if g, ok := t.glyphs[r]; ok {
+			total += g.width
+		} else {
+			total += t.unitsPerEm * 0.5
+		}
+	}
+	return total * size / t.unitsPerEm
+}
+
+// buildType3ToUnicode builds a single-byte /ToUnicode CMap mapping each
+// Type 3 glyph code back to its Unicode rune so text extraction works cleanly.
+func (t *Type3Font) buildType3ToUnicode() []byte {
+	var b strings.Builder
+	b.WriteString("/CIDInit /ProcSet findresource begin\n")
+	b.WriteString("12 dict begin begincmap\n")
+	b.WriteString("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n")
+	b.WriteString("/CMapName /Type3-UCS def /CMapType 2 def\n")
+	b.WriteString("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
+	sorted := append([]*type3Glyph(nil), t.order...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].code < sorted[j].code })
+	if len(sorted) > 0 {
+		fmt.Fprintf(&b, "%d beginbfchar\n", len(sorted))
+		for _, g := range sorted {
+			fmt.Fprintf(&b, "<%02X> <%04X>\n", g.code, g.r)
+		}
+		b.WriteString("endbfchar\n")
+	}
+	b.WriteString("endcmap CMapName currentdict /CMap defineresource pop end end\n")
+	return []byte(b.String())
+}

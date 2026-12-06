@@ -31,6 +31,8 @@ type offsetWriter struct {
 	// are encrypted with a key derived from the object being written.
 	crypt *stdCrypt
 	obj   int
+	// utf8Strings encodes non-ASCII text strings with a PDF 2.0 UTF-8 BOM.
+	utf8Strings bool
 }
 
 // encryptBytes protects data belonging to the object currently being
@@ -53,6 +55,15 @@ func (ow *offsetWriter) encryptBytes(data []byte, method cryptMethod) []byte {
 // the document is protected. Plain ASCII is written as a literal string
 // for readability; anything else becomes UTF-16BE, matching pdfTextString.
 func (ow *offsetWriter) pdfString(s string) {
+	if ow.utf8Strings && !isASCII(s) {
+		raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...)
+		if ow.crypt == nil {
+			ow.printf("<%X>", raw)
+			return
+		}
+		ow.pdfBytes(raw)
+		return
+	}
 	if ow.crypt == nil {
 		ow.str(pdfTextString(s))
 		return
@@ -178,7 +189,7 @@ func textStringBytes(s string) []byte {
 
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+		if s[i] >= 0x80 || (s[i] >= 0x18 && s[i] <= 0x1F) {
 			return false
 		}
 	}

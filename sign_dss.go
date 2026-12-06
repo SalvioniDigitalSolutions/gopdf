@@ -3,7 +3,6 @@ package gopdf
 import (
 	"crypto/sha1"
 	"encoding/hex"
-	"fmt"
 	"strings"
 	"time"
 )
@@ -98,7 +97,7 @@ func (r *Reader) DSS() *DSSData {
 // responses, and per-signature /VRI entries) into the catalog's /DSS
 // dictionary as an incremental update, leaving existing signatures intact.
 func (u *Updater) AddDSS(data DSSData) error {
-	catNum, cat, err := u.dssCatalogForEdit()
+	catNum, cat, err := u.catalogForEdit()
 	if err != nil {
 		return err
 	}
@@ -161,21 +160,4 @@ func (u *Updater) AddDSS(data DSSData) error {
 	cat["DSS"] = Ref{Num: dssNum}
 	u.set(catNum, cat)
 	return nil
-}
-
-func (u *Updater) dssCatalogForEdit() (int, Dict, error) {
-	rootRef, ok := u.r.trailer["Root"].(Ref)
-	if !ok {
-		return 0, nil, fmt.Errorf("gopdf: document catalog is not an indirect object")
-	}
-	if existing, ok := u.changed[rootRef.Num]; ok {
-		if d, ok := existing.(Dict); ok {
-			return rootRef.Num, cloneDict(d), nil
-		}
-	}
-	cat := u.r.Catalog()
-	if cat == nil {
-		return 0, nil, fmt.Errorf("gopdf: document has no catalog")
-	}
-	return rootRef.Num, cloneDict(cat), nil
 }

@@ -26,9 +26,10 @@ type RenderOpts struct {
 	// looking soft.
 	DPI float64
 	// IncludeText draws glyphs, using the outlines the document's own
-	// fonts carry. Fonts whose glyphs are addressed by name through the
-	// built-in encodings are the exception and are left undrawn;
-	// RenderPageDetail reports how many glyphs that came to.
+	// fonts carry (TrueType, OpenType/CFF, embedded Type 1, and Type 3
+	// glyph procedures). Unembedded fonts require SubstituteFont; any
+	// glyph without outlines is left undrawn and counted in
+	// RenderReport.Missing.
 	//
 	// Text that clips is followed whether or not this is set, because
 	// what a text clip removes is part of the artwork.
@@ -66,9 +67,9 @@ type RenderOpts struct {
 	// Transparent leaves untouched pixels clear instead of white.
 	Transparent bool
 	// SubstituteFont supplies a font program for a font the document
-	// names but does not embed, and for the Type 1 programs this package
-	// does not read. It is asked for TrueType or OpenType bytes and may
-	// return nil, in which case that font's glyphs are left undrawn.
+	// names but does not embed. It is asked for TrueType or OpenType
+	// bytes and may return nil, in which case that font's glyphs are
+	// left undrawn.
 	//
 	// A substitute provides shapes only: every advance still comes from
 	// the widths in the document, so the text lands where the document
@@ -99,11 +100,10 @@ func (r *Reader) RenderPage(page int, opts RenderOpts) (image.Image, error) {
 // RenderReport says what a render managed.
 //
 // Glyphs is how many were drawn and Missing how many were asked for and
-// could not be: a font whose program is not embedded, or one whose
-// glyphs are addressed by name through the built-in encodings this
-// package does not carry. A page that reports missing glyphs is a page
-// with holes in it, and the count is the only way to tell that apart
-// from a page that simply had little text.
+// could not be (for example, a font whose program is not embedded and
+// has no substitute). A page that reports missing glyphs is a page with
+// holes in it, and the count is the only way to tell that apart from a
+// page that simply had little text.
 type RenderReport struct {
 	Glyphs  int
 	Missing int
@@ -124,13 +124,24 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 	}()
 
 	pi := r.pages[page]
-	size, err := r.PageSize(page)
+	pb, err := r.PageBoxes(page)
 	if err != nil {
 		return nil, rep, err
 	}
-	scale := opts.dpi() / 72
-	w := int(math.Ceil(size.W * scale))
-	h := int(math.Ceil(size.H * scale))
+	vis := pb.EffectiveCropBox()
+	userUnit := pb.UserUnit
+	if userUnit <= 0 {
+		userUnit = 1
+	}
+	// Physical dimensions in points after applying /CropBox and /UserUnit.
+	visSize := PageSize{W: vis.Width() * userUnit, H: vis.Height() * userUnit}
+	if pi.rotate == 90 || pi.rotate == 270 {
+		visSize.W, visSize.H = visSize.H, visSize.W
+	}
+	dpiScale := opts.dpi() / 72
+	scale := dpiScale * userUnit
+	w := int(math.Ceil(visSize.W * dpiScale))
+	h := int(math.Ceil(visSize.H * dpiScale))
 	if w <= 0 || h <= 0 {
 		return nil, rep, fmt.Errorf("gopdf: page %d has no area", page+1)
 	}
@@ -154,11 +165,11 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 		return nil, rep, fmt.Errorf("gopdf: page %d: %w", page+1, err)
 	}
 
-	// PDF space has its origin at the bottom left of the media box and
+	// PDF space has its origin at the bottom left of the visible box and
 	// runs upwards; the picture runs downwards from the top left.
-	base := matrix{scale, 0, 0, -scale, -pi.mediaBox[0] * scale, pi.mediaBox[3] * scale}
+	base := matrix{scale, 0, 0, -scale, -vis.LLX * scale, vis.URY * scale}
 	if pi.rotate != 0 {
-		base = rotationMatrix(pi.rotate, size, scale).mul(base)
+		base = rotationMatrix(pi.rotate, visSize, dpiScale).mul(base)
 	}
 
 	rn := &renderer{r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
@@ -212,6 +223,21 @@ type renderState struct {
 	fillPattern Name
 	// mode is how a paint combines with what is under it.
 	mode blendMode
+	// Colour reproduction & overprint state (ISO 32000-1 §8.6.7, §10.3-10.5).
+	intent          Name
+	strokeOverprint bool
+	fillOverprint   bool
+	overprintMode   int
+	fillCMYK        [4]float64
+	fillIsCMYK      bool
+	strokeCMYK      [4]float64
+	strokeIsCMYK    bool
+	transfer        [4]pdfFunction
+	hasTransfer     bool
+	bgFunc          pdfFunction
+	ucrFunc         pdfFunction
+	halftone        *Halftone
+	blackPtComp     Name
 }
 
 func newRenderState() renderState {
@@ -219,7 +245,38 @@ func newRenderState() renderState {
 		fillAlpha:   1,
 		strokeAlpha: 1,
 		line:        strokeStyle{width: 1, miterLimit: 10},
+		intent:      "RelativeColorimetric",
 	}
+}
+
+// applyTransferRGB runs the active transfer function(s) over an RGB triple.
+func (gs *renderState) applyTransferRGB(rgb [3]float64) [3]float64 {
+	if !gs.hasTransfer {
+		return rgb
+	}
+	out := rgb
+	for i := 0; i < 3; i++ {
+		if fn := gs.transfer[i]; fn != nil {
+			out[i] = clamp01(evalScalarFunction(fn, rgb[i]))
+		}
+	}
+	return out
+}
+
+// applyTransferCMYK converts CMYK to RGB with optional per-channel transfer
+// functions and BG/UCR state applied.
+func (gs *renderState) applyTransferCMYK(c, m, y, k float64) [3]float64 {
+	c, m, y, k = clamp01(c), clamp01(m), clamp01(y), clamp01(k)
+	if gs.hasTransfer {
+		vals := [4]float64{c, m, y, k}
+		for i := 0; i < 4; i++ {
+			if fn := gs.transfer[i]; fn != nil {
+				vals[i] = clamp01(evalScalarFunction(fn, vals[i]))
+			}
+		}
+		return cmykRGB(vals[0], vals[1], vals[2], vals[3])
+	}
+	return cmykRGB(c, m, y, k)
 }
 
 // clipMask is the coverage every later paint is multiplied by. A nil mask
@@ -357,6 +414,10 @@ type renderer struct {
 	// text carries the font cache and the pending text clip across a
 	// content stream.
 	text textRenderer
+	// inType3 marks execution inside a Type 3 glyph procedure, where d0/d1
+	// govern colour inheritance and vector/image operators represent text.
+	inType3     bool
+	ignoreColor bool
 }
 
 // newCanvas makes a surface for a mask group: black where a luminosity
@@ -574,47 +635,101 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				}
 			}
 
+		// Type 3 glyph metrics (ISO 32000-1 §9.6.5).
+		case "d0":
+			if rn.inType3 {
+				rn.ignoreColor = false
+			}
+		case "d1":
+			if rn.inType3 {
+				rn.ignoreColor = true
+			}
+
 		// Colour.
-		case "g":
-			gs.fillSpace, gs.fillPattern = nil, ""
-			gs.fill = grayRGB(num(0))
-		case "G":
-			gs.strokeSpace = nil
-			gs.stroke = grayRGB(num(0))
-		case "rg":
-			gs.fillSpace, gs.fillPattern = nil, ""
-			gs.fill = [3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))}
-		case "RG":
-			gs.strokeSpace = nil
-			gs.stroke = [3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))}
-		case "k":
-			gs.fillSpace, gs.fillPattern = nil, ""
-			gs.fill = cmykRGB(num(0), num(1), num(2), num(3))
-		case "K":
-			gs.strokeSpace = nil
-			gs.stroke = cmykRGB(num(0), num(1), num(2), num(3))
-		case "cs":
-			gs.fillSpace, gs.fillPattern = rn.lookupSpace(res, operands), ""
-			gs.fill = gs.fillSpace.initial()
-		case "CS":
-			gs.strokeSpace = rn.lookupSpace(res, operands)
-			gs.stroke = gs.strokeSpace.initial()
-		case "sc", "scn":
-			gs.fillPattern = ""
-			if len(operands) > 0 {
-				if n, ok := operands[len(operands)-1].val.(Name); ok {
-					gs.fillPattern = n
+		case "ri":
+			if len(operands) >= 1 {
+				if n, ok := operands[0].val.(Name); ok {
+					gs.intent = n
 				}
 			}
-			if gs.fillPattern == "" {
-				gs.fill = gs.fillSpace.toRGB(nums(), gs.fill)
+		case "g":
+			if !rn.ignoreColor {
+				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = nil, "", false
+				gs.fill = gs.applyTransferRGB(grayRGB(num(0)))
+			}
+		case "G":
+			if !rn.ignoreColor {
+				gs.strokeSpace, gs.strokeIsCMYK = nil, false
+				gs.stroke = gs.applyTransferRGB(grayRGB(num(0)))
+			}
+		case "rg":
+			if !rn.ignoreColor {
+				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = nil, "", false
+				gs.fill = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
+			}
+		case "RG":
+			if !rn.ignoreColor {
+				gs.strokeSpace, gs.strokeIsCMYK = nil, false
+				gs.stroke = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
+			}
+		case "k":
+			if !rn.ignoreColor {
+				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = nil, "", true
+				gs.fillCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
+				gs.fill = gs.applyTransferCMYK(gs.fillCMYK[0], gs.fillCMYK[1], gs.fillCMYK[2], gs.fillCMYK[3])
+			}
+		case "K":
+			if !rn.ignoreColor {
+				gs.strokeSpace, gs.strokeIsCMYK = nil, true
+				gs.strokeCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
+				gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
+			}
+		case "cs":
+			if !rn.ignoreColor {
+				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = rn.lookupSpace(res, operands), "", false
+				gs.fill = gs.applyTransferRGB(gs.fillSpace.initial())
+			}
+		case "CS":
+			if !rn.ignoreColor {
+				gs.strokeSpace, gs.strokeIsCMYK = rn.lookupSpace(res, operands), false
+				gs.stroke = gs.applyTransferRGB(gs.strokeSpace.initial())
+			}
+		case "sc", "scn":
+			if !rn.ignoreColor {
+				gs.fillPattern = ""
+				if len(operands) > 0 {
+					if n, ok := operands[len(operands)-1].val.(Name); ok {
+						gs.fillPattern = n
+					}
+				}
+				if gs.fillPattern == "" {
+					vals := nums()
+					if gs.fillSpace != nil && gs.fillSpace.family == "DeviceCMYK" && len(vals) >= 4 {
+						gs.fillIsCMYK = true
+						gs.fillCMYK = [4]float64{clamp01(vals[0]), clamp01(vals[1]), clamp01(vals[2]), clamp01(vals[3])}
+						gs.fill = gs.applyTransferCMYK(gs.fillCMYK[0], gs.fillCMYK[1], gs.fillCMYK[2], gs.fillCMYK[3])
+					} else {
+						gs.fillIsCMYK = false
+						gs.fill = gs.applyTransferRGB(gs.fillSpace.toRGB(vals, gs.fill))
+					}
+				}
 			}
 		case "SC", "SCN":
-			gs.stroke = gs.strokeSpace.toRGB(nums(), gs.stroke)
+			if !rn.ignoreColor {
+				vals := nums()
+				if gs.strokeSpace != nil && gs.strokeSpace.family == "DeviceCMYK" && len(vals) >= 4 {
+					gs.strokeIsCMYK = true
+					gs.strokeCMYK = [4]float64{clamp01(vals[0]), clamp01(vals[1]), clamp01(vals[2]), clamp01(vals[3])}
+					gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
+				} else {
+					gs.strokeIsCMYK = false
+					gs.stroke = gs.applyTransferRGB(gs.strokeSpace.toRGB(vals, gs.stroke))
+				}
+			}
 
 		// Shading, forms and images.
 		case "sh":
-			if len(operands) >= 1 && rn.opts.IncludeVector {
+			if !rn.ignoreColor && len(operands) >= 1 && rn.opts.IncludeVector {
 				if n, ok := operands[0].val.(Name); ok {
 					rn.shade(res, n, &gs)
 				}
@@ -681,14 +796,14 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 		case "Tj":
 			if len(operands) >= 1 {
 				if str, ok := operands[0].val.(String); ok {
-					rn.showText([]byte(str), &gs, &ts, res)
+					rn.showText([]byte(str), &gs, &ts, res, depth)
 				}
 			}
 		case "'":
 			ts.nextLine()
 			if len(operands) >= 1 {
 				if str, ok := operands[0].val.(String); ok {
-					rn.showText([]byte(str), &gs, &ts, res)
+					rn.showText([]byte(str), &gs, &ts, res, depth)
 				}
 			}
 		case "\"":
@@ -696,13 +811,13 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				ts.wordSp, ts.charSp = num(0), num(1)
 				ts.nextLine()
 				if str, ok := operands[2].val.(String); ok {
-					rn.showText([]byte(str), &gs, &ts, res)
+					rn.showText([]byte(str), &gs, &ts, res, depth)
 				}
 			}
 		case "TJ":
 			if len(operands) >= 1 {
 				if arr, ok := operands[0].val.(Array); ok {
-					rn.showAdjusted(arr, &gs, &ts, res)
+					rn.showAdjusted(arr, &gs, &ts, res, depth)
 				}
 			}
 		}
@@ -800,6 +915,11 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 		rn.paint(path, evenOdd, [3]float64{0.6, 0.6, 0.6}, gs.fillAlpha, gs.clip, gs.mode)
 		return
 	}
+	if gs.fillOverprint && gs.overprintMode == 1 && gs.fillIsCMYK &&
+		(gs.fillCMYK[0] == 0 || gs.fillCMYK[1] == 0 || gs.fillCMYK[2] == 0 || gs.fillCMYK[3] == 0) {
+		rn.paintOverprintCMYK(path, evenOdd, gs.fillCMYK, gs.fillAlpha, gs.clip, gs.mode)
+		return
+	}
 	rn.paint(path, evenOdd, gs.fill, gs.fillAlpha, gs.clip, gs.mode)
 }
 
@@ -820,7 +940,61 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
 		st.dashPhase = gs.line.dashPhase * matrixScale(gs.ctm)
 	}
 	outline := strokeOutline(path, st)
+	if gs.strokeOverprint && gs.overprintMode == 1 && gs.strokeIsCMYK &&
+		(gs.strokeCMYK[0] == 0 || gs.strokeCMYK[1] == 0 || gs.strokeCMYK[2] == 0 || gs.strokeCMYK[3] == 0) {
+		rn.paintOverprintCMYK(outline, false, gs.strokeCMYK, gs.strokeAlpha, gs.clip, gs.mode)
+		return
+	}
 	rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, gs.mode)
+}
+
+// paintOverprintCMYK implements ISO 32000-1 §8.6.7.2 non-zero overprint mode
+// (OPM = 1): zero-valued CMYK source channels preserve the corresponding
+// backdrop channels rather than knocking them out.
+func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]float64,
+	alpha float64, clip *clipMask, mode blendMode) {
+	if alpha <= 0 {
+		return
+	}
+	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
+		for x := x0; x < x1; x++ {
+			a := cov[x]
+			if a <= 0 {
+				continue
+			}
+			if a > 1 {
+				a = 1
+			}
+			a *= alpha * clip.at(x, y)
+			if a <= 0 {
+				continue
+			}
+			i := rn.dst.PixOffset(x, y)
+			p := rn.dst.Pix
+			// Recover backdrop CMY from current RGB pixel.
+			bc := 1.0 - float64(p[i])/255.0
+			bm := 1.0 - float64(p[i+1])/255.0
+			by := 1.0 - float64(p[i+2])/255.0
+			c, m, yy, k := bc, bm, by, 0.0
+			if cmyk[0] > 0 {
+				c = cmyk[0]
+			}
+			if cmyk[1] > 0 {
+				m = cmyk[1]
+			}
+			if cmyk[2] > 0 {
+				yy = cmyk[2]
+			}
+			if cmyk[3] > 0 {
+				k = cmyk[3]
+			}
+			rgb := cmykRGB(c, m, yy, k)
+			rn.blended(x, y,
+				uint8(clamp01(rgb[0])*255+0.5),
+				uint8(clamp01(rgb[1])*255+0.5),
+				uint8(clamp01(rgb[2])*255+0.5), a, mode)
+		}
+	})
 }
 
 // matrixScale is how much a transform magnifies, as one number.
@@ -910,6 +1084,55 @@ func (rn *renderer) applyExtGState(gs *renderState, res Dict, name Name) {
 	if v, ok := toFloat(rn.r.resolve(d["LW"])); ok {
 		gs.line.width = v
 	}
+	if v, ok := toInt(rn.r.resolve(d["LC"])); ok {
+		gs.line.cap = v
+	}
+	if v, ok := toInt(rn.r.resolve(d["LJ"])); ok {
+		gs.line.join = v
+	}
+	if v, ok := toFloat(rn.r.resolve(d["ML"])); ok {
+		gs.line.miterLimit = v
+	}
+	if da, ok := rn.r.resolve(d["D"]).(Array); ok && len(da) >= 2 {
+		gs.line.dash = floatArray(rn.r, da[0])
+		gs.line.dashPhase, _ = toFloat(rn.r.resolve(da[1]))
+	}
+	if ri, ok := rn.r.resolve(d["RI"]).(Name); ok {
+		gs.intent = ri
+	}
+	if op, ok := rn.r.resolve(d["OP"]).(bool); ok {
+		gs.strokeOverprint = op
+		if _, hasLower := d["op"]; !hasLower {
+			gs.fillOverprint = op
+		}
+	}
+	if op, ok := rn.r.resolve(d["op"]).(bool); ok {
+		gs.fillOverprint = op
+	}
+	if opm, ok := toInt(rn.r.resolve(d["OPM"])); ok {
+		gs.overprintMode = opm
+	}
+	if bpc, ok := rn.r.resolve(d["UseBlackPtComp"]).(Name); ok {
+		gs.blackPtComp = bpc
+	}
+	if tr, has := d["TR2"]; has {
+		rn.applyTransferEntry(gs, tr)
+	} else if tr, has := d["TR"]; has {
+		rn.applyTransferEntry(gs, tr)
+	}
+	if bg, has := d["BG2"]; has {
+		gs.bgFunc = rn.loadOptionalFunc(bg)
+	} else if bg, has := d["BG"]; has {
+		gs.bgFunc = rn.loadOptionalFunc(bg)
+	}
+	if ucr, has := d["UCR2"]; has {
+		gs.ucrFunc = rn.loadOptionalFunc(ucr)
+	} else if ucr, has := d["UCR"]; has {
+		gs.ucrFunc = rn.loadOptionalFunc(ucr)
+	}
+	if ht, has := d["HT"]; has {
+		gs.halftone = parseHalftone(rn.r, ht, 0)
+	}
 	if sm, has := d["SMask"]; has {
 		rn.applySoftMask(gs, sm)
 	}
@@ -917,6 +1140,39 @@ func (rn *renderer) applyExtGState(gs *renderState, res Dict, name Name) {
 		if m, ok := blendModeByName(rn.r, bm); ok {
 			gs.mode = m
 		}
+	}
+}
+
+func (rn *renderer) loadOptionalFunc(v any) pdfFunction {
+	if n, ok := rn.r.resolve(v).(Name); ok && (n == "Default" || n == "Identity") {
+		return nil
+	}
+	return loadFunction(rn.r, v)
+}
+
+func (rn *renderer) applyTransferEntry(gs *renderState, v any) {
+	resolved := rn.r.resolve(v)
+	if n, ok := resolved.(Name); ok && (n == "Default" || n == "Identity") {
+		gs.transfer = [4]pdfFunction{}
+		gs.hasTransfer = false
+		return
+	}
+	if arr, ok := resolved.(Array); ok && len(arr) == 4 {
+		var fns [4]pdfFunction
+		anySet := false
+		for i := 0; i < 4; i++ {
+			if f := rn.loadOptionalFunc(arr[i]); f != nil {
+				fns[i] = f
+				anySet = true
+			}
+		}
+		gs.transfer = fns
+		gs.hasTransfer = anySet
+		return
+	}
+	if f := loadFunction(rn.r, resolved); f != nil {
+		gs.transfer = [4]pdfFunction{f, f, f, f}
+		gs.hasTransfer = true
 	}
 }
 

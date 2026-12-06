@@ -474,7 +474,8 @@ type fontDecoders struct {
 }
 
 type fontDecoder struct {
-	cid       bool // 2-byte character codes (Type0)
+	cid       bool // composite font (Type0)
+	cmap      *cmapSpec
 	toUnicode map[uint32]string
 	encoding  *[256]rune // simple fonts only
 	// named holds, of a simple font, the characters its /Differences
@@ -513,6 +514,9 @@ func (fd *fontDecoders) get(name Name) *fontDecoder {
 	d := &fontDecoder{}
 	if f, ok := fd.r.resolve(fd.fonts[name]).(Dict); ok {
 		d.cid = fd.r.resolve(f["Subtype"]) == Name("Type0")
+		if d.cid {
+			d.cmap = loadEncodingCMap(fd.r, f["Encoding"])
+		}
 		if tu, ok := fd.r.resolve(f["ToUnicode"]).(*rawStream); ok {
 			if data, err := fd.r.decodeStream(tu.dict, tu.data); err == nil {
 				d.toUnicode = parseToUnicodeCMap(data)
@@ -564,17 +568,34 @@ func (d *fontDecoder) decode(s String) string {
 // codes that drew it is what lets a caller remove some characters of a
 // run without re-encoding the ones it keeps.
 func (d *fontDecoder) decodeSpans(s String) (string, []int) {
+	// Predefined UTF-16BE / UCS-2 CJK CMaps (UniJIS-UTF16-H/V, UniGB-UCS2-H/V,
+	// etc.) carry Unicode code units directly when /ToUnicode is absent.
+	if d.cid && d.toUnicode == nil && d.cmap != nil && d.cmap.utf16 {
+		return decodePredefinedUTF16([]byte(s))
+	}
 	var spans []int
 	var sb strings.Builder
-	step := 1
-	if d.cid {
-		step = 2
-	}
-	for i := 0; i+step <= len(s); i += step {
+	for i := 0; i < len(s); {
 		var code uint32
-		for k := 0; k < step; k++ {
-			code = code<<8 | uint32(s[i+k])
+		var step int
+		if d.cid {
+			if d.cmap != nil && (d.cmap.varLen || len(d.cmap.codeRanges) > 0) {
+				code, step = d.cmap.nextCode([]byte(s), i)
+			} else {
+				if i+2 > len(s) {
+					break
+				}
+				code = uint32(s[i])<<8 | uint32(s[i+1])
+				step = 2
+			}
+		} else {
+			code = uint32(s[i])
+			step = 1
 		}
+		if step <= 0 {
+			break
+		}
+		i += step
 		before := sb.Len()
 		tu := ""
 		if d.toUnicode != nil {
@@ -596,6 +617,8 @@ func (d *fontDecoder) decodeSpans(s String) (string, []int) {
 			if r := d.encoding[byte(code)]; r != 0 {
 				sb.WriteRune(r)
 			}
+		case d.cid && d.cmap != nil && d.cmap.varLen && step == 1 && code >= 32 && code < 127:
+			sb.WriteByte(byte(code))
 		case !d.cid && code >= 32 && code < 127:
 			sb.WriteByte(byte(code)) // last-resort ASCII assumption
 		}
@@ -874,12 +897,13 @@ func simpleEncodingNamed(r *Reader, encoding any, builtIn func() *[256]rune, num
 		table = pictographRunes()
 	case baseName == "MacRomanEncoding":
 		table = macRomanRunes()
+	case baseName == "MacExpertEncoding":
+		table = macExpertRunes()
 	case baseName == "StandardEncoding":
 		table = standardRunes()
 	case baseName == "":
 		table = builtIn()
 	default:
-		// WinAnsiEncoding, and MacExpertEncoding, which is not carried.
 		table = winAnsiRunes()
 	}
 	var named *[256]rune
@@ -1159,6 +1183,44 @@ var glyphNames = map[string]rune{
 
 	"fraction": '⁄', "breve": '˘', "dotaccent": '˙', "ring": '˚',
 	"hungarumlaut": '˝', "ogonek": '˛', "caron": 'ˇ',
+	"onesuperior": '¹', "twosuperior": '²', "threesuperior": '³',
+	"minus": '−', "ff": 'ﬀ', "ffi": 'ﬃ', "ffl": 'ﬄ',
+	"oneeighth": '⅛', "threeeighths": '⅜', "fiveeighths": '⅝', "seveneighths": '⅞',
+	"onethird": '⅓', "twothirds": '⅔', "figuredash": '‒',
+	"zerosuperior": '⁰', "foursuperior": '⁴', "fivesuperior": '⁵', "sixsuperior": '⁶',
+	"sevensuperior": '⁷', "eightsuperior": '⁸', "ninesuperior": '⁹',
+	"zeroinferior": '₀', "oneinferior": '₁', "twoinferior": '₂', "threeinferior": '₃',
+	"fourinferior": '₄', "fiveinferior": '₅', "sixinferior": '₆', "seveninferior": '₇',
+	"eightinferior": '₈', "nineinferior": '₉',
+}
+
+// macExpertRunes builds the byte-to-rune table for MacExpertEncoding
+// (ISO 32000-1 Annex D.3), mapping small-cap and oldstyle glyph names
+// back to their underlying Unicode characters.
+func macExpertRunes() *[256]rune {
+	var t [256]rune
+	for code, name := range macExpertEncodingNames {
+		if name == "" {
+			continue
+		}
+		if r := glyphNameToRune(name); r != 0 {
+			t[code] = r
+			continue
+		}
+		switch {
+		case strings.HasSuffix(name, "small"):
+			base := strings.TrimSuffix(name, "small")
+			if r := glyphNameToRune(base); r != 0 {
+				t[code] = r
+			}
+		case strings.HasSuffix(name, "oldstyle"):
+			base := strings.TrimSuffix(name, "oldstyle")
+			if r := glyphNameToRune(base); r != 0 {
+				t[code] = r
+			}
+		}
+	}
+	return &t
 }
 
 // scaleOf returns how far a unit of text space carries on the page.

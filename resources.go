@@ -22,6 +22,8 @@ type resourceSet struct {
 	shadingNums     []int
 	shadingFuncNums []int
 	xobjNums        []int
+	patternNums     []int
+	spotNums        []int
 }
 
 // allocResources assigns an object number to every resource, using the
@@ -36,6 +38,8 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 		shadingNums:     make([]int, len(d.shadings)),
 		shadingFuncNums: make([]int, len(d.shadings)),
 		xobjNums:        make([]int, len(d.xobjects)),
+		patternNums:     make([]int, len(d.patterns)),
+		spotNums:        make([]int, len(d.spotColors)),
 	}
 	for i, f := range d.fonts {
 		rs.fontNums[i] = fontRefs{font: alloc()}
@@ -43,6 +47,12 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 			rs.fontNums[i].cid = alloc()
 			rs.fontNums[i].descriptor = alloc()
 			rs.fontNums[i].fontFile = alloc()
+			rs.fontNums[i].toUnicode = alloc()
+		} else if f.type3 != nil {
+			rs.fontNums[i].charProcs = make([]int, len(f.type3.order))
+			for j := range f.type3.order {
+				rs.fontNums[i].charProcs[j] = alloc()
+			}
 			rs.fontNums[i].toUnicode = alloc()
 		}
 	}
@@ -62,6 +72,12 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 	for i := range d.xobjects {
 		rs.xobjNums[i] = alloc()
 	}
+	for i := range d.patterns {
+		rs.patternNums[i] = alloc()
+	}
+	for i := range d.spotColors {
+		rs.spotNums[i] = alloc()
+	}
 	return rs
 }
 
@@ -80,6 +96,12 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	d := rs.d
 	for i, f := range d.fonts {
+		if f.type3 != nil {
+			if err := d.writeType3Font(ow, f.type3, rs.fontNums[i], beginObj, endObj); err != nil {
+				return err
+			}
+			continue
+		}
 		if f.ttf == nil {
 			beginObj(rs.fontNums[i].font)
 			ow.printf("<< /Type /Font /Subtype /Type1 /BaseFont /%s", f.name)
@@ -131,7 +153,16 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, a := range d.alphas {
 		beginObj(rs.gsNums[i])
-		ow.printf("<< /Type /ExtGState /ca %s /CA %s >>\n", fl(a.fill), fl(a.stroke))
+		ow.printf("<< /Type /ExtGState /ca %s /CA %s", fl(a.fill), fl(a.stroke))
+		if a.blend != "" && a.blend != BlendNormal {
+			ow.str(" /BM ")
+			writeName(ow, Name(a.blend))
+		}
+		if a.blackPtComp != "" {
+			ow.str(" /UseBlackPtComp ")
+			writeName(ow, Name(a.blackPtComp))
+		}
+		ow.str(" >>\n")
 		endObj()
 	}
 
@@ -144,12 +175,34 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		endObj()
 	}
 
+	for i, sc := range d.spotColors {
+		beginObj(rs.spotNums[i])
+		ow.str("[/Separation ")
+		writeName(ow, Name(sc.name))
+		ow.printf(" /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [%s %s %s %s] /N 1 >>]\n",
+			fl(sc.fallback[0]), fl(sc.fallback[1]), fl(sc.fallback[2]), fl(sc.fallback[3]))
+		endObj()
+	}
+
+	for i, pat := range d.patterns {
+		beginObj(rs.patternNums[i])
+		var extra strings.Builder
+		fmt.Fprintf(&extra, "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 %s %s] /XStep %s /YStep %s /Resources << %s >> ",
+			fl(pat.w), fl(pat.h), fl(pat.w), fl(pat.h), rs.subResourceDict(-1))
+		if err := ow.writeStream(extra.String(), pat.content, d.Compress); err != nil {
+			return err
+		}
+		endObj()
+	}
+
 	for i, xo := range d.xobjects {
 		beginObj(rs.xobjNums[i])
 		var extra strings.Builder
 		fmt.Fprintf(&extra, "/Type /XObject /Subtype /Form /BBox [%s %s %s %s] ",
 			fl(xo.bbox[0]), fl(xo.bbox[1]), fl(xo.bbox[2]), fl(xo.bbox[3]))
-		if xo.resources != nil {
+		if xo.useDocResources {
+			fmt.Fprintf(&extra, "/Resources << %s >> ", rs.subResourceDict(i))
+		} else if xo.resources != nil {
 			extra.WriteString("/Resources ")
 			writeValue(&extra, xo.resources, ctx)
 			extra.WriteString(" ")
@@ -164,6 +217,101 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		}
 		endObj()
 	}
+	return nil
+}
+
+// subResourceDict builds a self-contained resource dictionary for patterns
+// (maxXObj = -1) or transparency group Form XObjects (maxXObj = index, so a
+// group may reference earlier nested groups without cyclic references).
+func (rs *resourceSet) subResourceDict(maxXObj int) string {
+	var b strings.Builder
+	b.WriteString("/ProcSet [/PDF /Text /ImageB /ImageC]")
+	if e := rs.entries("", "Font"); e != "" {
+		fmt.Fprintf(&b, " /Font <<%s >>", e)
+	}
+	var xobjs strings.Builder
+	for i, num := range rs.imageNums {
+		fmt.Fprintf(&xobjs, " /I%d %d 0 R", i+1, num)
+	}
+	for i := 0; i < maxXObj && i < len(rs.xobjNums); i++ {
+		fmt.Fprintf(&xobjs, " /X%d %d 0 R", i+1, rs.xobjNums[i])
+	}
+	if xobjs.Len() > 0 {
+		fmt.Fprintf(&b, " /XObject <<%s >>", xobjs.String())
+	}
+	for _, cat := range []string{"ExtGState", "Shading", "ColorSpace"} {
+		if e := rs.entries("", cat); e != "" {
+			fmt.Fprintf(&b, " /%s <<%s >>", cat, e)
+		}
+	}
+	if maxXObj >= 0 {
+		if e := rs.entries("", "Pattern"); e != "" {
+			fmt.Fprintf(&b, " /Pattern <<%s >>", e)
+		}
+	}
+	return b.String()
+}
+
+func (d *Document) writeType3Font(ow *offsetWriter, t3 *Type3Font, refs fontRefs,
+	beginObj func(int), endObj func()) error {
+	// Write each glyph CharProc stream first.
+	for i, g := range t3.order {
+		beginObj(refs.charProcs[i])
+		if err := ow.writeStream("", g.stream, d.Compress); err != nil {
+			return err
+		}
+		endObj()
+	}
+	// Write /ToUnicode CMap stream.
+	beginObj(refs.toUnicode)
+	if err := ow.writeStream("", t3.buildType3ToUnicode(), d.Compress); err != nil {
+		return err
+	}
+	endObj()
+
+	// Build widths array & Encoding /Differences from min..max glyph code.
+	firstCode, lastCode := 255, 0
+	byCode := make(map[int]*type3Glyph, len(t3.order))
+	for _, g := range t3.order {
+		c := int(g.code)
+		byCode[c] = g
+		if c < firstCode {
+			firstCode = c
+		}
+		if c > lastCode {
+			lastCode = c
+		}
+	}
+	if len(t3.order) == 0 {
+		firstCode, lastCode = 0, 0
+	}
+	scale := 1.0 / t3.unitsPerEm
+	beginObj(refs.font)
+	ow.printf("<< /Type /Font /Subtype /Type3 /Name /%s /FontBBox [0 0 %s %s] /FontMatrix [%s 0 0 %s 0 0]",
+		t3.font.name, fl(t3.unitsPerEm), fl(t3.unitsPerEm), fl(scale), fl(scale))
+	ow.str(" /CharProcs <<")
+	for i, g := range t3.order {
+		ow.printf(" /%s %d 0 R", g.name, refs.charProcs[i])
+	}
+	ow.str(" >> /Encoding << /Type /Encoding /Differences [")
+	for c := firstCode; c <= lastCode; c++ {
+		if g, ok := byCode[c]; ok {
+			ow.printf(" %d /%s", c, g.name)
+		}
+	}
+	ow.printf(" ] >> /FirstChar %d /LastChar %d /Widths [", firstCode, lastCode)
+	for c := firstCode; c <= lastCode; c++ {
+		if c > firstCode {
+			ow.str(" ")
+		}
+		if g, ok := byCode[c]; ok {
+			ow.str(fl(g.width))
+		} else {
+			ow.str("0")
+		}
+	}
+	ow.printf("] /ToUnicode %d 0 R >>\n", refs.toUnicode)
+	endObj()
 	return nil
 }
 
@@ -191,12 +339,20 @@ func (rs *resourceSet) entries(prefix, category string) string {
 		for i, num := range rs.shadingNums {
 			fmt.Fprintf(&b, " /%sSh%d %d 0 R", prefix, i+1, num)
 		}
+	case "Pattern":
+		for i, num := range rs.patternNums {
+			fmt.Fprintf(&b, " /%sP%d %d 0 R", prefix, i+1, num)
+		}
+	case "ColorSpace":
+		for i, num := range rs.spotNums {
+			fmt.Fprintf(&b, " /%sCS%d %d 0 R", prefix, i+1, num)
+		}
 	}
 	return b.String()
 }
 
 // resourceCategories lists the categories entries knows how to render.
-var resourceCategories = []string{"Font", "XObject", "ExtGState", "Shading"}
+var resourceCategories = []string{"Font", "XObject", "ExtGState", "Shading", "Pattern", "ColorSpace"}
 
 // dictionary renders a complete resource dictionary for content drawn by
 // this library, with no source resources to merge in.
@@ -236,6 +392,14 @@ func (rs *resourceSet) entryDict(prefix, category string) Dict {
 	case "Shading":
 		for i, num := range rs.shadingNums {
 			add(fmt.Sprintf("Sh%d", i+1), num)
+		}
+	case "Pattern":
+		for i, num := range rs.patternNums {
+			add(fmt.Sprintf("P%d", i+1), num)
+		}
+	case "ColorSpace":
+		for i, num := range rs.spotNums {
+			add(fmt.Sprintf("CS%d", i+1), num)
 		}
 	}
 	return out

@@ -9,17 +9,27 @@ import (
 type AnnotType string
 
 const (
-	AnnotText      AnnotType = "Text" // a sticky note
-	AnnotLink      AnnotType = "Link"
-	AnnotHighlight AnnotType = "Highlight"
-	AnnotUnderline AnnotType = "Underline"
-	AnnotStrikeOut AnnotType = "StrikeOut"
-	AnnotSquare    AnnotType = "Square"
-	AnnotCircle    AnnotType = "Circle"
-	AnnotFreeText  AnnotType = "FreeText"
-	AnnotWidget    AnnotType = "Widget" // a form field control
-	AnnotPopup     AnnotType = "Popup"
-	AnnotOther     AnnotType = "Other"
+	AnnotText           AnnotType = "Text" // a sticky note
+	AnnotLink           AnnotType = "Link"
+	AnnotHighlight      AnnotType = "Highlight"
+	AnnotUnderline      AnnotType = "Underline"
+	AnnotStrikeOut      AnnotType = "StrikeOut"
+	AnnotSquiggly       AnnotType = "Squiggly"
+	AnnotSquare         AnnotType = "Square"
+	AnnotCircle         AnnotType = "Circle"
+	AnnotFreeText       AnnotType = "FreeText"
+	AnnotLine           AnnotType = "Line"
+	AnnotPolygon        AnnotType = "Polygon"
+	AnnotPolyLine       AnnotType = "PolyLine"
+	AnnotStamp          AnnotType = "Stamp"
+	AnnotCaret          AnnotType = "Caret"
+	AnnotInk            AnnotType = "Ink"
+	AnnotRedact         AnnotType = "Redact"
+	AnnotWatermark      AnnotType = "Watermark"
+	AnnotFileAttachment AnnotType = "FileAttachment"
+	AnnotWidget         AnnotType = "Widget" // a form field control
+	AnnotPopup          AnnotType = "Popup"
+	AnnotOther          AnnotType = "Other"
 )
 
 // Annotation describes an annotation found on a page.
@@ -34,8 +44,22 @@ type Annotation struct {
 	Author string
 	// Color is the annotation's colour, if it declares one.
 	Color *Color
+	// InteriorColor is the /IC fill colour for shapes and redact annotations.
+	InteriorColor *Color
 	// URL is a link annotation's destination.
 	URL string
+	// Action is the annotation's /A action dictionary, if any.
+	Action *Action
+	// StampName is the /Name entry on Stamp, Text, or FileAttachment annotations.
+	StampName string
+	// Line holds [x1, y1, x2, y2] in top-left points for AnnotLine.
+	Line [4]float64
+	// Vertices holds polygon/polyline vertices in top-left points.
+	Vertices [][2]float64
+	// InkList holds freehand strokes in top-left points for AnnotInk.
+	InkList [][][2]float64
+	// OverlayText holds /OverlayText for AnnotRedact.
+	OverlayText string
 	// Page is the 0-based index of the page it belongs to.
 	Page int
 
@@ -49,6 +73,8 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 		return nil, fmt.Errorf("gopdf: page %d out of range", page)
 	}
 	arr, _ := r.resolve(r.pages[page].dict["Annots"]).(Array)
+	pageH := r.pages[page].mediaBox[3]
+	pageLLX := r.pages[page].mediaBox[0]
 	out := make([]Annotation, 0, len(arr))
 	for _, entry := range arr {
 		d, ok := r.resolve(entry).(Dict)
@@ -59,8 +85,10 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 		if sub, ok := r.resolve(d["Subtype"]).(Name); ok {
 			switch AnnotType(sub) {
 			case AnnotText, AnnotLink, AnnotHighlight, AnnotUnderline,
-				AnnotStrikeOut, AnnotSquare, AnnotCircle, AnnotFreeText,
-				AnnotWidget, AnnotPopup:
+				AnnotStrikeOut, AnnotSquiggly, AnnotSquare, AnnotCircle,
+				AnnotFreeText, AnnotLine, AnnotPolygon, AnnotPolyLine,
+				AnnotStamp, AnnotCaret, AnnotInk, AnnotRedact,
+				AnnotWatermark, AnnotFileAttachment, AnnotWidget, AnnotPopup:
 				a.Type = AnnotType(sub)
 			}
 		}
@@ -74,11 +102,42 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 		if c := colorFromArray(r, d["C"]); c != nil {
 			a.Color = c
 		}
-		if action, ok := r.resolve(d["A"]).(Dict); ok {
-			if r.resolve(action["S"]) == Name("URI") {
-				if s, ok := r.resolve(action["URI"]).(String); ok {
-					a.URL = string(s)
+		if ic := colorFromArray(r, d["IC"]); ic != nil {
+			a.InteriorColor = ic
+		}
+		if n, ok := r.resolve(d["Name"]).(Name); ok {
+			a.StampName = string(n)
+		}
+		if s, ok := r.resolve(d["OverlayText"]).(String); ok {
+			a.OverlayText = decodeTextString(s)
+		}
+		if l := floatArray(r, d["L"]); len(l) >= 4 {
+			a.Line = [4]float64{l[0] - pageLLX, pageH - l[1], l[2] - pageLLX, pageH - l[3]}
+		}
+		if v := floatArray(r, d["Vertices"]); len(v) >= 2 {
+			pts := make([][2]float64, 0, len(v)/2)
+			for i := 0; i+1 < len(v); i += 2 {
+				pts = append(pts, [2]float64{v[i] - pageLLX, pageH - v[i+1]})
+			}
+			a.Vertices = pts
+		}
+		if il, ok := r.resolve(d["InkList"]).(Array); ok {
+			for _, st := range il {
+				coords := floatArray(r, st)
+				if len(coords) < 2 {
+					continue
 				}
+				pts := make([][2]float64, 0, len(coords)/2)
+				for i := 0; i+1 < len(coords); i += 2 {
+					pts = append(pts, [2]float64{coords[i] - pageLLX, pageH - coords[i+1]})
+				}
+				a.InkList = append(a.InkList, pts)
+			}
+		}
+		if act := parseAction(r, d["A"]); act != nil {
+			a.Action = act
+			if act.Type == "URI" {
+				a.URL = act.URI
 			}
 		}
 		if ref, ok := entry.(Ref); ok {
@@ -309,6 +368,325 @@ func (p *Page) AddSquareAnnotation(x, y, w, h float64, contents string, opts Not
 func (p *Page) AddCircleAnnotation(x, y, w, h float64, contents string, opts NoteOptions) {
 	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, w, h),
 		AnnotCircle, contents, opts, defaultMarkup, 1))
+}
+
+// AddSquiggly draws a squiggly underline annotation across a rectangle.
+func (p *Page) AddSquiggly(x, y, w, h float64, contents string, opts NoteOptions) {
+	rect := p.pdfRect(x, y, w, h)
+	c := opts.Color
+	if c == (Color{}) {
+		c = defaultMarkup
+	}
+	alpha := opts.Opacity
+	if alpha <= 0 || alpha > 1 {
+		alpha = 1
+	}
+	d := annotBase(AnnotSquiggly, rect, contents, opts, c)
+	d["QuadPoints"] = quadPoints(rect)
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s RG 0.8 w\n", c.components())
+	amp := 1.5
+	step := 3.0
+	fmt.Fprintf(&b, "0 %s m\n", fl(amp))
+	for px := step; px <= w+step; px += step {
+		py := amp
+		if int(px/step)%2 == 1 {
+			py = 0
+		}
+		cx := px
+		if cx > w {
+			cx = w
+		}
+		fmt.Fprintf(&b, "%s %s l\n", fl(cx), fl(py))
+	}
+	b.WriteString("S\n")
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, w, h},
+		apResources: markupResources(AnnotSquiggly, alpha),
+	})
+}
+
+// AddFreeText adds a FreeText annotation (ISO 32000-1 §12.5.6.6).
+func (p *Page) AddFreeText(x, y, w, h float64, text string, opts NoteOptions) {
+	rect := p.pdfRect(x, y, w, h)
+	c := opts.Color
+	if c == (Color{}) {
+		c = RGB(255, 250, 220)
+	}
+	d := annotBase(AnnotFreeText, rect, text, opts, c)
+	d["DA"] = String("/Helv 10 Tf 0 0 0 rg")
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s rg 0 0 %s %s re f 0 0 0 RG 0.5 w 0.25 0.25 %s %s re S\n",
+		c.components(), fl(w), fl(h), fl(w-0.5), fl(h-0.5))
+	p.annots = append(p.annots, &pendingAnnot{
+		dict: d,
+		ap:   []byte(b.String()),
+		bbox: [4]float64{0, 0, w, h},
+	})
+}
+
+// AddLineAnnotation adds a Line annotation between two points (top-left coordinates).
+func (p *Page) AddLineAnnotation(x1, y1, x2, y2 float64, contents string, opts NoteOptions) {
+	minX, maxX := x1, x2
+	if minX > maxX {
+		minX, maxX = maxX, minX
+	}
+	minY, maxY := y1, y2
+	if minY > maxY {
+		minY, maxY = maxY, minY
+	}
+	pad := 4.0
+	rect := p.pdfRect(minX-pad, minY-pad, (maxX-minX)+2*pad, (maxY-minY)+2*pad)
+	c := opts.Color
+	if c == (Color{}) {
+		c = defaultMarkup
+	}
+	alpha := opts.Opacity
+	if alpha <= 0 || alpha > 1 {
+		alpha = 1
+	}
+	d := annotBase(AnnotLine, rect, contents, opts, c)
+	px1, py1 := x1, p.flip(y1)
+	px2, py2 := x2, p.flip(y2)
+	d["L"] = Array{px1, py1, px2, py2}
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s RG 1.5 w\n%s %s m %s %s l S\n",
+		c.components(), fl(px1-rect[0]), fl(py1-rect[1]), fl(px2-rect[0]), fl(py2-rect[1]))
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, rect[2] - rect[0], rect[3] - rect[1]},
+		apResources: markupResources(AnnotLine, alpha),
+	})
+}
+
+// AddPolygonAnnotation adds a closed Polygon annotation.
+func (p *Page) AddPolygonAnnotation(pts [][2]float64, contents string, opts NoteOptions) {
+	p.addPolyAnnot(AnnotPolygon, pts, contents, opts)
+}
+
+// AddPolyLineAnnotation adds an open PolyLine annotation.
+func (p *Page) AddPolyLineAnnotation(pts [][2]float64, contents string, opts NoteOptions) {
+	p.addPolyAnnot(AnnotPolyLine, pts, contents, opts)
+}
+
+func (p *Page) addPolyAnnot(sub AnnotType, pts [][2]float64, contents string, opts NoteOptions) {
+	if len(pts) < 2 {
+		return
+	}
+	minX, maxX := pts[0][0], pts[0][0]
+	minY, maxY := pts[0][1], pts[0][1]
+	for _, pt := range pts[1:] {
+		if pt[0] < minX {
+			minX = pt[0]
+		}
+		if pt[0] > maxX {
+			maxX = pt[0]
+		}
+		if pt[1] < minY {
+			minY = pt[1]
+		}
+		if pt[1] > maxY {
+			maxY = pt[1]
+		}
+	}
+	pad := 2.0
+	rect := p.pdfRect(minX-pad, minY-pad, (maxX-minX)+2*pad, (maxY-minY)+2*pad)
+	c := opts.Color
+	if c == (Color{}) {
+		c = defaultMarkup
+	}
+	alpha := opts.Opacity
+	if alpha <= 0 || alpha > 1 {
+		alpha = 1
+	}
+	d := annotBase(sub, rect, contents, opts, c)
+	verts := make(Array, 0, len(pts)*2)
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s RG 1.2 w\n", c.components())
+	for i, pt := range pts {
+		px, py := pt[0], p.flip(pt[1])
+		verts = append(verts, px, py)
+		op := "l"
+		if i == 0 {
+			op = "m"
+		}
+		fmt.Fprintf(&b, "%s %s %s\n", fl(px-rect[0]), fl(py-rect[1]), op)
+	}
+	if sub == AnnotPolygon {
+		b.WriteString("s\n")
+	} else {
+		b.WriteString("S\n")
+	}
+	d["Vertices"] = verts
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, rect[2] - rect[0], rect[3] - rect[1]},
+		apResources: markupResources(sub, alpha),
+	})
+}
+
+// AddStamp adds a rubber-stamp annotation (e.g., "Approved", "Draft", "Confidential").
+func (p *Page) AddStamp(x, y, w, h float64, stampName, contents string, opts NoteOptions) {
+	rect := p.pdfRect(x, y, w, h)
+	c := opts.Color
+	if c == (Color{}) {
+		c = defaultMarkup
+	}
+	alpha := opts.Opacity
+	if alpha <= 0 || alpha > 1 {
+		alpha = 0.85
+	}
+	if stampName == "" {
+		stampName = "Draft"
+	}
+	d := annotBase(AnnotStamp, rect, contents, opts, c)
+	d["Name"] = Name(stampName)
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s RG 2 w 2 2 %s %s re S\n", c.components(), fl(w-4), fl(h-4))
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, w, h},
+		apResources: markupResources(AnnotStamp, alpha),
+	})
+}
+
+// AddCaret adds a Caret text-insertion annotation.
+func (p *Page) AddCaret(x, y, w, h float64, contents string, opts NoteOptions) {
+	rect := p.pdfRect(x, y, w, h)
+	c := opts.Color
+	if c == (Color{}) {
+		c = RGB(0, 120, 215)
+	}
+	d := annotBase(AnnotCaret, rect, contents, opts, c)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s rg 0 0 m %s %s l %s 0 l f\n", c.components(), fl(w/2), fl(h), fl(w))
+	p.annots = append(p.annots, &pendingAnnot{
+		dict: d,
+		ap:   []byte(b.String()),
+		bbox: [4]float64{0, 0, w, h},
+	})
+}
+
+// AddInk adds a freehand Ink annotation with one or more polyline strokes.
+func (p *Page) AddInk(strokes [][][2]float64, contents string, opts NoteOptions) {
+	var minX, maxX, minY, maxY float64
+	first := true
+	for _, s := range strokes {
+		for _, pt := range s {
+			if first {
+				minX, maxX, minY, maxY, first = pt[0], pt[0], pt[1], pt[1], false
+				continue
+			}
+			if pt[0] < minX {
+				minX = pt[0]
+			}
+			if pt[0] > maxX {
+				maxX = pt[0]
+			}
+			if pt[1] < minY {
+				minY = pt[1]
+			}
+			if pt[1] > maxY {
+				maxY = pt[1]
+			}
+		}
+	}
+	if first {
+		return
+	}
+	pad := 2.0
+	rect := p.pdfRect(minX-pad, minY-pad, (maxX-minX)+2*pad, (maxY-minY)+2*pad)
+	c := opts.Color
+	if c == (Color{}) {
+		c = RGB(20, 60, 180)
+	}
+	alpha := opts.Opacity
+	if alpha <= 0 || alpha > 1 {
+		alpha = 1
+	}
+	d := annotBase(AnnotInk, rect, contents, opts, c)
+	inkList := make(Array, 0, len(strokes))
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s RG 1.5 w 1 J 1 j\n", c.components())
+	for _, s := range strokes {
+		if len(s) < 2 {
+			continue
+		}
+		arr := make(Array, 0, len(s)*2)
+		for i, pt := range s {
+			px, py := pt[0], p.flip(pt[1])
+			arr = append(arr, px, py)
+			op := "l"
+			if i == 0 {
+				op = "m"
+			}
+			fmt.Fprintf(&b, "%s %s %s\n", fl(px-rect[0]), fl(py-rect[1]), op)
+		}
+		b.WriteString("S\n")
+		inkList = append(inkList, arr)
+	}
+	d["InkList"] = inkList
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, rect[2] - rect[0], rect[3] - rect[1]},
+		apResources: markupResources(AnnotInk, alpha),
+	})
+}
+
+// AddRedactAnnotation marks a region for redaction (ISO 32000-1 §12.5.6.23).
+func (p *Page) AddRedactAnnotation(x, y, w, h float64, overlayText string, opts NoteOptions) {
+	rect := p.pdfRect(x, y, w, h)
+	c := opts.Color
+	if c == (Color{}) {
+		c = RGB(220, 0, 0)
+	}
+	d := annotBase(AnnotRedact, rect, "", opts, c)
+	d["IC"] = Array{0.0, 0.0, 0.0}
+	d["QuadPoints"] = quadPoints(rect)
+	if overlayText != "" {
+		d["OverlayText"] = String(textStringBytes(overlayText))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s RG 1 w [3 2] 0 d 0.5 0.5 %s %s re S\n", c.components(), fl(w-1), fl(h-1))
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, w, h},
+		apResources: markupResources(AnnotRedact, 0.9),
+	})
+}
+
+// AddWatermarkAnnotation adds a Watermark annotation (ISO 32000-1 §12.5.6.22).
+func (p *Page) AddWatermarkAnnotation(x, y, w, h float64, contents string, opts NoteOptions) {
+	rect := p.pdfRect(x, y, w, h)
+	c := opts.Color
+	if c == (Color{}) {
+		c = RGB(160, 160, 160)
+	}
+	alpha := opts.Opacity
+	if alpha <= 0 || alpha > 1 {
+		alpha = 0.35
+	}
+	d := annotBase(AnnotWatermark, rect, contents, opts, c)
+	var b strings.Builder
+	fmt.Fprintf(&b, "/GS gs\n%s rg 0 0 %s %s re f\n", c.components(), fl(w), fl(h))
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, w, h},
+		apResources: markupResources(AnnotWatermark, alpha),
+	})
+}
+
+// AddActionLink adds a clickable Link annotation bound to any PDF Action.
+func (p *Page) AddActionLink(x, y, w, h float64, action Action) {
+	p.links = append(p.links, link{x: x, y: y, w: w, h: h, action: &action})
 }
 
 // writeAnnotation emits an annotation and, when it has one, the

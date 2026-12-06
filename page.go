@@ -90,10 +90,27 @@ type Page struct {
 	// (written before anything drawn through this API), the page's own
 	// resource dictionary, its exact media box, and a prefix that keeps
 	// this library's resource names from colliding with the source's.
-	prelude      []byte
-	ownResources Dict
-	mediaBox     *[4]float64
-	resPrefix    string
+	prelude         []byte
+	ownResources    Dict
+	mediaBox        *[4]float64
+	cropBox         *Box
+	bleedBox        *Box
+	trimBox         *Box
+	artBox          *Box
+	userUnit        float64
+	thumb           *rawStream
+	transition      *PageTransition
+	associatedFiles []pendingAssociated
+	outputIntents   []OutputIntent
+	resPrefix       string
+
+	// Tagged PDF marked content state.
+	mcidTags      []*StructTag
+	tagStack      []*StructTag
+	artifactDepth int
+
+	// Authored transparency groups (BeginGroup / EndGroup).
+	groupStack []pendingGroup
 
 	// Known graphics state, used to skip operators that would not change
 	// anything. Snapshotted by Push and restored by Pop, mirroring the
@@ -110,18 +127,24 @@ type gstate struct {
 	lineWidth         float64
 	lineCap, lineJoin int
 	dash              string
+	hasAlpha          bool
+	fillAlpha         float64
+	strokeAlpha       float64
+	blend             BlendMode
+	blackPtComp       string
 }
 
 func newGstate() gstate {
 	return gstate{lineWidth: -1, lineCap: -1, lineJoin: -1}
 }
 
-// link is a pending link annotation; exactly one of url and target is set.
+// link is a pending link annotation; one of url, target, or action is set.
 type link struct {
 	x, y, w, h float64
 	url        string
 	target     *Page
 	targetY    float64
+	action     *Action
 }
 
 // SetRotate sets the page's display rotation in degrees clockwise; only
@@ -202,6 +225,9 @@ func (p *Page) Text(x, y float64, s string) {
 // TJ array of glyph IDs with kerning adjustments for embedded fonts
 // (recording glyph usage for subsetting).
 func (p *Page) showText(s string) string {
+	if p.font.type3 != nil {
+		return "(" + string(escapeString(p.font.type3.encode(s))) + ") Tj"
+	}
 	if p.font.ttf == nil {
 		return "(" + string(escapeString(winAnsiEncode(s))) + ") Tj"
 	}
@@ -362,7 +388,16 @@ func (p *Page) SetDash(pattern ...float64) {
 // transparent, 1 fully opaque. Use between Push and Pop to keep the effect
 // scoped.
 func (p *Page) SetAlpha(fill, stroke float64) {
-	idx := p.doc.addAlpha(clamp01(fill), clamp01(stroke))
+	f, st := clamp01(fill), clamp01(stroke)
+	p.state.hasAlpha = true
+	p.state.fillAlpha = f
+	p.state.strokeAlpha = st
+	idx := p.doc.addExtGState(alphaState{
+		fill:        f,
+		stroke:      st,
+		blend:       p.state.blend,
+		blackPtComp: p.state.blackPtComp,
+	})
 	p.op("/%s gs", p.resName("GS", idx+1))
 }
 

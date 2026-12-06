@@ -89,6 +89,14 @@ type Document struct {
 	// and is ignored for encrypted documents.
 	CompressObjects bool
 
+	// Linearize writes the document as a Fast Web View (ISO 32000-1 Annex F)
+	// linearized PDF. Ignored or rejected if combined with encryption.
+	Linearize bool
+
+	// UseUTF8Strings writes non-ASCII text strings as PDF 2.0 UTF-8 with BOM
+	// instead of UTF-16BE (enabled automatically by SetPDF20).
+	UseUTF8Strings bool
+
 	info       Info
 	pageSize   PageSize
 	pages      []*Page
@@ -116,6 +124,11 @@ type Document struct {
 
 	// pdfa is the archival conformance level asked for, if any.
 	pdfa PDFAConformance
+	// pdfx is the prepress conformance level asked for, if any.
+	pdfx          PDFXConformance
+	pdfxCondition string
+	// pdfVersion overrides the default PDF header version (e.g. "2.0").
+	pdfVersion string
 
 	// wantXMP asks for a metadata packet describing the document.
 	wantXMP bool
@@ -141,11 +154,38 @@ type Document struct {
 	// fontNums holds the font object numbers during serialization, so
 	// authored appearance streams can reference them.
 	fontNums []int
+
+	// Interactive & document-level navigation state (§12.2–12.6).
+	namedDests  []namedDest
+	viewerPrefs *ViewerPreferences
+	pageLayout  string
+	pageMode    string
+	openAction  *Action
+	collection  *Collection
+	articles    []Article
+
+	// Tagged PDF & PDF/UA structure tree authoring (§14.7–14.8).
+	tagged     bool
+	lang       string
+	structRoot *StructTag
+	roleMap    map[string]string
+	namespaces []string
+
+	// Graphics write parity resources (§8.6.6, §8.7.3).
+	patterns   []*TilingPattern
+	spotColors []*SpotColor
+
+	// PDF 2.0 additions (§14.12–14.13).
+	associatedFiles []pendingAssociated
+	dparts          []DPart
 }
 
-// alphaState is a fill/stroke opacity pair backed by an ExtGState object.
+// alphaState is an ExtGState entry (fill/stroke opacity, optional blend mode,
+// and optional PDF 2.0 black-point compensation).
 type alphaState struct {
 	fill, stroke float64
+	blend        BlendMode
+	blackPtComp  string
 }
 
 // New creates an empty document with A4 pages and compression enabled.
@@ -211,7 +251,13 @@ func (d *Document) glyphUsage(fontIdx int) map[uint16]rune {
 // addAlpha registers a fill/stroke opacity pair and returns its ExtGState
 // resource index.
 func (d *Document) addAlpha(fill, stroke float64) int {
-	s := alphaState{fill, stroke}
+	return d.addExtGState(alphaState{fill: fill, stroke: stroke})
+}
+
+func (d *Document) addExtGState(s alphaState) int {
+	if s.blend == BlendNormal {
+		s.blend = ""
+	}
 	if i, ok := d.alphaIndex[s]; ok {
 		return i
 	}

@@ -8,10 +8,11 @@ import (
 // content and resources stay intact in their own namespace, so overlay
 // drawing can never collide with the source page's resource names.
 type formXObject struct {
-	bbox      [4]float64
-	resources any // deep-copied parsed value
-	group     any // optional /Group (transparency group)
-	content   []byte
+	bbox            [4]float64
+	resources       any // deep-copied parsed value
+	group           any // optional /Group (transparency group)
+	content         []byte
+	useDocResources bool // true for authored transparency groups
 }
 
 // matrix is a PDF transformation matrix [a b c d e f].

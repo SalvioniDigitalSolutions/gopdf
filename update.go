@@ -44,6 +44,8 @@ type Updater struct {
 
 	// pageOrder, when set, is the document's new page order.
 	pageOrder []int
+	// appendedPages holds continuation pages added by cross-page reflow.
+	appendedPages []appendedPageRef
 
 	// signing holds a pending signature; sigValueNum and sigFieldNum are
 	// the objects created for it.
@@ -497,7 +499,7 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	// Drawing resources need object numbers before the pages that name
 	// them are rebuilt.
-	if u.needsResources() {
+	if u.needsResources() || len(u.appendedPages) > 0 {
 		u.rs = u.scratch().allocResources(func() int {
 			n := u.nextID
 			u.nextID++
@@ -802,6 +804,21 @@ func (u *Updater) materialize() error {
 			u.mergeAdoptedForms(u.rs, p.Page.resPrefix)
 		}
 		u.set(p.pageNum, dict)
+	}
+	// Attach allocated font resources to any continuation pages appended by
+	// cross-page paragraph reflow.
+	if u.rs != nil {
+		for _, ap := range u.appendedPages {
+			if pd, ok := u.changed[ap.pageNum].(Dict); ok {
+				fontObj := u.rs.fontObjNum(ap.fontIdx)
+				pd["Resources"] = Dict{
+					"Font": Dict{
+						Name(fmt.Sprintf("gopdfF%d", ap.fontIdx+1)): Ref{Num: fontObj},
+					},
+				}
+				u.set(ap.pageNum, pd)
+			}
+		}
 	}
 	return nil
 }

@@ -157,7 +157,7 @@ func (d *Document) buildXMP() any {
 	if info.Producer == "" {
 		info.Producer = "gopdf"
 	}
-	packet := xmpPacket(info, d.CreationDate, pdfaXMP(d.pdfa))
+	packet := xmpPacket(info, d.CreationDate, pdfaXMP(d.pdfa)+pdfxXMP(d.pdfx))
 	ref := rawRef(len(d.raw))
 	d.raw = append(d.raw, &rawStream{
 		dict: Dict{"Type": Name("Metadata"), "Subtype": Name("XML")},
