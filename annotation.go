@@ -3,6 +3,7 @@ package gopdf
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // AnnotType classifies an annotation.
@@ -71,6 +72,28 @@ type Annotation struct {
 	OverlayText string
 	// Measure holds the optional /Measure dictionary (§12.9) on measuring annotations.
 	Measure *MeasureDict
+	// Subject (/Subj), Name (/NM), Modified (/M), and Flags (/F) carry standard
+	// annotation metadata (ISO 32000-1 Tables 164 & 170).
+	Subject  string
+	Name     string
+	Modified time.Time
+	Flags    int
+	// BorderStyle holds the optional /BS border style dictionary (Table 166).
+	BorderStyle *BorderStyle
+	// LineEndings holds /LE start and end styles for Line/PolyLine annotations.
+	LineEndings [2]string
+	// ReplyTo holds the parent annotation's /NM (or /Contents) from /IRT,
+	// ReplyType holds /RT ("R" or "Group"), and State / StateModel hold review status.
+	ReplyTo    string
+	ReplyType  string
+	State      string
+	StateModel string
+	// HasPopup and PopupOpen report a linked /Popup annotation.
+	HasPopup  bool
+	PopupOpen bool
+	// AssociatedFiles holds PDF 2.0 /AF associated files attached to this
+	// annotation (ISO 32000-2 §14.13).
+	AssociatedFiles []AssociatedFile
 	// Page is the 0-based index of the page it belongs to.
 	Page int
 
@@ -112,6 +135,50 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 		if s, ok := r.resolve(d["T"]).(String); ok {
 			a.Author = decodeTextString(s)
 		}
+		if s, ok := r.resolve(d["Subj"]).(String); ok {
+			a.Subject = decodeTextString(s)
+		}
+		if s, ok := r.resolve(d["NM"]).(String); ok {
+			a.Name = decodeTextString(s)
+		}
+		if s, ok := r.resolve(d["M"]).(String); ok {
+			a.Modified = parsePDFDate(decodeTextString(s))
+		}
+		if flg, ok := toInt(r.resolve(d["F"])); ok {
+			a.Flags = flg
+		}
+		if bs := parseBorderStyle(r, d["BS"]); bs != nil {
+			a.BorderStyle = bs
+		}
+		if le, ok := r.resolve(d["LE"]).(Array); ok && len(le) >= 2 {
+			if n0, ok := r.resolve(le[0]).(Name); ok {
+				a.LineEndings[0] = string(n0)
+			}
+			if n1, ok := r.resolve(le[1]).(Name); ok {
+				a.LineEndings[1] = string(n1)
+			}
+		}
+		if irt, ok := r.resolve(d["IRT"]).(Dict); ok {
+			if nm, ok := r.resolve(irt["NM"]).(String); ok {
+				a.ReplyTo = decodeTextString(nm)
+			} else if cs, ok := r.resolve(irt["Contents"]).(String); ok {
+				a.ReplyTo = decodeTextString(cs)
+			}
+			a.ReplyType = "R"
+			if rt, ok := r.resolve(d["RT"]).(Name); ok && rt != "" {
+				a.ReplyType = string(rt)
+			}
+		}
+		if st, ok := r.resolve(d["State"]).(String); ok {
+			a.State = decodeTextString(st)
+		}
+		if sm, ok := r.resolve(d["StateModel"]).(String); ok {
+			a.StateModel = decodeTextString(sm)
+		}
+		if pop, ok := r.resolve(d["Popup"]).(Dict); ok {
+			a.HasPopup = true
+			a.PopupOpen, _ = r.resolve(pop["Open"]).(bool)
+		}
 		if c := colorFromArray(r, d["C"]); c != nil {
 			a.Color = c
 		}
@@ -126,6 +193,9 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 		}
 		if m, has := d["Measure"]; has {
 			a.Measure = parseMeasureDict(r, m)
+		}
+		if d["AF"] != nil {
+			a.AssociatedFiles = r.readAFArray(d["AF"], page)
 		}
 		if l := floatArray(r, d["L"]); len(l) >= 4 {
 			a.Line = [4]float64{l[0] - pageLLX, pageH - l[1], l[2] - pageLLX, pageH - l[3]}
@@ -213,6 +283,22 @@ type NoteOptions struct {
 	Opacity float64
 	// Open shows a sticky note's popup immediately.
 	Open bool
+	// Subject (/Subj), Name (/NM), Modified (/M), and Flags (/F; defaults to 4
+	// Print when 0) set standard annotation metadata.
+	Subject  string
+	Name     string
+	Modified time.Time
+	Flags    int
+	// BorderStyle sets the optional /BS border style dictionary (Table 166).
+	BorderStyle *BorderStyle
+	// LineEndings sets /LE start/end markers on Line and PolyLine annotations
+	// (e.g. "None", "OpenArrow", "ClosedArrow", "Circle", "Square", "Diamond").
+	LineEndings [2]string
+	// State and StateModel record review status (e.g. "Accepted" / "Review").
+	State      string
+	StateModel string
+	// WithPopup creates a linked /Subtype /Popup annotation alongside this note.
+	WithPopup bool
 	// AdditionalActions attaches optional passive /AA trigger actions (§12.6.3).
 	AdditionalActions *AnnotActions
 }
@@ -229,16 +315,24 @@ type pendingAnnot struct {
 	// self-contained so the annotation needs no external objects.
 	apResources Dict
 
+	popup   *pendingAnnot
+	parent  *pendingAnnot
+	replyTo *pendingAnnot
+
 	num, apNum int // assigned at write time
 }
 
 // annotBase builds the entries every annotation shares.
 func annotBase(sub AnnotType, rect [4]float64, contents string, opts NoteOptions, c Color) Dict {
+	flags := opts.Flags
+	if flags == 0 {
+		flags = 4 // print
+	}
 	d := Dict{
 		"Type":    Name("Annot"),
 		"Subtype": Name(string(sub)),
 		"Rect":    Array{rect[0], rect[1], rect[2], rect[3]},
-		"F":       int64(4), // print
+		"F":       int64(flags),
 		"C": Array{
 			float64(c.R) / 255, float64(c.G) / 255, float64(c.B) / 255,
 		},
@@ -249,8 +343,28 @@ func annotBase(sub AnnotType, rect [4]float64, contents string, opts NoteOptions
 	if opts.Author != "" {
 		d["T"] = String(textStringBytes(opts.Author))
 	}
+	if opts.Subject != "" {
+		d["Subj"] = String(textStringBytes(opts.Subject))
+	}
+	if opts.Name != "" {
+		d["NM"] = String(textStringBytes(opts.Name))
+	}
+	if !opts.Modified.IsZero() {
+		d["M"] = String(strings.Trim(pdfDate(opts.Modified), "()"))
+	}
 	if opts.Opacity > 0 && opts.Opacity < 1 {
 		d["CA"] = opts.Opacity
+	}
+	if opts.BorderStyle != nil {
+		d["BS"] = opts.BorderStyle.toDict()
+	}
+	if opts.State != "" {
+		d["State"] = String(textStringBytes(opts.State))
+		sm := opts.StateModel
+		if sm == "" {
+			sm = "Review"
+		}
+		d["StateModel"] = String(textStringBytes(sm))
 	}
 	if !opts.AdditionalActions.isEmpty() {
 		d["AA"] = opts.AdditionalActions.toDict(nil)
@@ -377,8 +491,9 @@ func (p *Page) AddStrikeOut(x, y, w, h float64, contents string, opts NoteOption
 // and show the text when it is opened.
 func (p *Page) AddNote(x, y float64, contents string, opts NoteOptions) {
 	const icon = 20
-	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, icon, icon),
-		AnnotText, contents, opts, defaultNote, 1))
+	pa := addAnnotation(p.pdfRect(x, y, icon, icon), AnnotText, contents, opts, defaultNote, 1)
+	p.annots = append(p.annots, pa)
+	p.attachPopup(pa, x, y, opts)
 }
 
 // AddSquareAnnotation outlines a rectangle as an annotation, which stays
@@ -475,9 +590,38 @@ func (p *Page) AddLineAnnotation(x1, y1, x2, y2 float64, contents string, opts N
 	px1, py1 := x1, p.flip(y1)
 	px2, py2 := x2, p.flip(y2)
 	d["L"] = Array{px1, py1, px2, py2}
+	if opts.LineEndings[0] != "" || opts.LineEndings[1] != "" {
+		le0, le1 := opts.LineEndings[0], opts.LineEndings[1]
+		if le0 == "" {
+			le0 = "None"
+		}
+		if le1 == "" {
+			le1 = "None"
+		}
+		d["LE"] = Array{Name(le0), Name(le1)}
+	}
+	lw := 1.5
+	if opts.BorderStyle != nil && opts.BorderStyle.Width > 0 {
+		lw = opts.BorderStyle.Width
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "/GS gs\n%s RG 1.5 w\n%s %s m %s %s l S\n",
-		c.components(), fl(px1-rect[0]), fl(py1-rect[1]), fl(px2-rect[0]), fl(py2-rect[1]))
+	fmt.Fprintf(&b, "/GS gs\n%s RG %s w\n", c.components(), fl(lw))
+	if opts.BorderStyle != nil && opts.BorderStyle.Style == "D" && len(opts.BorderStyle.Dash) > 0 {
+		b.WriteByte('[')
+		for i, dv := range opts.BorderStyle.Dash {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(fl(dv))
+		}
+		b.WriteString("] 0 d\n")
+	}
+	lx1, ly1 := px1-rect[0], py1-rect[1]
+	lx2, ly2 := px2-rect[0], py2-rect[1]
+	fmt.Fprintf(&b, "%s %s m %s %s l S\n", fl(lx1), fl(ly1), fl(lx2), fl(ly2))
+	b.WriteString("[] 0 d\n")
+	appendLineEndingAppearance(&b, opts.LineEndings[0], lx1, ly1, lx1-lx2, ly1-ly2, lw*4, c)
+	appendLineEndingAppearance(&b, opts.LineEndings[1], lx2, ly2, lx2-lx1, ly2-ly1, lw*4, c)
 	p.annots = append(p.annots, &pendingAnnot{
 		dict:        d,
 		ap:          []byte(b.String()),
@@ -728,6 +872,15 @@ func writeAnnotation(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot,
 	}
 	if a.ap != nil {
 		ow.printf(" /AP << /N %d 0 R >>", a.apNum)
+	}
+	if a.popup != nil && a.popup.num > 0 {
+		ow.printf(" /Popup %d 0 R", a.popup.num)
+	}
+	if a.parent != nil && a.parent.num > 0 {
+		ow.printf(" /Parent %d 0 R", a.parent.num)
+	}
+	if a.replyTo != nil && a.replyTo.num > 0 {
+		ow.printf(" /IRT %d 0 R", a.replyTo.num)
 	}
 	ow.str(" >>\n")
 	endObj()

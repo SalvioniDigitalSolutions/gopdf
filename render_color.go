@@ -28,6 +28,10 @@ type colorSpace struct {
 	calGray *calGraySpace
 	calRGB  *calRGBSpace
 	lab     *labSpace
+	// DeviceN / NChannel colorant metadata (ISO 32000-1 §8.6.6.5).
+	names      []Name
+	colorants  map[Name]*colorSpace
+	isNChannel bool
 }
 
 // lookupSpace resolves a colour space named by cs or CS.
@@ -41,10 +45,19 @@ func (rn *renderer) lookupSpace(res Dict, operands []contentToken) *colorSpace {
 	}
 	switch name {
 	case "DeviceGray", "G":
+		if def := rn.defaultSpace(res, "DefaultGray"); def != nil {
+			return def
+		}
 		return &colorSpace{n: 1, family: "DeviceGray"}
 	case "DeviceRGB", "RGB":
+		if def := rn.defaultSpace(res, "DefaultRGB"); def != nil {
+			return def
+		}
 		return &colorSpace{n: 3, family: "DeviceRGB"}
 	case "DeviceCMYK", "CMYK":
+		if def := rn.defaultSpace(res, "DefaultCMYK"); def != nil {
+			return def
+		}
 		return &colorSpace{n: 4, family: "DeviceCMYK"}
 	case "CalGray":
 		return &colorSpace{n: 1, family: "CalGray"}
@@ -164,17 +177,47 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 			// The tint runs through a function into an alternate space.
 			at := 2
 			n := 1
+			var compNames []Name
+			if family == "Separation" && len(t) > 1 {
+				if nm, ok := r.resolve(t[1]).(Name); ok {
+					compNames = []Name{nm}
+				}
+			}
 			if family == "DeviceN" {
 				if names, ok := r.resolve(t[1]).(Array); ok {
 					n = len(names)
+					compNames = make([]Name, 0, len(names))
+					for _, item := range names {
+						if nm, ok := r.resolve(item).(Name); ok {
+							compNames = append(compNames, nm)
+						} else {
+							compNames = append(compNames, "")
+						}
+					}
 				}
 			}
 			if len(t) <= at {
-				return &colorSpace{n: n, family: family}
+				return &colorSpace{n: n, family: family, names: compNames}
 			}
-			cs := &colorSpace{n: n, family: family, alt: readColorSpace(r, t[at], depth+1)}
+			cs := &colorSpace{n: n, family: family, names: compNames, alt: readColorSpace(r, t[at], depth+1)}
 			if len(t) > at+1 {
 				cs.tint = loadFunction(r, t[at+1])
+			}
+			// Optional 5th element: DeviceN attributes dictionary (ISO 32000-1 §8.6.6.5).
+			if family == "DeviceN" && len(t) > at+2 {
+				if attrs, ok := r.resolve(t[at+2]).(Dict); ok {
+					if st, ok := r.resolve(attrs["Subtype"]).(Name); ok && st == "NChannel" {
+						cs.isNChannel = true
+					}
+					if colDict, ok := r.resolve(attrs["Colorants"]).(Dict); ok && len(colDict) > 0 {
+						cs.colorants = make(map[Name]*colorSpace, len(colDict))
+						for k, v := range colDict {
+							if sub := readColorSpace(r, v, depth+1); sub != nil {
+								cs.colorants[k] = sub
+							}
+						}
+					}
+				}
 			}
 			return cs
 		case "Pattern":
@@ -199,7 +242,7 @@ func (c *colorSpace) isCalibrated() bool {
 	if c == nil {
 		return false
 	}
-	if c.icc != nil || c.calGray != nil || c.calRGB != nil || c.lab != nil || c.tint != nil {
+	if c.icc != nil || c.calGray != nil || c.calRGB != nil || c.lab != nil || c.tint != nil || c.isNChannel || len(c.colorants) > 0 {
 		return true
 	}
 	if c.base != nil && c.base.isCalibrated() {
@@ -218,6 +261,12 @@ func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
 // toRGBWithIntent converts components in this space using the specified PDF
 // rendering intent for ICCBased transforms.
 func (c *colorSpace) toRGBWithIntent(v []float64, prev [3]float64, intent Name) [3]float64 {
+	return c.toRGBWithOptions(v, prev, intent, "")
+}
+
+// toRGBWithOptions converts components using rendering intent and PDF 2.0
+// Black Point Compensation (/UseBlackPtComp).
+func (c *colorSpace) toRGBWithOptions(v []float64, prev [3]float64, intent, bpc Name) [3]float64 {
 	if len(v) == 0 {
 		return prev
 	}
@@ -246,10 +295,10 @@ func (c *colorSpace) toRGBWithIntent(v []float64, prev [3]float64, intent Name) 
 				comps[k] = t
 			}
 		}
-		return c.base.toRGBWithIntent(comps, prev, intent)
+		return c.base.toRGBWithOptions(comps, prev, intent, bpc)
 	}
 	if c.icc != nil && len(v) >= c.icc.channels {
-		return c.icc.toRGBWithIntent(v, intent)
+		return c.icc.toRGBWithOptions(v, intent, bpc)
 	}
 	if c.calGray != nil && len(v) >= 1 {
 		return c.calGray.toRGB(v[0])
@@ -260,14 +309,61 @@ func (c *colorSpace) toRGBWithIntent(v []float64, prev [3]float64, intent Name) 
 	if c.lab != nil && len(v) >= 3 {
 		return c.lab.toRGB(v[0], v[1], v[2])
 	}
+	if c.family == "DeviceN" && len(c.names) > 0 && len(v) >= len(c.names) &&
+		len(c.colorants) > 0 && (c.isNChannel || c.tint == nil) {
+		if rgb, ok := c.evalNChannel(v, intent, bpc); ok {
+			return rgb
+		}
+	}
 	if c.tint != nil && c.alt != nil {
-		return c.alt.toRGBWithIntent(evalFunction(c.tint, v), prev, intent)
+		return c.alt.toRGBWithOptions(evalFunction(c.tint, v), prev, intent, bpc)
 	}
 	if c.tint == nil && c.alt != nil && len(v) == 1 {
 		// A separation with no usable function: the tint is how dark it is.
 		return grayRGB(1 - clamp01(v[0]))
 	}
 	return componentsToRGB(v, prev)
+}
+
+// evalNChannel evaluates a DeviceN /Subtype /NChannel colour by combining
+// process inks and /Attributes /Colorants spot spaces subtractively
+// (ISO 32000-1 §8.6.6.5). Returns ok=false if any active colorant is unknown
+// so the caller can fall back to the tint transform and alternate space.
+func (c *colorSpace) evalNChannel(v []float64, intent, bpc Name) ([3]float64, bool) {
+	out := [3]float64{1, 1, 1}
+	matched := false
+	for i, nm := range c.names {
+		t := clamp01(v[i])
+		if nm == "None" {
+			continue
+		}
+		var cr [3]float64
+		if sub, ok := c.colorants[nm]; ok && sub != nil {
+			cr = sub.toRGBWithOptions([]float64{t}, [3]float64{1, 1, 1}, intent, bpc)
+			matched = true
+		} else {
+			switch nm {
+			case "Cyan":
+				cr = [3]float64{1 - t, 1, 1}
+				matched = true
+			case "Magenta":
+				cr = [3]float64{1, 1 - t, 1}
+				matched = true
+			case "Yellow":
+				cr = [3]float64{1, 1, 1 - t}
+				matched = true
+			case "Black":
+				cr = [3]float64{1 - t, 1 - t, 1 - t}
+				matched = true
+			default:
+				return [3]float64{}, false
+			}
+		}
+		out[0] *= clamp01(cr[0])
+		out[1] *= clamp01(cr[1])
+		out[2] *= clamp01(cr[2])
+	}
+	return out, matched
 }
 
 func (c *colorSpace) components() int {

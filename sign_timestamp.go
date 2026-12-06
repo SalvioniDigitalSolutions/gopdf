@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"errors"
 	"fmt"
+	"hash"
 	"math/big"
 	"time"
 )
@@ -72,11 +76,35 @@ type LocalTimestampOptions struct {
 	Serial *big.Int
 	// GenTime is the timestamp time; time.Now().UTC() is used when zero.
 	GenTime time.Time
+	// Hash selects the MessageImprint and TSA digest algorithm (SHA256, SHA384,
+	// SHA512, or ISO/TS 32001 SHA3_256/384/512; zero defaults to SHA256).
+	Hash crypto.Hash
+	// UsePSS signs RSA TSA tokens with RSASSA-PSS instead of PKCS#1 v1.5.
+	UsePSS bool
+}
+
+func newHashForCrypto(h crypto.Hash) hash.Hash {
+	switch h {
+	case crypto.SHA384:
+		return sha512.New384()
+	case crypto.SHA512:
+		return sha512.New()
+	case crypto.SHA3_256:
+		return newSHA3_256()
+	case crypto.SHA3_384:
+		return newSHA3_384()
+	case crypto.SHA3_512:
+		return newSHA3_512()
+	default:
+		return sha256.New()
+	}
 }
 
 // BuildTimestampToken creates a DER-encoded RFC 3161 TimeStampToken (CMS
-// SignedData encapsulating TSTInfo with SHA-256 MessageImprint of message)
-// completely locally without any network call.
+// SignedData encapsulating TSTInfo with MessageImprint of message) completely
+// locally without any network call. Supports SHA-256/384/512, ISO/TS 32001
+// SHA-3-256/384/512, RSA (PKCS#1 v1.5 & PSS), ECDSA, Ed25519, and ISO/TS 32002
+// elliptic curves (secp256k1, Brainpool, Ed448).
 func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, error) {
 	if opts.Certificate == nil || opts.Key == nil {
 		return nil, errors.New("gopdf: timestamp generation needs a TSA certificate and key")
@@ -100,12 +128,24 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 		genTime = genTime.UTC()
 	}
 
-	imprint := sha256Sum(message)
+	hAlg := opts.Hash
+	switch hAlg {
+	case crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_384, crypto.SHA3_512:
+	default:
+		hAlg = crypto.SHA256
+	}
+	impOID, impSumFn := hashOIDAndFunc(hAlg)
+	impAlgID := pkix.AlgorithmIdentifier{Algorithm: impOID}
+	if !isSHA3Hash(hAlg) {
+		impAlgID.Parameters = asn1.NullRawValue
+	}
+
+	imprint := impSumFn(message)
 	tst := tstInfoASN1{
 		Version: 1,
 		Policy:  pol,
 		MessageImprint: messageImprintASN1{
-			HashAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue},
+			HashAlgorithm: impAlgID,
 			HashedMessage: imprint,
 		},
 		SerialNumber: serial,
@@ -121,7 +161,25 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 		return nil, err
 	}
 
-	// Build SignedAttributes referencing oidTSTInfo and SHA-256(tstBytes).
+	var isoCurve ISO32002Curve
+	if k, ok := opts.Key.(*ISO32002Key); ok {
+		isoCurve = k.Curve
+	} else if pub, ok := parseISO32002PublicKey(opts.Certificate.RawSubjectPublicKeyInfo); ok {
+		isoCurve = pub.Curve
+	}
+
+	cmsHash := hAlg
+	cmsSumFn := impSumFn
+	cmsDigOID := impOID
+	if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
+		cmsHash = crypto.SHA512
+		cmsDigOID, cmsSumFn = hashOIDAndFunc(crypto.SHA512)
+	} else if isoCurve == CurveEd448 {
+		cmsDigOID = oidSHAKE256
+		cmsSumFn = func(b []byte) []byte { return shake256(64, b) }
+	}
+
+	// Build SignedAttributes referencing oidTSTInfo and digest(tstBytes).
 	rawAttrVal := func(v any) (asn1.RawValue, error) {
 		b, err := asn1.Marshal(v)
 		if err != nil {
@@ -133,7 +191,7 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
-	mdVal, err := rawAttrVal(sha256Sum(tstBytes))
+	mdVal, err := rawAttrVal(cmsSumFn(tstBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -156,19 +214,60 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 		digestAlg pkix.AlgorithmIdentifier
 		sigAlg    pkix.AlgorithmIdentifier
 	)
-	switch opts.Certificate.PublicKeyAlgorithm {
-	case x509.ECDSA:
-		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
-		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidECDSAWithSHA256}
-		sig, err = opts.Key.Sign(rand.Reader, sha256Sum(signedForm), crypto.SHA256)
-	case x509.Ed25519:
-		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
+	switch {
+	case isoCurve == CurveEd448:
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHAKE256}
+		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidEd448}
+		sig, err = opts.Key.Sign(rand.Reader, signedForm, crypto.Hash(0))
+	case opts.Certificate.PublicKeyAlgorithm == x509.ECDSA || isoCurve != 0:
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: cmsDigOID}
+		if !isSHA3Hash(cmsHash) {
+			digestAlg.Parameters = asn1.NullRawValue
+		}
+		sigAlg = pkix.AlgorithmIdentifier{Algorithm: ecdsaSigOID(cmsHash)}
+		sig, err = opts.Key.Sign(rand.Reader, cmsSumFn(signedForm), cmsHash)
+	case opts.Certificate.PublicKeyAlgorithm == x509.Ed25519:
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA512}
 		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidEd25519}
 		sig, err = opts.Key.Sign(rand.Reader, signedForm, crypto.Hash(0))
 	default:
-		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
-		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue}
-		sig, err = opts.Key.Sign(rand.Reader, sha256Sum(signedForm), crypto.SHA256)
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: cmsDigOID}
+		if !isSHA3Hash(cmsHash) {
+			digestAlg.Parameters = asn1.NullRawValue
+		}
+		if opts.UsePSS {
+			mgfParam, mErr := asn1.Marshal(digestAlg)
+			if mErr != nil {
+				return nil, mErr
+			}
+			pssParams, mErr := asn1.Marshal(rsassaPSSParams{
+				HashAlgorithm: digestAlg,
+				MaskGenAlgorithm: pkix.AlgorithmIdentifier{
+					Algorithm:  oidMGF1,
+					Parameters: asn1.RawValue{FullBytes: mgfParam},
+				},
+				SaltLength:   cmsHash.Size(),
+				TrailerField: 1,
+			})
+			if mErr != nil {
+				return nil, mErr
+			}
+			sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSASSAPSS, Parameters: asn1.RawValue{FullBytes: pssParams}}
+			sig, err = opts.Key.Sign(rand.Reader, cmsSumFn(signedForm), &rsa.PSSOptions{
+				SaltLength: rsa.PSSSaltLengthEqualsHash,
+				Hash:       cmsHash,
+			})
+		} else if isSHA3Hash(cmsHash) {
+			sigAlg = pkix.AlgorithmIdentifier{Algorithm: rsaSHA3SigOID(cmsHash)}
+			di, mErr := buildSHA3DigestInfo(cmsHash, cmsSumFn(signedForm), false)
+			if mErr != nil {
+				return nil, mErr
+			}
+			sig, err = opts.Key.Sign(rand.Reader, di, crypto.Hash(0))
+		} else {
+			sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue}
+			sig, err = opts.Key.Sign(rand.Reader, cmsSumFn(signedForm), cmsHash)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: TSA signing failed: %w", err)
@@ -216,18 +315,6 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 		ContentType: oidSignedData,
 		Content:     asn1.RawValue{FullBytes: append(derHeader(0xA0, len(sdBytes)), sdBytes...)},
 	})
-}
-
-func encodeUnsignedTimestampAttr(tsToken []byte) ([]byte, error) {
-	attr := attribute{
-		Type:   oidTimestampToken,
-		Values: asn1.RawValue{FullBytes: append(derHeader(0x31, len(tsToken)), tsToken...)},
-	}
-	b, err := asn1.Marshal(attr)
-	if err != nil {
-		return nil, err
-	}
-	return derSet(0xA1, [][]byte{b}), nil
 }
 
 // extractSignatureTimestamp extracts RFC 3161 TimestampInfo from either an
@@ -360,6 +447,26 @@ func (s Signature) VerifyTimestampWith(opts x509.VerifyOptions) ([][]*x509.Certi
 	return chains, nil
 }
 
+// VerifyTimestampChain verifies the RFC 3161 timestamp and builds/validates the
+// TSA certificate chain completely offline against roots and intermediates,
+// supporting both standard CAs and ISO/TS 32002 CAs (secp256k1, Brainpool, Ed448).
+func (s Signature) VerifyTimestampChain(roots, intermediates []*x509.Certificate, at time.Time) ([][]*x509.Certificate, error) {
+	if len(roots) == 0 {
+		return nil, errors.New("gopdf: VerifyTimestampChain requires at least one trusted root certificate")
+	}
+	tsa, allCerts, err := s.verifyTimestampCMS()
+	if err != nil {
+		return nil, err
+	}
+	combinedInter := append([]*x509.Certificate(nil), intermediates...)
+	for _, c := range allCerts {
+		if !bytes.Equal(c.Raw, tsa.Raw) {
+			combinedInter = append(combinedInter, c)
+		}
+	}
+	return verifyCertChainCompat(tsa, roots, combinedInter, at)
+}
+
 func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	if s.Timestamp == nil || len(s.Timestamp.Raw) == 0 {
 		return nil, nil, errors.New("gopdf: signature has no RFC 3161 timestamp")
@@ -421,21 +528,21 @@ func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate,
 		signedMsg = tstOctets
 		signedDigest = tstDigest
 	}
-	if err := verifyCMSSignature(ts.TSA.PublicKey, si.SignatureAlgorithm, hashAlg, signedDigest, signedMsg, si.Signature); err != nil {
+	if err := verifyCMSSignatureWithSPKI(ts.TSA.PublicKey, ts.TSA.RawSubjectPublicKeyInfo, si.SignatureAlgorithm, hashAlg, signedDigest, signedMsg, si.Signature); err != nil {
 		return nil, nil, fmt.Errorf("gopdf: timestamp signature invalid: %w", err)
 	}
 
 	// 2. Verify MessageImprint binds the outer signature bytes (or document ByteRange).
-	impHash := ts.DigestAlgorithm.New()
+	impHash := newHashForCrypto(ts.DigestAlgorithm)
 	if s.subFilter == "ETSI.RFC3161" {
 		if s.r == nil {
 			return nil, nil, errors.New("gopdf: signature not bound to document")
 		}
-		if err := validateByteRange(s.r.data, s.ByteRange); err != nil {
+		if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
 			return nil, nil, err
 		}
-		for i := 0; i < len(s.ByteRange); i += 2 {
-			impHash.Write(s.r.data[s.ByteRange[i] : s.ByteRange[i]+s.ByteRange[i+1]])
+		if err := s.r.writeByteRangeTo(impHash, s.ByteRange); err != nil {
+			return nil, nil, err
 		}
 	} else {
 		outer, err := parseCMSSignedData(s.blob)

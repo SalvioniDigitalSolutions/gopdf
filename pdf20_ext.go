@@ -2,6 +2,8 @@ package gopdf
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/x509"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -139,6 +141,33 @@ func (r *Reader) EncryptedPayload() (*EncryptedPayloadInfo, error) {
 		}
 	}
 	return nil, nil
+}
+
+// OpenEncryptedPayload extracts the embedded PDF payload from an ISO 32000-2
+// §7.6.7 unencrypted wrapper document and opens it with password.
+func (r *Reader) OpenEncryptedPayload(password string) (*Reader, error) {
+	ep, err := r.EncryptedPayload()
+	if err != nil {
+		return nil, err
+	}
+	if ep == nil {
+		return nil, errors.New("gopdf: document is not an unencrypted wrapper with an encrypted payload")
+	}
+	return NewReaderPassword(ep.Data, password)
+}
+
+// OpenEncryptedPayloadPublicKey extracts the embedded PDF payload from an
+// ISO 32000-2 §7.6.7 unencrypted wrapper document and opens it using public-key
+// credentials.
+func (r *Reader) OpenEncryptedPayloadPublicKey(cert *x509.Certificate, key crypto.Decrypter) (*Reader, error) {
+	ep, err := r.EncryptedPayload()
+	if err != nil {
+		return nil, err
+	}
+	if ep == nil {
+		return nil, errors.New("gopdf: document is not an unencrypted wrapper with an encrypted payload")
+	}
+	return NewReaderPublicKey(ep.Data, cert, key)
 }
 
 // --- Spectrally Defined Colours — CxF/X-4 (ISO 32000-2 §8.6.6.5, §14.11.5) ---
@@ -443,4 +472,226 @@ func (r *Reader) SpectralColors() ([]SpectralColor, error) {
 		}
 	}
 	return all, nil
+}
+
+// --- Extended PDF 2.0 Associated Files (/AF on StructElems, XObjects, Annotations, Marked Content; ISO 32000-2 §14.13) ---
+
+// AssociatedFileSpec describes a file to associate with a PDF 2.0 structure
+// element, XObject, annotation, or marked-content sequence.
+type AssociatedFileSpec struct {
+	Name         string
+	Data         []byte
+	MIMEType     string
+	Relationship AFRelationship
+	Description  string
+}
+
+type mcAFProp struct {
+	resName string
+	spec    pendingAssociated
+}
+
+func (s AssociatedFileSpec) toPending() pendingAssociated {
+	rel := s.Relationship
+	if rel == "" {
+		rel = AFUnspecified
+	}
+	return pendingAssociated{
+		name:         s.Name,
+		data:         append([]byte(nil), s.Data...),
+		mimeType:     s.MIMEType,
+		relationship: rel,
+		description:  s.Description,
+	}
+}
+
+// BeginAssociatedFile starts a PDF 2.0 marked-content sequence associated with
+// spec (/AF /AF<n> BDC ... EMC, ISO 32000-2 §14.13.5). Call EndAssociatedFile
+// to close it.
+func (p *Page) BeginAssociatedFile(spec AssociatedFileSpec) {
+	p.mcAFDepth++
+	resName := fmt.Sprintf("AF%d", len(p.mcAFProps)+1)
+	p.mcAFProps = append(p.mcAFProps, mcAFProp{
+		resName: resName,
+		spec:    spec.toPending(),
+	})
+	p.op("/AF /%s BDC", resName)
+}
+
+// EndAssociatedFile closes the innermost BeginAssociatedFile marked-content sequence.
+func (p *Page) EndAssociatedFile() {
+	if p.mcAFDepth <= 0 {
+		return
+	}
+	p.mcAFDepth--
+	p.op("EMC")
+}
+
+func (d *Document) buildStructAFSpecs() {
+	if d.structRoot == nil {
+		return
+	}
+	var walk func(n *StructTag)
+	walk = func(n *StructTag) {
+		if len(n.opts.AssociatedFiles) > 0 {
+			pend := make([]pendingAssociated, len(n.opts.AssociatedFiles))
+			for i, s := range n.opts.AssociatedFiles {
+				pend[i] = s.toPending()
+			}
+			n.afRefs = d.buildAFSpecs(pend)
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	walk(d.structRoot)
+}
+
+func (d *Document) buildMarkedContentAFProps(props []mcAFProp) []rawRef {
+	if len(props) == 0 {
+		return nil
+	}
+	out := make([]rawRef, 0, len(props))
+	for _, mp := range props {
+		specRefs := d.buildAFSpecs([]pendingAssociated{mp.spec})
+		propObj := Dict{"AF": Array{specRefs[0]}}
+		rr := rawRef(len(d.raw))
+		d.raw = append(d.raw, propObj)
+		out = append(out, rr)
+	}
+	return out
+}
+
+// MarkedContentAssociatedFiles returns all PDF 2.0 /AF associated files
+// referenced by marked-content property lists in page's /Resources /Properties.
+func (r *Reader) MarkedContentAssociatedFiles(page int) ([]AssociatedFile, error) {
+	if page < 0 || page >= len(r.pages) {
+		return nil, fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
+	props, _ := r.resolve(res["Properties"]).(Dict)
+	if props == nil {
+		return nil, nil
+	}
+	var out []AssociatedFile
+	for _, k := range sortedKeys(props) {
+		pd, ok := r.resolve(props[k]).(Dict)
+		if !ok || pd["AF"] == nil {
+			continue
+		}
+		out = append(out, r.readAFArray(pd["AF"], page)...)
+	}
+	return out, nil
+}
+
+// XObjectAssociatedFiles returns all PDF 2.0 /AF associated files attached to
+// the named Image or Form XObject on page.
+func (r *Reader) XObjectAssociatedFiles(page int, xobjName string) ([]AssociatedFile, error) {
+	if page < 0 || page >= len(r.pages) {
+		return nil, fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
+	xos, _ := r.resolve(res["XObject"]).(Dict)
+	if xos == nil {
+		return nil, nil
+	}
+	stm, ok := r.resolve(xos[Name(strings.TrimPrefix(xobjName, "/"))]).(*rawStream)
+	if !ok {
+		return nil, fmt.Errorf("gopdf: XObject %q not found on page %d", xobjName, page)
+	}
+	return r.readAFArray(stm.dict["AF"], page), nil
+}
+
+func (u *Updater) addAFSpecObject(spec AssociatedFileSpec) Ref {
+	p := spec.toPending()
+	stmDict := Dict{
+		"Type":   Name("EmbeddedFile"),
+		"Params": Dict{"Size": int64(len(p.data))},
+	}
+	if p.mimeType != "" {
+		stmDict["Subtype"] = Name(p.mimeType)
+	}
+	stmNum := u.add(&rawStream{dict: stmDict, data: p.data})
+	fsDict := Dict{
+		"Type":           Name("Filespec"),
+		"F":              String(textStringBytes(p.name)),
+		"UF":             String(textStringBytes(p.name)),
+		"EF":             Dict{"F": Ref{Num: stmNum}, "UF": Ref{Num: stmNum}},
+		"AFRelationship": Name(string(p.relationship)),
+	}
+	if p.description != "" {
+		fsDict["Desc"] = String(textStringBytes(p.description))
+	}
+	return Ref{Num: u.add(fsDict)}
+}
+
+// AttachXObjectAssociatedFile attaches a PDF 2.0 /AF associated file to an
+// existing Image or Form XObject stream on page via incremental update.
+func (u *Updater) AttachXObjectAssociatedFile(page int, xobjName string, spec AssociatedFileSpec) error {
+	if page < 0 || page >= len(u.r.pages) {
+		return fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	res, _ := u.r.resolve(u.r.InheritedPageValue(page, "Resources")).(Dict)
+	xos, _ := u.r.resolve(res["XObject"]).(Dict)
+	key := Name(strings.TrimPrefix(xobjName, "/"))
+	ref, ok := xos[key].(Ref)
+	if !ok {
+		return fmt.Errorf("gopdf: XObject %q is not an indirect stream on page %d", xobjName, page)
+	}
+	stm, ok := u.r.resolve(ref).(*rawStream)
+	if !ok {
+		return fmt.Errorf("gopdf: XObject %q is not a stream", xobjName)
+	}
+	fsRef := u.addAFSpecObject(spec)
+	nd := cloneDict(stm.dict)
+	var af Array
+	if old, ok := u.r.resolve(nd["AF"]).(Array); ok {
+		af = append(af, old...)
+	}
+	af = append(af, fsRef)
+	nd["AF"] = af
+	u.set(ref.Num, &rawStream{dict: nd, data: stm.data})
+	return nil
+}
+
+// AttachAnnotationAssociatedFile attaches a PDF 2.0 /AF associated file to the
+// annotIndex-th annotation on page via incremental update.
+func (u *Updater) AttachAnnotationAssociatedFile(page, annotIndex int, spec AssociatedFileSpec) error {
+	if page < 0 || page >= len(u.r.pages) {
+		return fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	annots, ok := u.r.resolve(u.r.pages[page].dict["Annots"]).(Array)
+	if !ok || annotIndex < 0 || annotIndex >= len(annots) {
+		return fmt.Errorf("gopdf: annotation index %d out of range on page %d", annotIndex, page)
+	}
+	fsRef := u.addAFSpecObject(spec)
+	if ref, ok := annots[annotIndex].(Ref); ok {
+		ad, ok := u.r.resolve(ref).(Dict)
+		if !ok {
+			return fmt.Errorf("gopdf: annotation %d is not a dictionary", annotIndex)
+		}
+		nd := cloneDict(ad)
+		var af Array
+		if old, ok := u.r.resolve(nd["AF"]).(Array); ok {
+			af = append(af, old...)
+		}
+		af = append(af, fsRef)
+		nd["AF"] = af
+		u.set(ref.Num, nd)
+		return nil
+	}
+	ad, ok := annots[annotIndex].(Dict)
+	if !ok {
+		return fmt.Errorf("gopdf: annotation %d is not a dictionary", annotIndex)
+	}
+	nd := cloneDict(ad)
+	var af Array
+	if old, ok := u.r.resolve(nd["AF"]).(Array); ok {
+		af = append(af, old...)
+	}
+	af = append(af, fsRef)
+	nd["AF"] = af
+	newAnnots := append(Array(nil), annots...)
+	newAnnots[annotIndex] = nd
+	return u.SetPageEntry(page, "Annots", newAnnots)
 }

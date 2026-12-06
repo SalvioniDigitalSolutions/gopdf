@@ -17,6 +17,149 @@ import (
 // on, and the content stream says what belongs to it — so both are
 // written here rather than leaving a caller to assemble them.
 
+// LayerUsage describes an OCG's /Usage dictionary (ISO 32000-1 §8.11.4.4,
+// Table 102) governing automatic visibility for View, Print, Export, Zoom,
+// Language, and User categories.
+type LayerUsage struct {
+	ViewState    string  // "", "ON", "OFF" (/Usage /View /ViewState)
+	PrintState   string  // "", "ON", "OFF" (/Usage /Print /PrintState)
+	PrintSubtype string  // optional /Usage /Print /Subtype (e.g. "Watermark", "Trapping")
+	ExportState  string  // "", "ON", "OFF" (/Usage /Export /ExportState)
+	ZoomMin      float64 // >0 -> /Usage /Zoom /min
+	ZoomMax      float64 // >0 -> /Usage /Zoom /max
+	Language     string  // /Usage /Language /Lang
+	UserType     string  // /Usage /User /Type ("Ind", "Ttl", "Org")
+	UserName     string  // /Usage /User /Name
+}
+
+func (u LayerUsage) toDict() Dict {
+	d := Dict{}
+	if u.ViewState == "ON" || u.ViewState == "OFF" {
+		d["View"] = Dict{"ViewState": Name(u.ViewState)}
+	}
+	if u.PrintState == "ON" || u.PrintState == "OFF" || u.PrintSubtype != "" {
+		pd := Dict{}
+		if u.PrintState == "ON" || u.PrintState == "OFF" {
+			pd["PrintState"] = Name(u.PrintState)
+		}
+		if u.PrintSubtype != "" {
+			pd["Subtype"] = Name(u.PrintSubtype)
+		}
+		d["Print"] = pd
+	}
+	if u.ExportState == "ON" || u.ExportState == "OFF" {
+		d["Export"] = Dict{"ExportState": Name(u.ExportState)}
+	}
+	if u.ZoomMin > 0 || u.ZoomMax > 0 {
+		zd := Dict{}
+		if u.ZoomMin > 0 {
+			zd["min"] = u.ZoomMin
+		}
+		if u.ZoomMax > 0 {
+			zd["max"] = u.ZoomMax
+		}
+		d["Zoom"] = zd
+	}
+	if u.Language != "" {
+		d["Language"] = Dict{"Lang": String(textStringBytes(u.Language))}
+	}
+	if u.UserType != "" || u.UserName != "" {
+		ud := Dict{}
+		if u.UserType != "" {
+			ud["Type"] = Name(u.UserType)
+		}
+		if u.UserName != "" {
+			ud["Name"] = String(textStringBytes(u.UserName))
+		}
+		d["User"] = ud
+	}
+	return d
+}
+
+func parseLayerUsage(r *Reader, v any) *LayerUsage {
+	d, ok := r.resolve(v).(Dict)
+	if !ok || len(d) == 0 {
+		return nil
+	}
+	u := &LayerUsage{}
+	hasAny := false
+	if vd, ok := r.resolve(d["View"]).(Dict); ok {
+		if nm, ok := r.resolve(vd["ViewState"]).(Name); ok {
+			u.ViewState = string(nm)
+			hasAny = true
+		}
+	}
+	if pd, ok := r.resolve(d["Print"]).(Dict); ok {
+		if nm, ok := r.resolve(pd["PrintState"]).(Name); ok {
+			u.PrintState = string(nm)
+			hasAny = true
+		}
+		if nm, ok := r.resolve(pd["Subtype"]).(Name); ok {
+			u.PrintSubtype = string(nm)
+			hasAny = true
+		}
+	}
+	if ed, ok := r.resolve(d["Export"]).(Dict); ok {
+		if nm, ok := r.resolve(ed["ExportState"]).(Name); ok {
+			u.ExportState = string(nm)
+			hasAny = true
+		}
+	}
+	if zd, ok := r.resolve(d["Zoom"]).(Dict); ok {
+		if f, ok := toFloat(r.resolve(zd["min"])); ok {
+			u.ZoomMin = f
+			hasAny = true
+		}
+		if f, ok := toFloat(r.resolve(zd["max"])); ok {
+			u.ZoomMax = f
+			hasAny = true
+		}
+	}
+	if ld, ok := r.resolve(d["Language"]).(Dict); ok {
+		if s, ok := r.resolve(ld["Lang"]).(String); ok {
+			u.Language = decodeTextString(s)
+			hasAny = true
+		}
+	}
+	if ud, ok := r.resolve(d["User"]).(Dict); ok {
+		if nm, ok := r.resolve(ud["Type"]).(Name); ok {
+			u.UserType = string(nm)
+			hasAny = true
+		}
+		if s, ok := r.resolve(ud["Name"]).(String); ok {
+			u.UserName = decodeTextString(s)
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return u
+}
+
+// OCUsageApp describes a usage application dictionary (/AS entry in an OCG
+// configuration dictionary, ISO 32000-1 Table 103) binding an Event ("View",
+// "Print", "Export") and Categories (e.g. "View", "Print", "Export") to OCGs.
+type OCUsageApp struct {
+	Event      string   // "View", "Print", or "Export"
+	Layers     []*Layer // for authoring via Document
+	LayerNames []string // populated when reading via Reader.OCConfigs
+	Categories []string // e.g. ["Print"], ["View"], ["Export"]
+}
+
+// OCConfig describes an optional-content configuration dictionary (/D or an
+// entry in /OCProperties /Configs, ISO 32000-1 §8.11.4.3, Table 100).
+type OCConfig struct {
+	Name      string       // /Name
+	Creator   string       // /Creator
+	BaseState string       // "", "ON", "OFF", "Unchanged"
+	ON        []*Layer     // authored layers explicitly switched ON
+	OFF       []*Layer     // authored layers explicitly switched OFF
+	ONNames   []string     // layer names explicitly ON when reading
+	OFFNames  []string     // layer names explicitly OFF when reading
+	AS        []OCUsageApp // /AS usage application dictionaries
+}
+
 // Layer is a named piece of optional content: a watermark, a set of
 // annotations for one audience, a language of labels.
 type Layer struct {
@@ -24,11 +167,37 @@ type Layer struct {
 	Name string
 	// On is whether the layer starts visible.
 	On bool
+	// Usage holds the optional /Usage dictionary (§8.11.4.4) when present.
+	Usage *LayerUsage
 
+	// doc links back to the owning Document for SetUsage mutations.
+	doc *Document
 	// ref is the group object, once the document has one.
 	ref  rawRef
 	uref Ref
 	set  bool
+}
+
+// SetUsage attaches an ISO 32000-1 §8.11.4.4 /Usage dictionary (View, Print,
+// Export, Zoom, Language, User) to this layer.
+func (l *Layer) SetUsage(u LayerUsage) {
+	if l == nil || !l.set {
+		return
+	}
+	cp := u
+	l.Usage = &cp
+	if l.doc != nil {
+		idx := int(l.ref)
+		if idx >= 0 && idx < len(l.doc.raw) {
+			if d, ok := l.doc.raw[idx].(Dict); ok {
+				if ud := u.toDict(); len(ud) > 0 {
+					d["Usage"] = ud
+				} else {
+					delete(d, "Usage")
+				}
+			}
+		}
+	}
 }
 
 // AddLayer declares a layer on a document being built.
@@ -40,7 +209,7 @@ func (d *Document) AddLayer(name string, on bool) (*Layer, error) {
 	if name == "" {
 		return nil, errors.New("gopdf: a layer needs a name")
 	}
-	l := &Layer{Name: name, On: on, set: true}
+	l := &Layer{Name: name, On: on, doc: d, set: true}
 	l.ref = rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{
 		"Type": Name("OCG"),
@@ -48,6 +217,18 @@ func (d *Document) AddLayer(name string, on bool) (*Layer, error) {
 	})
 	d.layers = append(d.layers, l)
 	return l, nil
+}
+
+// AddOCConfig registers an alternate optional-content configuration in
+// /OCProperties /Configs (ISO 32000-1 §8.11.4.3).
+func (d *Document) AddOCConfig(cfg OCConfig) {
+	d.ocConfigs = append(d.ocConfigs, cfg)
+}
+
+// SetDefaultOCUsageApps sets the /AS usage application array on the default
+// optional-content configuration (/OCProperties /D /AS, §8.11.4.4).
+func (d *Document) SetDefaultOCUsageApps(as []OCUsageApp) {
+	d.ocDefaultAS = append([]OCUsageApp(nil), as...)
 }
 
 // VisibilityPolicy selects how an optional content membership dictionary
@@ -224,6 +405,37 @@ func layerName(i int) string { return fmt.Sprintf("OC%d", i) }
 // buildLayers returns the /OCProperties for the declared layers, or nil
 // if there are none. Like the other catalog trees it runs before object
 // numbers are handed out.
+func buildOCUsageApps(as []OCUsageApp) Array {
+	if len(as) == 0 {
+		return nil
+	}
+	out := make(Array, 0, len(as))
+	for _, a := range as {
+		if a.Event == "" || len(a.Categories) == 0 {
+			continue
+		}
+		ad := Dict{"Event": Name(a.Event)}
+		cats := make(Array, len(a.Categories))
+		for i, c := range a.Categories {
+			cats[i] = Name(c)
+		}
+		ad["Category"] = cats
+		if len(a.Layers) > 0 {
+			ocgs := make(Array, 0, len(a.Layers))
+			for _, l := range a.Layers {
+				if l != nil && l.set {
+					ocgs = append(ocgs, l.ref)
+				}
+			}
+			if len(ocgs) > 0 {
+				ad["OCGs"] = ocgs
+			}
+		}
+		out = append(out, ad)
+	}
+	return out
+}
+
 func (d *Document) buildLayers() any {
 	if len(d.layers) == 0 {
 		return nil
@@ -240,8 +452,54 @@ func (d *Document) buildLayers() any {
 	if len(off) > 0 {
 		cfg["OFF"] = off
 	}
+	if as := buildOCUsageApps(d.ocDefaultAS); len(as) > 0 {
+		cfg["AS"] = as
+	}
+	ocProps := Dict{"OCGs": all, "D": cfg}
+	if len(d.ocConfigs) > 0 {
+		cfgs := make(Array, 0, len(d.ocConfigs))
+		for _, c := range d.ocConfigs {
+			cd := Dict{}
+			if c.Name != "" {
+				cd["Name"] = String(textStringBytes(c.Name))
+			}
+			if c.Creator != "" {
+				cd["Creator"] = String(textStringBytes(c.Creator))
+			}
+			if c.BaseState != "" {
+				cd["BaseState"] = Name(c.BaseState)
+			}
+			if len(c.ON) > 0 {
+				arr := make(Array, 0, len(c.ON))
+				for _, l := range c.ON {
+					if l != nil && l.set {
+						arr = append(arr, l.ref)
+					}
+				}
+				if len(arr) > 0 {
+					cd["ON"] = arr
+				}
+			}
+			if len(c.OFF) > 0 {
+				arr := make(Array, 0, len(c.OFF))
+				for _, l := range c.OFF {
+					if l != nil && l.set {
+						arr = append(arr, l.ref)
+					}
+				}
+				if len(arr) > 0 {
+					cd["OFF"] = arr
+				}
+			}
+			if as := buildOCUsageApps(c.AS); len(as) > 0 {
+				cd["AS"] = as
+			}
+			cfgs = append(cfgs, cd)
+		}
+		ocProps["Configs"] = cfgs
+	}
 	ref := rawRef(len(d.raw))
-	d.raw = append(d.raw, Dict{"OCGs": all, "D": cfg})
+	d.raw = append(d.raw, ocProps)
 	return ref
 }
 
@@ -284,7 +542,7 @@ func (r *Reader) Layers() []Layer {
 			return
 		}
 		seen[ref.Num] = true
-		l := Layer{On: !hidden[ref.Num], uref: ref, set: true}
+		l := Layer{On: !hidden[ref.Num], Usage: parseLayerUsage(r, d["Usage"]), uref: ref, set: true}
 		if n, ok := r.resolve(d["Name"]).(String); ok {
 			l.Name = decodeTextString(n)
 		}
@@ -313,6 +571,78 @@ func (r *Reader) Layers() []Layer {
 	}
 	for _, e := range arrayOf(r, props["OCGs"]) {
 		add(e)
+	}
+	return out
+}
+
+// OCConfigs returns all optional-content configurations defined in
+// /OCProperties (the default /D configuration followed by every alternate
+// configuration in /Configs, ISO 32000-1 §8.11.4.3).
+func (r *Reader) OCConfigs() []OCConfig {
+	props, ok := r.resolve(r.Catalog()["OCProperties"]).(Dict)
+	if !ok {
+		return nil
+	}
+	ocgName := func(v any) string {
+		if d, ok := r.resolve(v).(Dict); ok {
+			if s, ok := r.resolve(d["Name"]).(String); ok {
+				return decodeTextString(s)
+			}
+		}
+		return ""
+	}
+	parseOne := func(d Dict) OCConfig {
+		var c OCConfig
+		if s, ok := r.resolve(d["Name"]).(String); ok {
+			c.Name = decodeTextString(s)
+		}
+		if s, ok := r.resolve(d["Creator"]).(String); ok {
+			c.Creator = decodeTextString(s)
+		}
+		if nm, ok := r.resolve(d["BaseState"]).(Name); ok {
+			c.BaseState = string(nm)
+		}
+		for _, e := range arrayOf(r, d["ON"]) {
+			if name := ocgName(e); name != "" {
+				c.ONNames = append(c.ONNames, name)
+			}
+		}
+		for _, e := range arrayOf(r, d["OFF"]) {
+			if name := ocgName(e); name != "" {
+				c.OFFNames = append(c.OFFNames, name)
+			}
+		}
+		for _, entry := range arrayOf(r, d["AS"]) {
+			ad, ok := r.resolve(entry).(Dict)
+			if !ok {
+				continue
+			}
+			var app OCUsageApp
+			if ev, ok := r.resolve(ad["Event"]).(Name); ok {
+				app.Event = string(ev)
+			}
+			for _, cat := range arrayOf(r, ad["Category"]) {
+				if nm, ok := r.resolve(cat).(Name); ok {
+					app.Categories = append(app.Categories, string(nm))
+				}
+			}
+			for _, g := range arrayOf(r, ad["OCGs"]) {
+				if name := ocgName(g); name != "" {
+					app.LayerNames = append(app.LayerNames, name)
+				}
+			}
+			c.AS = append(c.AS, app)
+		}
+		return c
+	}
+	var out []OCConfig
+	if def, ok := r.resolve(props["D"]).(Dict); ok {
+		out = append(out, parseOne(def))
+	}
+	for _, entry := range arrayOf(r, props["Configs"]) {
+		if cd, ok := r.resolve(entry).(Dict); ok {
+			out = append(out, parseOne(cd))
+		}
 	}
 	return out
 }

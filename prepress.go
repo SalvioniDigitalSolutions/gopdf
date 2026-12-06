@@ -614,3 +614,266 @@ func (im ImageRef) OPI() *OPIDict {
 	}
 	return nil
 }
+
+// --- 12.4.4.2 Sub-Page Navigation (/PresSteps) ---
+
+// PresStep represents one /Type /NavNode entry in a page's /PresSteps
+// sub-page presentation navigation chain (ISO 32000-1 §12.4.4.2, Table 163).
+type PresStep struct {
+	NextAction *Action // /NA action executed when stepping forward
+	PrevAction *Action // /PA action executed when stepping backward
+	Duration   float64 // /Dur optional auto-advance duration in seconds
+}
+
+// SetPresSteps attaches a sub-page presentation navigation chain (/PresSteps)
+// to this page (ISO 32000-1 §12.4.4.2).
+func (p *Page) SetPresSteps(steps []PresStep) {
+	p.presSteps = append([]PresStep(nil), steps...)
+}
+
+// PagePresSteps returns the sub-page navigation chain (/PresSteps) on the
+// 0-based page, or nil if none is declared (ISO 32000-1 §12.4.4.2).
+func (r *Reader) PagePresSteps(page int) ([]PresStep, error) {
+	if page < 0 || page >= len(r.pages) {
+		return nil, fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	cur := r.pages[page].dict["PresSteps"]
+	if cur == nil {
+		return nil, nil
+	}
+	seen := make(map[int]bool)
+	var out []PresStep
+	for cur != nil && len(out) < 256 {
+		if ref, ok := cur.(Ref); ok {
+			if seen[ref.Num] {
+				break
+			}
+			seen[ref.Num] = true
+		}
+		d, ok := r.resolve(cur).(Dict)
+		if !ok {
+			break
+		}
+		var step PresStep
+		if na := d["NA"]; na != nil {
+			step.NextAction = parseAction(r, na)
+		}
+		if pa := d["PA"]; pa != nil {
+			step.PrevAction = parseAction(r, pa)
+		}
+		if dur, ok := toFloat(r.resolve(d["Dur"])); ok && dur > 0 {
+			step.Duration = dur
+		}
+		out = append(out, step)
+		cur = d["Next"]
+	}
+	return out, nil
+}
+
+// --- 12.8.5 Legal Content Attestations (Catalog /Legal) ---
+
+// LegalAttestation describes the Catalog /Legal attestation dictionary
+// (ISO 32000-1 §12.8.5, Table 259) recording counts of dynamic/external
+// constructs and an optional human-readable attestation string.
+type LegalAttestation struct {
+	JavaScriptActions     int
+	LaunchActions         int
+	URIActions            int
+	MovieActions          int
+	SoundActions          int
+	HideAnnotationActions int
+	GoToRemoteActions     int
+	AlternateImages       int
+	ExternalStreams       int
+	TrueTypeFonts         int
+	ExternalRefXObjects   int
+	ExternalOPIdicts      int
+	NonEmbeddedFonts      int
+	DevDepGS_OP           int
+	DevDepGS_HT           int
+	DevDepGS_TR           int
+	DevDepGS_UCR          int
+	DevDepGS_BG           int
+	DevDepGS_FL           int
+	Attestation           string
+}
+
+func (l LegalAttestation) toDict() Dict {
+	d := Dict{}
+	putInt := func(k Name, v int) {
+		if v > 0 {
+			d[k] = int64(v)
+		}
+	}
+	putInt("JavaScriptActions", l.JavaScriptActions)
+	putInt("LaunchActions", l.LaunchActions)
+	putInt("URIActions", l.URIActions)
+	putInt("MovieActions", l.MovieActions)
+	putInt("SoundActions", l.SoundActions)
+	putInt("HideAnnotationActions", l.HideAnnotationActions)
+	putInt("GoToRemoteActions", l.GoToRemoteActions)
+	putInt("AlternateImages", l.AlternateImages)
+	putInt("ExternalStreams", l.ExternalStreams)
+	putInt("TrueTypeFonts", l.TrueTypeFonts)
+	putInt("ExternalRefXObjects", l.ExternalRefXObjects)
+	putInt("ExternalOPIdicts", l.ExternalOPIdicts)
+	putInt("NonEmbeddedFonts", l.NonEmbeddedFonts)
+	putInt("DevDepGS_OP", l.DevDepGS_OP)
+	putInt("DevDepGS_HT", l.DevDepGS_HT)
+	putInt("DevDepGS_TR", l.DevDepGS_TR)
+	putInt("DevDepGS_UCR", l.DevDepGS_UCR)
+	putInt("DevDepGS_BG", l.DevDepGS_BG)
+	putInt("DevDepGS_FL", l.DevDepGS_FL)
+	if l.Attestation != "" {
+		d["Attestation"] = String(textStringBytes(l.Attestation))
+	}
+	return d
+}
+
+// SetLegalAttestation writes the Catalog /Legal attestation dictionary
+// (ISO 32000-1 §12.8.5).
+func (d *Document) SetLegalAttestation(l LegalAttestation) {
+	cp := l
+	d.legal = &cp
+}
+
+// LegalAttestation returns the Catalog /Legal attestation dictionary
+// (ISO 32000-1 §12.8.5), or nil if absent.
+func (r *Reader) LegalAttestation() *LegalAttestation {
+	d, ok := r.resolve(r.Catalog()["Legal"]).(Dict)
+	if !ok || len(d) == 0 {
+		return nil
+	}
+	getInt := func(k Name) int {
+		v, _ := toInt(r.resolve(d[k]))
+		return v
+	}
+	out := &LegalAttestation{
+		JavaScriptActions:     getInt("JavaScriptActions"),
+		LaunchActions:         getInt("LaunchActions"),
+		URIActions:            getInt("URIActions"),
+		MovieActions:          getInt("MovieActions"),
+		SoundActions:          getInt("SoundActions"),
+		HideAnnotationActions: getInt("HideAnnotationActions"),
+		GoToRemoteActions:     getInt("GoToRemoteActions"),
+		AlternateImages:       getInt("AlternateImages"),
+		ExternalStreams:       getInt("ExternalStreams"),
+		TrueTypeFonts:         getInt("TrueTypeFonts"),
+		ExternalRefXObjects:   getInt("ExternalRefXObjects"),
+		ExternalOPIdicts:      getInt("ExternalOPIdicts"),
+		NonEmbeddedFonts:      getInt("NonEmbeddedFonts"),
+		DevDepGS_OP:           getInt("DevDepGS_OP"),
+		DevDepGS_HT:           getInt("DevDepGS_HT"),
+		DevDepGS_TR:           getInt("DevDepGS_TR"),
+		DevDepGS_UCR:          getInt("DevDepGS_UCR"),
+		DevDepGS_BG:           getInt("DevDepGS_BG"),
+		DevDepGS_FL:           getInt("DevDepGS_FL"),
+	}
+	if s, ok := r.resolve(d["Attestation"]).(String); ok {
+		out.Attestation = decodeTextString(s)
+	}
+	return out
+}
+
+// --- 14.11.2.2 Page Box Colour Information (/BoxColorInfo) ---
+
+// BoxColorStyle describes the display guideline colour and stroke style for a
+// single page boundary inside /BoxColorInfo (ISO 32000-1 Table 364).
+type BoxColorStyle struct {
+	Color [3]float64 // /C RGB colour in [0, 1]
+	Width float64    // /W guideline width in default user space units
+	Style string     // /S "S" (solid) or "D" (dashed)
+	Dash  []float64  // /D dash array when Style == "D"
+}
+
+// BoxColorInfo describes the prepress display colours and styles for page
+// boundaries (ISO 32000-1 §14.11.2.2, Table 363).
+type BoxColorInfo struct {
+	CropBox  *BoxColorStyle
+	BleedBox *BoxColorStyle
+	TrimBox  *BoxColorStyle
+	ArtBox   *BoxColorStyle
+}
+
+func (s BoxColorStyle) toDict() Dict {
+	d := Dict{
+		"C": Array{s.Color[0], s.Color[1], s.Color[2]},
+	}
+	if s.Width > 0 {
+		d["W"] = s.Width
+	}
+	if s.Style != "" {
+		d["S"] = Name(s.Style)
+	}
+	if len(s.Dash) > 0 {
+		arr := make(Array, len(s.Dash))
+		for i, v := range s.Dash {
+			arr[i] = v
+		}
+		d["D"] = arr
+	}
+	return d
+}
+
+func (b BoxColorInfo) toDict() Dict {
+	d := Dict{}
+	if b.CropBox != nil {
+		d["CropBox"] = b.CropBox.toDict()
+	}
+	if b.BleedBox != nil {
+		d["BleedBox"] = b.BleedBox.toDict()
+	}
+	if b.TrimBox != nil {
+		d["TrimBox"] = b.TrimBox.toDict()
+	}
+	if b.ArtBox != nil {
+		d["ArtBox"] = b.ArtBox.toDict()
+	}
+	return d
+}
+
+func parseBoxColorStyle(r *Reader, v any) *BoxColorStyle {
+	d, ok := r.resolve(v).(Dict)
+	if !ok {
+		return nil
+	}
+	st := &BoxColorStyle{Width: 1, Style: "S"}
+	if c := floatArray(r, d["C"]); len(c) >= 3 {
+		st.Color = [3]float64{c[0], c[1], c[2]}
+	}
+	if w, ok := toFloat(r.resolve(d["W"])); ok && w > 0 {
+		st.Width = w
+	}
+	if nm, ok := r.resolve(d["S"]).(Name); ok {
+		st.Style = string(nm)
+	}
+	if dash := floatArray(r, d["D"]); len(dash) > 0 {
+		st.Dash = dash
+	}
+	return st
+}
+
+// SetBoxColorInfo sets prepress boundary guideline styles (/BoxColorInfo) on
+// this page (ISO 32000-1 §14.11.2.2).
+func (p *Page) SetBoxColorInfo(info BoxColorInfo) {
+	cp := info
+	p.boxColorInfo = &cp
+}
+
+// PageBoxColorInfo returns the page's /BoxColorInfo dictionary (ISO 32000-1
+// §14.11.2.2), or nil if absent.
+func (r *Reader) PageBoxColorInfo(page int) (*BoxColorInfo, error) {
+	if page < 0 || page >= len(r.pages) {
+		return nil, fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	d, ok := r.resolve(r.pages[page].dict["BoxColorInfo"]).(Dict)
+	if !ok || len(d) == 0 {
+		return nil, nil
+	}
+	return &BoxColorInfo{
+		CropBox:  parseBoxColorStyle(r, d["CropBox"]),
+		BleedBox: parseBoxColorStyle(r, d["BleedBox"]),
+		TrimBox:  parseBoxColorStyle(r, d["TrimBox"]),
+		ArtBox:   parseBoxColorStyle(r, d["ArtBox"]),
+	}, nil
+}

@@ -2,9 +2,9 @@ package gopdf
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/sha256"
 	"crypto/sha512"
-	"crypto/x509"
 	"fmt"
 	"hash"
 	"strings"
@@ -53,6 +53,10 @@ func (u *Updater) Sign(opts SignOptions) error {
 	if opts.ReservedBytes <= 0 {
 		opts.ReservedBytes = defaultSigReserve
 	}
+	if opts.Hash != 0 && opts.Hash != crypto.SHA256 && opts.Hash != crypto.SHA384 && opts.Hash != crypto.SHA512 &&
+		opts.Hash != crypto.SHA3_256 && opts.Hash != crypto.SHA3_384 && opts.Hash != crypto.SHA3_512 {
+		return fmt.Errorf("gopdf: SignOptions.Hash must be SHA256, SHA384, SHA512, SHA3_256, SHA3_384, or SHA3_512")
+	}
 	if opts.CertifyPermissions < 0 || opts.CertifyPermissions > 3 {
 		return fmt.Errorf("gopdf: CertifyPermissions must be 0, 1, 2, or 3")
 	}
@@ -85,6 +89,22 @@ func (u *Updater) prepareSignature() error {
 		"SubFilter": subFilter,
 		"M":         String(strings.Trim(pdfDate(opts.signingTime()), "()")),
 	}
+	// Check whether FieldName matches an existing unsigned signature field.
+	var existingWidget *widget
+	for _, w := range u.r.formWidgets() {
+		if w.field.Type == FieldSignature && w.field.Name == opts.FieldName && w.fieldD["V"] == nil {
+			existingWidget = w
+			break
+		}
+	}
+
+	// Honor the existing signature field's /Lock dictionary as /FieldMDP when
+	// the caller did not override FieldMDP (ISO 32000-1 §12.7.4.5).
+	fieldMDP := opts.FieldMDP
+	if fieldMDP == nil && existingWidget != nil && existingWidget.field.Lock != nil {
+		fieldMDP = existingWidget.field.Lock
+	}
+
 	var refs Array
 	if opts.CertifyPermissions > 0 {
 		refs = append(refs, Dict{
@@ -97,8 +117,8 @@ func (u *Updater) prepareSignature() error {
 			},
 		})
 	}
-	if opts.FieldMDP != nil {
-		refs = append(refs, opts.FieldMDP.toSigRefDict())
+	if fieldMDP != nil {
+		refs = append(refs, fieldMDP.toSigRefDict())
 	}
 	if len(refs) > 0 {
 		sig["Reference"] = refs
@@ -113,15 +133,6 @@ func (u *Updater) prepareSignature() error {
 	}
 	u.sigValueNum = u.add(sig)
 
-	// An invisible widget carries the field: hidden from view, printed.
-	u.sigFieldNum = u.add(Dict{
-		"FT": Name("Sig"), "T": String(textStringBytes(opts.FieldName)),
-		"V":    Ref{Num: u.sigValueNum},
-		"Type": Name("Annot"), "Subtype": Name("Widget"),
-		"Rect": Array{float64(0), float64(0), float64(0), float64(0)},
-		"F":    int64(132),
-	})
-
 	rootRef, ok := u.r.trailer["Root"].(Ref)
 	if !ok {
 		return fmt.Errorf("gopdf: the catalog is not an indirect object")
@@ -132,11 +143,90 @@ func (u *Updater) prepareSignature() error {
 	}
 	acro, _ := u.r.resolve(root["AcroForm"]).(Dict)
 	newAcro := cloneDict(acro)
-	fields, _ := u.r.resolve(newAcro["Fields"]).(Array)
-	newAcro["Fields"] = append(append(Array{}, fields...), Ref{Num: u.sigFieldNum})
 	// SigFlags 3 tells a viewer the form holds signatures and must be
 	// saved incrementally.
 	newAcro["SigFlags"] = int64(3)
+
+	// Sign into an existing unsigned signature field if one matches FieldName.
+	if existingWidget != nil {
+		if fRef, ok := existingWidget.fieldNode.(Ref); ok {
+			u.sigFieldNum = fRef.Num
+			fd := cloneDict(existingWidget.fieldD)
+			fd["V"] = Ref{Num: u.sigValueNum}
+			if opts.Appearance != nil {
+				wRect := existingWidget.rect
+				if opts.Appearance.Rect[2] > 0 && opts.Appearance.Rect[3] > 0 {
+					pg := existingWidget.page
+					if pg < 0 {
+						pg = opts.Appearance.Page
+					}
+					if pg >= 0 && pg < u.r.NumPages() {
+						mb := u.r.pages[pg].mediaBox
+						r := opts.Appearance.Rect
+						wRect = [4]float64{mb[0] + r[0], mb[3] - r[1] - r[3], mb[0] + r[0] + r[2], mb[3] - r[1]}
+						fd["Rect"] = Array{wRect[0], wRect[1], wRect[2], wRect[3]}
+					}
+				}
+				if wRect[2] > wRect[0] && wRect[3] > wRect[1] {
+					apRef := u.addSignatureAppearance(wRect[2]-wRect[0], wRect[3]-wRect[1], *opts)
+					fd["AP"] = Dict{"N": apRef}
+					fd["F"] = int64(4)
+				}
+			}
+			u.set(fRef.Num, fd)
+			newRoot := cloneDict(root)
+			newRoot["AcroForm"] = newAcro
+			if opts.CertifyPermissions > 0 {
+				perms, _ := u.r.resolve(newRoot["Perms"]).(Dict)
+				newPerms := cloneDict(perms)
+				newPerms["DocMDP"] = Ref{Num: u.sigValueNum}
+				newRoot["Perms"] = newPerms
+			}
+			if isSHA3Hash(opts.effectiveHash()) {
+				addISOExtension(u.r, newRoot, 32001)
+			}
+			if isISO32002CertOrKey(*opts) {
+				addISOExtension(u.r, newRoot, 32002)
+			}
+			u.set(rootRef.Num, newRoot)
+			return nil
+		}
+	}
+
+	// Create a new signature field + widget annotation (visible when Appearance is set).
+	targetPage := 0
+	widgetRect := Array{float64(0), float64(0), float64(0), float64(0)}
+	widgetFlags := int64(132) // invisible + printed
+	var apDict Dict
+	if opts.Appearance != nil {
+		if opts.Appearance.Page < 0 || opts.Appearance.Page >= u.r.NumPages() {
+			return fmt.Errorf("gopdf: signature appearance page %d out of range", opts.Appearance.Page)
+		}
+		targetPage = opts.Appearance.Page
+		r := opts.Appearance.Rect
+		if r[2] > 0 && r[3] > 0 {
+			mb := u.r.pages[targetPage].mediaBox
+			llx, lly := mb[0]+r[0], mb[3]-r[1]-r[3]
+			urx, ury := llx+r[2], mb[3]-r[1]
+			widgetRect = Array{llx, lly, urx, ury}
+			widgetFlags = 4 // printed, visible
+			apDict = Dict{"N": u.addSignatureAppearance(r[2], r[3], *opts)}
+		}
+	}
+	fieldDict := Dict{
+		"FT": Name("Sig"), "T": String(textStringBytes(opts.FieldName)),
+		"V":    Ref{Num: u.sigValueNum},
+		"Type": Name("Annot"), "Subtype": Name("Widget"),
+		"Rect": widgetRect,
+		"F":    widgetFlags,
+	}
+	if apDict != nil {
+		fieldDict["AP"] = apDict
+	}
+	u.sigFieldNum = u.add(fieldDict)
+
+	fields, _ := u.r.resolve(newAcro["Fields"]).(Array)
+	newAcro["Fields"] = append(append(Array{}, fields...), Ref{Num: u.sigFieldNum})
 
 	newRoot := cloneDict(root)
 	newRoot["AcroForm"] = newAcro
@@ -146,13 +236,19 @@ func (u *Updater) prepareSignature() error {
 		newPerms["DocMDP"] = Ref{Num: u.sigValueNum}
 		newRoot["Perms"] = newPerms
 	}
+	if isSHA3Hash(opts.effectiveHash()) {
+		addISOExtension(u.r, newRoot, 32001)
+	}
+	if isISO32002CertOrKey(*opts) {
+		addISOExtension(u.r, newRoot, 32002)
+	}
 	u.set(rootRef.Num, newRoot)
 
-	pageNum, ok := u.r.pageObjectNumber(0)
+	pageNum, ok := u.r.pageObjectNumber(targetPage)
 	if !ok {
-		return fmt.Errorf("gopdf: the first page is not an indirect object")
+		return fmt.Errorf("gopdf: page %d is not an indirect object", targetPage)
 	}
-	pageDict := cloneDict(u.pageDict(pageNum, 0))
+	pageDict := cloneDict(u.pageDict(pageNum, targetPage))
 	annots, _ := u.r.resolve(pageDict["Annots"]).(Array)
 	pageDict["Annots"] = append(append(Array{}, annots...), Ref{Num: u.sigFieldNum})
 	u.set(pageNum, pageDict)
@@ -238,13 +334,39 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 		blob, err = buildDocTimestampBlob(*u.docTimestamp, file[:open], file[contentsEnd:])
 	} else {
 		opts := u.signing
-		var digest hash.Hash = sha256.New()
-		if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
-			digest = sha512.New()
+		var digest hash.Hash
+		if isEd448Sign(*opts) {
+			digest = newSHAKE256_64()
+		} else {
+			switch opts.effectiveHash() {
+			case crypto.SHA384:
+				digest = sha512.New384()
+			case crypto.SHA512:
+				digest = sha512.New()
+			case crypto.SHA3_256:
+				digest = newSHA3_256()
+			case crypto.SHA3_384:
+				digest = newSHA3_384()
+			case crypto.SHA3_512:
+				digest = newSHA3_512()
+			default:
+				digest = sha256.New()
+			}
 		}
 		digest.Write(file[:open])
 		digest.Write(file[contentsEnd:])
-		blob, err = buildCMS(*opts, digest.Sum(nil))
+		var pdfMacToken []byte
+		if salt, alg, needMAC := u.r.macSaltAndAlg(); needMAC {
+			_, _, mhFn, _ := macAlgParams(alg)
+			mdh := mhFn()
+			mdh.Write(file[:open])
+			mdh.Write(file[contentsEnd:])
+			pdfMacToken, err = buildPDFMACAuthData(u.r.crypt.key, salt, mdh.Sum(nil), alg)
+			if err != nil {
+				return nil, err
+			}
+		}
+		blob, err = buildCMSWithMAC(*opts, digest.Sum(nil), pdfMacToken)
 	}
 	if err != nil {
 		return nil, err
@@ -263,4 +385,51 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 		out[i*2+1] = digits[b&0x0F]
 	}
 	return file, nil
+}
+
+// addISOExtension records an ISO/TS PDF 2.0 developer extension entry (e.g.
+// 32001 for SHA-3 signatures, 32003 for AES-GCM encryption) in a catalog's
+// /Extensions dictionary under /ISO_.
+func addISOExtension(r *Reader, root Dict, level int64) {
+	var exts Dict
+	if r != nil {
+		exts, _ = r.resolve(root["Extensions"]).(Dict)
+	} else {
+		exts, _ = root["Extensions"].(Dict)
+	}
+	newExts := cloneDict(exts)
+	entry := Dict{
+		"Type":           Name("DeveloperExtensions"),
+		"BaseVersion":    Name("2.0"),
+		"ExtensionLevel": level,
+	}
+	var existing any
+	if r != nil {
+		existing = r.resolve(newExts["ISO_"])
+	} else {
+		existing = newExts["ISO_"]
+	}
+	switch cur := existing.(type) {
+	case Dict:
+		if lvl, ok := toInt(cur["ExtensionLevel"]); ok && int64(lvl) == level {
+			return
+		}
+		newExts["ISO_"] = Array{cur, entry}
+	case Array:
+		for _, item := range cur {
+			d, _ := item.(Dict)
+			if r != nil {
+				d, _ = r.resolve(item).(Dict)
+			}
+			if d != nil {
+				if lvl, ok := toInt(d["ExtensionLevel"]); ok && int64(lvl) == level {
+					return
+				}
+			}
+		}
+		newExts["ISO_"] = append(append(Array{}, cur...), entry)
+	default:
+		newExts["ISO_"] = entry
+	}
+	root["Extensions"] = newExts
 }

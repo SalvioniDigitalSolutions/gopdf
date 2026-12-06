@@ -58,7 +58,14 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 					}
 				}
 			}
-			if tc.cod.reversible {
+			if tc.cod.atkIndex > 0 && t.params.atk != nil && t.params.atk[tc.cod.atkIndex] != nil {
+				atk := t.params.atk[tc.cod.atkIndex]
+				if atk.reversible {
+					ints[ci] = jpxInverse53(tc)
+				} else {
+					floats[ci] = jpxInverseATK(tc, atk)
+				}
+			} else if tc.cod.reversible {
 				ints[ci] = jpxInverse53(tc)
 			} else {
 				floats[ci] = jpxInverse97(tc)
@@ -384,9 +391,13 @@ func jpxSynth97(a []float32, i0 int) {
 
 // --- the colour transform ---
 
-// jpxColourTransform undoes the transform that decorrelates the first
-// three components, where the tile used one.
+// jpxColourTransform undoes the transform that decorrelates the components:
+// either ISO/IEC 15444-2 Part 2 MCO/MCC/MCT matrix transforms or Part 1 RCT/ICT.
 func jpxColourTransform(t *jpxTile, ints [][]int32, floats [][]float32) {
+	if len(t.params.mco) > 0 && len(t.params.mcc) > 0 {
+		jpxPart2MCTTransform(t, ints, floats)
+		return
+	}
 	if t.params.mct == 0 || len(t.comps) < 3 {
 		return
 	}
@@ -410,6 +421,172 @@ func jpxColourTransform(t *jpxTile, ints [][]int32, floats [][]float32) {
 			floats[0][i] = y + 1.402*v
 			floats[1][i] = y - 0.34413*u - 0.71414*v
 			floats[2][i] = y + 1.772*u
+		}
+	}
+}
+
+// jpxPart2MCTTransform executes ISO/IEC 15444-2 Part 2 inverse multi-component
+// decorrelation matrices and offset arrays in reverse MCO stage order.
+func jpxPart2MCTTransform(t *jpxTile, ints [][]int32, floats [][]float32) {
+	for s := len(t.params.mco) - 1; s >= 0; s-- {
+		mcc := t.params.mcc[t.params.mco[s]]
+		if mcc == nil {
+			continue
+		}
+		for _, st := range mcc.stages {
+			nIn, nOut := len(st.inputs), len(st.outputs)
+			if nIn == 0 || nOut == 0 {
+				continue
+			}
+			var mat []float64
+			if st.decorIdx > 0 && t.params.mctArrays != nil {
+				if arr := t.params.mctArrays[(1<<8)|st.decorIdx]; arr != nil && len(arr.vals) >= nIn*nOut {
+					mat = arr.vals
+				}
+			}
+			var off []float64
+			if st.offsetIdx > 0 && t.params.mctArrays != nil {
+				if arr := t.params.mctArrays[(2<<8)|st.offsetIdx]; arr != nil && len(arr.vals) >= nOut {
+					off = arr.vals
+				}
+			}
+			if mat == nil && off == nil {
+				continue
+			}
+			// Determine common sample length across referenced input/output components.
+			nSamp := -1
+			valid := true
+			for _, ci := range st.inputs {
+				if ci < 0 || ci >= len(t.comps) {
+					valid = false
+					break
+				}
+				tc := t.comps[ci]
+				l := (tc.x1 - tc.x0) * (tc.y1 - tc.y0)
+				if nSamp < 0 {
+					nSamp = l
+				} else if l != nSamp {
+					valid = false
+					break
+				}
+			}
+			if !valid || nSamp <= 0 {
+				continue
+			}
+			// Ensure float buffers exist for output components and gather inputs.
+			inVals := make([][]float64, nIn)
+			for k, ci := range st.inputs {
+				buf := make([]float64, nSamp)
+				if floats[ci] != nil && len(floats[ci]) >= nSamp {
+					for i := 0; i < nSamp; i++ {
+						buf[i] = float64(floats[ci][i])
+					}
+				} else if ints[ci] != nil && len(ints[ci]) >= nSamp {
+					for i := 0; i < nSamp; i++ {
+						buf[i] = float64(ints[ci][i])
+					}
+				}
+				inVals[k] = buf
+			}
+			for r, co := range st.outputs {
+				if co < 0 || co >= len(t.comps) {
+					continue
+				}
+				outF := make([]float32, nSamp)
+				bias := 0.0
+				if off != nil {
+					bias = off[r]
+				}
+				for i := 0; i < nSamp; i++ {
+					sum := bias
+					if mat != nil {
+						for k := 0; k < nIn; k++ {
+							sum += mat[r*nIn+k] * inVals[k][i]
+						}
+					} else if r < nIn {
+						sum += inVals[r][i]
+					}
+					outF[i] = float32(sum)
+				}
+				floats[co] = outF
+				ints[co] = nil
+			}
+		}
+	}
+}
+
+// jpxInverseATK runs an ISO/IEC 15444-2 arbitrary irreversible lifting wavelet
+// synthesis over tc using the steps declared by atk.
+func jpxInverseATK(tc *jpxTileComp, atk *jpxATK) []float32 {
+	if len(atk.steps) == 0 {
+		return jpxInverse97(tc)
+	}
+	low := tc.res[0].bands[0].floats
+	var line []float32
+	for r := 1; r < len(tc.res); r++ {
+		res, below := tc.res[r], tc.res[r-1]
+		w, h := res.x1-res.x0, res.y1-res.y0
+		out := make([]float32, max(w*h, 0))
+		if w > 0 && h > 0 {
+			jpxInterleave(res, below, func(i int, b *jpxBand, j int) {
+				if b == nil {
+					if j < len(low) {
+						out[i] = low[j]
+					}
+				} else if j < len(b.floats) {
+					out[i] = b.floats[j]
+				}
+			})
+			if n := max(w, h); cap(line) < n {
+				line = make([]float32, n)
+			}
+			for y := 0; y < h; y++ {
+				jpxSynthATK(out[y*w:(y+1)*w], res.x0&1, atk)
+			}
+			col := line[:h]
+			for x := 0; x < w; x++ {
+				for y := 0; y < h; y++ {
+					col[y] = out[y*w+x]
+				}
+				jpxSynthATK(col, res.y0&1, atk)
+				for y := 0; y < h; y++ {
+					out[y*w+x] = col[y]
+				}
+			}
+		}
+		low = out
+	}
+	return low
+}
+
+func jpxSynthATK(a []float32, parity int, atk *jpxATK) {
+	n := len(a)
+	if n == 1 {
+		if parity == 1 {
+			a[0] *= 0.5
+		}
+		return
+	}
+	first := parity
+	at := func(i int) float32 { return a[jpxMirror(i, n)] }
+	k := float32(atk.gain)
+	if k != 0 && k != 1 {
+		for i := first; i < n; i += 2 {
+			a[i] *= k
+		}
+		for i := 1 - first; i < n; i += 2 {
+			a[i] /= k
+		}
+	}
+	for s := len(atk.steps) - 1; s >= 0; s-- {
+		st := atk.steps[s]
+		start := first
+		if !st.even {
+			start = 1 - first
+		}
+		c := float32(st.alpha)
+		for i := start; i < n; i += 2 {
+			a[i] -= c * (at(i-1) + at(i+1))
 		}
 	}
 }

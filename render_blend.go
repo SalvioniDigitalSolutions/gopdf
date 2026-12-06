@@ -240,23 +240,57 @@ func setSat(c [3]float64, s float64) [3]float64 {
 // nothing to multiply with and paints its own colour, which is what
 // keeps a blended paint on a transparent page from disappearing.
 func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
+	if rn.blendSpace == "DeviceGray" {
+		// ISO 32000-1 §11.4.7: every colour painted into a DeviceGray
+		// transparency group is converted to luminance before compositing.
+		yLum := uint8(clamp01(0.30*float64(r)/255+0.59*float64(g)/255+0.11*float64(b)/255)*255 + 0.5)
+		r, g, b = yLum, yLum, yLum
+	}
 	if m == blendNormal {
 		rn.blend(x, y, r, g, b, a)
 		return
 	}
 	i := rn.dst.PixOffset(x, y)
 	p := rn.dst.Pix
+	if rn.knockoutBase != nil {
+		p = rn.knockoutBase.Pix
+	}
 	backA := float64(p[i+3]) / 255
 	cb := [3]float64{float64(p[i]) / 255, float64(p[i+1]) / 255, float64(p[i+2]) / 255}
 	cs := [3]float64{float64(r) / 255, float64(g) / 255, float64(b) / 255}
 
 	var mixed [3]float64
-	if m.separable() {
-		for k := range mixed {
-			mixed[k] = m.apply(cb[k], cs[k])
+	switch rn.blendSpace {
+	case "DeviceGray":
+		// ISO 32000-1 §11.4.7: DeviceGray blending operates in luminance.
+		by := 0.30*cb[0] + 0.59*cb[1] + 0.11*cb[2]
+		sy := 0.30*cs[0] + 0.59*cs[1] + 0.11*cs[2]
+		var my float64
+		if m.separable() {
+			my = m.apply(by, sy)
+		} else {
+			my = m.applyRGB([3]float64{by, by, by}, [3]float64{sy, sy, sy})[0]
 		}
-	} else {
-		mixed = m.applyRGB(cb, cs)
+		mixed = [3]float64{my, my, my}
+	case "DeviceCMYK":
+		// ISO 32000-1 §11.3.5 / §11.4.7: subtractive CMYK blending space applies
+		// separable blend modes on complemented CMY ink components (1 - rgb),
+		// reversing light/dark polarity relative to additive RGB.
+		if m.separable() {
+			for k := range mixed {
+				mixed[k] = 1 - m.apply(1-cb[k], 1-cs[k])
+			}
+		} else {
+			mixed = m.applyRGB(cb, cs)
+		}
+	default:
+		if m.separable() {
+			for k := range mixed {
+				mixed[k] = m.apply(cb[k], cs[k])
+			}
+		} else {
+			mixed = m.applyRGB(cb, cs)
+		}
 	}
 	// Over nothing at all a blend has nothing to blend with and paints
 	// its own colour, which keeps a blended paint on a transparent page

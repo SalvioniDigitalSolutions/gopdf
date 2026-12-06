@@ -424,9 +424,9 @@ func TestCoverageTimestampsPubKeyAndDSS(t *testing.T) {
 	}
 	badDoc2 := New()
 	badDoc2.AddPage()
-	badDoc2.EncryptPublicKey([]Recipient{{Certificate: ecCert}}, AES128)
+	badDoc2.EncryptPublicKey([]Recipient{{Certificate: edCert}}, AES128)
 	if _, err := badDoc2.WriteTo(&bytes.Buffer{}); err == nil {
-		t.Error("expected error with non-RSA recipient")
+		t.Error("expected error with unsupported Ed25519 recipient")
 	}
 	// Unencrypted PDF opened via NewReaderPublicKey succeeds seamlessly.
 	if _, err := NewReaderPublicKey(b1.Bytes(), rsaCert, rsaKey); err != nil {

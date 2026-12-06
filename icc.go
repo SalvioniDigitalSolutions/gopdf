@@ -335,6 +335,8 @@ type iccColorProfile struct {
 
 	hasMediaWhite bool
 	mediaWhite    [3]float64 // wtpt tag (for AbsoluteColorimetric scaling)
+	hasBlackPoint bool
+	blackPoint    [3]float64 // bkpt tag or derived black point (for ISO 18619 BPC)
 
 	// LUT representations by rendering intent (mft1, mft2, or mAB):
 	// A2B0 = Perceptual, A2B1 = Relative/Absolute Colorimetric, A2B2 = Saturation.
@@ -423,6 +425,11 @@ func parseICCProfile(data []byte) (*iccColorProfile, error) {
 		p.mediaWhite = wt
 		p.hasMediaWhite = true
 	}
+	// Media black point (bkpt) for ISO 18619 Black Point Compensation.
+	if bk, ok := parseICCXYZ(tags["bkpt"]); ok && bk[0] >= 0 && bk[1] >= 0 && bk[2] >= 0 && bk[1] < 0.5 {
+		p.blackPoint = bk
+		p.hasBlackPoint = true
+	}
 
 	// A2B0 (Perceptual), A2B1 (Colorimetric), A2B2 (Saturation) LUTs (mft1, mft2, mAB).
 	loadLUT := func(tag string) *iccLUT {
@@ -442,7 +449,49 @@ func parseICCProfile(data []byte) (*iccColorProfile, error) {
 	if !p.hasGrayTRC && !p.hasRGBMatrix && p.a2b0 == nil && p.a2b1 == nil && p.a2b2 == nil {
 		return nil, fmt.Errorf("gopdf: ICC profile has no supported colour transform")
 	}
+	// ISO 18619 §4: compute the effective PCS black point by evaluating device
+	// black through the profile's transform (falling back to bkpt tag if needed).
+	var devBlack []float64
+	if p.deviceSpace == "CMYK" {
+		devBlack = []float64{1, 1, 1, 1}
+	} else {
+		devBlack = make([]float64, p.channels)
+	}
+	if xyz, ok := p.evalPCSXYZ(devBlack, "RelativeColorimetric"); ok && xyz[1] >= 0 && xyz[1] < 0.5 {
+		p.blackPoint = xyz
+		p.hasBlackPoint = true
+	}
 	return p, nil
+}
+
+func (p *iccColorProfile) evalPCSXYZ(v []float64, intent Name) ([3]float64, bool) {
+	if lut := p.selectLUT(intent); lut != nil && len(v) >= p.channels {
+		out := lut.eval(v[:p.channels])
+		if p.pcs == "XYZ " {
+			const scale = 65535.0 / 32768.0
+			return [3]float64{out[0] * scale, out[1] * scale, out[2] * scale}, true
+		}
+		var L, a, b float64
+		if lut.isMAB || lut.is8Bit {
+			L = out[0] * 100.0
+			a = out[1]*255.0 - 128.0
+			b = out[2]*255.0 - 128.0
+		} else {
+			L = out[0] * (65535.0 / 65280.0) * 100.0
+			a = out[1]*(65535.0/256.0) - 128.0
+			b = out[2]*(65535.0/256.0) - 128.0
+		}
+		return labToXYZ(L, a, b, whiteD50), true
+	}
+	if p.hasGrayTRC && len(v) >= 1 {
+		y := p.kTRC.eval(v[0])
+		return [3]float64{whiteD50[0] * y, whiteD50[1] * y, whiteD50[2] * y}, true
+	}
+	if p.hasRGBMatrix && len(v) >= 3 {
+		lin := [3]float64{p.rTRC.eval(v[0]), p.gTRC.eval(v[1]), p.bTRC.eval(v[2])}
+		return mat3MulVec(p.rgbMatrix, lin), true
+	}
+	return [3]float64{}, false
 }
 
 func (p *iccColorProfile) selectLUT(intent Name) *iccLUT {
@@ -484,43 +533,36 @@ func (p *iccColorProfile) toRGB(v []float64) [3]float64 {
 // selecting A2B0/A2B1/A2B2 by rendering intent and applying media white-point
 // scaling for AbsoluteColorimetric (ICC.1 Annex D.3).
 func (p *iccColorProfile) toRGBWithIntent(v []float64, intent Name) [3]float64 {
-	finishXYZ := func(xyz [3]float64) [3]float64 {
-		if intent == "AbsoluteColorimetric" && p.hasMediaWhite {
-			xyz[0] *= p.mediaWhite[0] / whiteD50[0]
-			xyz[1] *= p.mediaWhite[1] / whiteD50[1]
-			xyz[2] *= p.mediaWhite[2] / whiteD50[2]
+	return p.toRGBWithOptions(v, intent, "")
+}
+
+// toRGBWithOptions converts device-space components to sRGB [0, 1] applying
+// rendering intent selection, AbsoluteColorimetric media-white scaling, and
+// ISO 18619 Black Point Compensation when bpc == "ON" (ISO 32000-2 §8.6.5.9).
+func (p *iccColorProfile) toRGBWithOptions(v []float64, intent, bpc Name) [3]float64 {
+	xyz, ok := p.evalPCSXYZ(v, intent)
+	if !ok {
+		return componentsToRGB(v, [3]float64{})
+	}
+	if intent == "AbsoluteColorimetric" && p.hasMediaWhite {
+		xyz[0] *= p.mediaWhite[0] / whiteD50[0]
+		xyz[1] *= p.mediaWhite[1] / whiteD50[1]
+		xyz[2] *= p.mediaWhite[2] / whiteD50[2]
+	} else if bpc == "ON" && p.hasBlackPoint && p.blackPoint[1] > 1e-6 && p.blackPoint[1] < 0.5 {
+		// ISO 18619 linear XYZ scaling mapping source black point to PCS 0 while
+		// holding D50 white point fixed (target sRGB black point is [0, 0, 0]).
+		for j := 0; j < 3; j++ {
+			denom := whiteD50[j] - p.blackPoint[j]
+			if denom > 1e-6 {
+				v := (xyz[j] - p.blackPoint[j]) * (whiteD50[j] / denom)
+				if v < 0 {
+					v = 0
+				}
+				xyz[j] = v
+			}
 		}
-		return xyzD50ToSRGB(xyz)
 	}
-	if lut := p.selectLUT(intent); lut != nil && len(v) >= p.channels {
-		out := lut.eval(v[:p.channels])
-		if p.pcs == "XYZ " {
-			const scale = 65535.0 / 32768.0
-			return finishXYZ([3]float64{out[0] * scale, out[1] * scale, out[2] * scale})
-		}
-		// PCS Lab -> D50 XYZ -> D65 sRGB.
-		var L, a, b float64
-		if lut.isMAB || lut.is8Bit {
-			L = out[0] * 100.0
-			a = out[1]*255.0 - 128.0
-			b = out[2]*255.0 - 128.0
-		} else {
-			// mft2 legacy v2 16-bit Lab encoding: 0xFF00 = 100.0, 0x8000 = 0.0.
-			L = out[0] * (65535.0 / 65280.0) * 100.0
-			a = out[1]*(65535.0/256.0) - 128.0
-			b = out[2]*(65535.0/256.0) - 128.0
-		}
-		return finishXYZ(labToXYZ(L, a, b, whiteD50))
-	}
-	if p.hasGrayTRC && len(v) >= 1 {
-		y := p.kTRC.eval(v[0])
-		return finishXYZ([3]float64{whiteD50[0] * y, whiteD50[1] * y, whiteD50[2] * y})
-	}
-	if p.hasRGBMatrix && len(v) >= 3 {
-		lin := [3]float64{p.rTRC.eval(v[0]), p.gTRC.eval(v[1]), p.bTRC.eval(v[2])}
-		return finishXYZ(mat3MulVec(p.rgbMatrix, lin))
-	}
-	return componentsToRGB(v, [3]float64{})
+	return xyzD50ToSRGB(xyz)
 }
 
 func s15Fixed16(b []byte) float64 {

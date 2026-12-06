@@ -123,6 +123,17 @@ func inlineImageData(r *Reader, content []byte, from int, d Dict) (to, after int
 		return i+1 < len(content) && content[i] == 'E' && content[i+1] == 'I' &&
 			(i+2 == len(content) || isWS(content[i+2]) || isDelim(content[i+2]))
 	}
+	// ISO 32000-2 §8.9.7: explicit /L (/Length) gives the exact byte count of
+	// inline image data so compressed streams containing "EI" never truncate.
+	if n, ok := toInt(d["Length"]); ok && n >= 0 && from+n <= len(content) {
+		j := from + n
+		for j < len(content) && isWS(content[j]) {
+			j++
+		}
+		if isEI(j) {
+			return from + n, j + 2
+		}
+	}
 	if _, packed := d["Filter"]; !packed {
 		w, _ := toInt(d["Width"])
 		h, _ := toInt(d["Height"])

@@ -88,7 +88,7 @@ type Document struct {
 	// CompressObjects packs the document's dictionaries into object
 	// streams and writes a cross-reference stream, which makes files with
 	// many small objects noticeably smaller. It requires PDF 1.5 readers
-	// and is ignored for encrypted documents.
+	// and also supports encrypted documents (ISO 32000-1 §7.5.7, §7.6.1).
 	CompressObjects bool
 
 	// Linearize writes the document as a Fast Web View (ISO 32000-1 Annex F)
@@ -119,6 +119,8 @@ type Document struct {
 
 	// encryptSetup is non-nil when Encrypt has been called.
 	encryptSetup *encryptSetup
+	encryptMAC   MACAlgorithm // optional ISO/TS 32004:2024 encrypted PDF MAC
+	lastCrypt    *stdCrypt
 
 	// editables are pages imported with EditPage; their pending text
 	// edits are materialized when the document is written.
@@ -129,6 +131,14 @@ type Document struct {
 	// pdfx is the prepress conformance level asked for, if any.
 	pdfx          PDFXConformance
 	pdfxCondition string
+	// pdfua is the accessibility conformance level asked for, if any.
+	pdfua PDFUAConformance
+	// pdfvt is the ISO 16612-2 PDF/VT variable/transactional printing level.
+	pdfvt PDFVTConformance
+	// outputIntentICC optionally overrides the auto-generated ICC profile
+	// embedded as /DestOutputProfile on PDF/A or PDF/X OutputIntents.
+	outputIntentICC []byte
+	outputIntentN   int
 	// pdfVersion overrides the default PDF header version (e.g. "2.0").
 	pdfVersion string
 
@@ -140,6 +150,9 @@ type Document struct {
 	layers       []*Layer
 	layerUsed    []*Layer
 	layerMemUsed []*LayerMembership
+	ocConfigs    []OCConfig
+	ocDefaultAS  []OCUsageApp
+	legal        *LegalAttestation
 
 	// extensions are developer extensions in /Catalog /Extensions (§7.12).
 	extensions []DeveloperExtension
@@ -167,6 +180,7 @@ type Document struct {
 	// Page.Add*Field methods.
 	acroForm   any
 	acroFields []*acroField
+	calcOrder  []string // /AcroForm /CO field names in calculation order (§12.7.2)
 
 	// fontNums holds the font object numbers during serialization, so
 	// authored appearance streams can reference them.
@@ -187,6 +201,7 @@ type Document struct {
 	lang       string
 	structRoot *StructTag
 	roleMap    map[string]string
+	classMap   map[string]StructAttr
 	namespaces []string
 
 	// Graphics write parity resources (§8.6.5–8.6.6, §8.7.3–8.7.4).
@@ -231,6 +246,10 @@ type alphaState struct {
 	smaskHasBC    bool
 	smaskBC       Color
 	smaskTRGamma  float64
+	hasAIS        bool
+	ais           bool
+	hasTK         bool
+	tk            bool
 }
 
 // New creates an empty document with A4 pages and compression enabled.
@@ -318,6 +337,11 @@ type Outline struct {
 	title    string
 	page     *Page
 	y        float64
+	color    *Color
+	bold     bool
+	italic   bool
+	closed   bool
+	action   *Action
 	children []*Outline
 }
 

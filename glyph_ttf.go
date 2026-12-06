@@ -44,13 +44,13 @@ func (f *ttfFont) outlineAt(gid uint16, depth int) *glyphOutline {
 		return nil // an empty glyph, such as a space
 	}
 	if int16(be16(data, 0)) < 0 {
-		return f.compositeOutline(data, depth)
+		return f.compositeOutline(gid, data, depth)
 	}
-	return f.simpleOutline(data)
+	return f.simpleOutline(gid, data)
 }
 
 // simpleOutline reads a glyph described by its own points.
-func (f *ttfFont) simpleOutline(data []byte) *glyphOutline {
+func (f *ttfFont) simpleOutline(gid uint16, data []byte) *glyphOutline {
 	n := int(be16(data, 0))
 	off := 10
 	if off+2*n+2 > len(data) {
@@ -130,6 +130,14 @@ func (f *ttfFont) simpleOutline(data []byte) *glyphOutline {
 	if !ok {
 		return nil
 	}
+	if f.varData != nil && len(f.varData.varCoords) > 0 {
+		if dx, dy, ok := f.gvarDeltas(gid, total); ok {
+			for i := 0; i < total && i < len(dx); i++ {
+				xs[i] += dx[i]
+				ys[i] += dy[i]
+			}
+		}
+	}
 
 	out := &glyphOutline{}
 	start := 0
@@ -149,10 +157,51 @@ func (f *ttfFont) simpleOutline(data []byte) *glyphOutline {
 	return out
 }
 
+// countCompositeComponents counts the component records in a TrueType
+// composite glyph record (used to index gvar component & phantom point deltas).
+func countCompositeComponents(data []byte) int {
+	n := 0
+	for off := 10; off+4 <= len(data); {
+		flags := be16(data, off)
+		off += 4
+		if flags&0x0001 != 0 {
+			off += 4
+		} else {
+			off += 2
+		}
+		switch {
+		case flags&0x0008 != 0:
+			off += 2
+		case flags&0x0040 != 0:
+			off += 4
+		case flags&0x0080 != 0:
+			off += 8
+		}
+		if off > len(data) {
+			break
+		}
+		n++
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	return n
+}
+
 // compositeOutline assembles a glyph built from others, such as an
-// accented letter made of a letter and an accent.
-func (f *ttfFont) compositeOutline(data []byte, depth int) *glyphOutline {
+// accented letter made of a letter and an accent, applying OpenType gvar
+// component-offset deltas when variable coordinates are active.
+func (f *ttfFont) compositeOutline(gid uint16, data []byte, depth int) *glyphOutline {
+	var compDX, compDY []float64
+	if f.varData != nil && len(f.varData.varCoords) > 0 {
+		if nComp := countCompositeComponents(data); nComp > 0 {
+			if dx, dy, ok := f.gvarDeltas(gid, nComp); ok {
+				compDX, compDY = dx, dy
+			}
+		}
+	}
 	out := &glyphOutline{}
+	compIdx := 0
 	for off := 10; off+4 <= len(data); {
 		flags := be16(data, off)
 		component := be16(data, off+2)
@@ -178,6 +227,11 @@ func (f *ttfFont) compositeOutline(data []byte, depth int) *glyphOutline {
 		if flags&0x0002 == 0 {
 			dx, dy = 0, 0
 		}
+		if compIdx < len(compDX) {
+			dx += compDX[compIdx]
+			dy += compDY[compIdx]
+		}
+		compIdx++
 
 		a, b, c, d := 1.0, 0.0, 0.0, 1.0
 		f2dot14 := func(o int) float64 { return float64(int16(be16(data, o))) / 16384 }

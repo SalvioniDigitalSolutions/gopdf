@@ -1,6 +1,9 @@
 package gopdf
 
-import "math"
+import (
+	"image"
+	"math"
+)
 
 // Drawing text.
 //
@@ -96,6 +99,16 @@ func (rn *renderer) showText(s []byte, gs *renderState, ts *glyphState, res Dict
 	// the pen advances through the string, so it is asked once.
 	if rn.opts.MinTextSize > 0 && ts.effectiveSize(gs) < rn.opts.MinTextSize {
 		quiet = true
+	}
+	// ISO 32000-1 §11.7.4.4 Text Knockout (/TK true): freeze the backdrop at
+	// the first translucent or blended show-text operation inside BT...ET so
+	// overlapping glyphs in the same text object knock each other out.
+	if !quiet && gs.textKnockout && rn.knockoutBase == nil &&
+		(gs.fillAlpha < 1 || gs.strokeAlpha < 1 || gs.mode != blendNormal) {
+		base := image.NewNRGBA(image.Rect(0, 0, rn.w, rn.h))
+		copy(base.Pix, rn.dst.Pix)
+		rn.knockoutBase = base
+		rn.textKnockoutActive = true
 	}
 	for _, code := range textCodes(s, ts) {
 		if !quiet {
@@ -205,6 +218,64 @@ func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res 
 		rn.noteClipMode(ts)
 		return
 	}
+	// OpenType COLR v1, COLR v0, and sbix/CBDT colour glyphs.
+	if rn.opts.IncludeText && ts.font.ttf != nil && (ts.mode == 0 || ts.mode == 2) {
+		m := ts.font.unitScale
+		if ts.vertical {
+			_, vx, vy := ts.verticalMetrics(code)
+			m = m.mul(matrix{1, 0, 0, 1, -vx / 1000, -vy / 1000})
+		}
+		m = m.
+			mul(matrix{ts.size * ts.hScale, 0, 0, ts.size, 0, ts.rise}).
+			mul(ts.tm).
+			mul(gs.ctm)
+
+		// 1. OpenType COLR v1 paint graphs (layers, gradients, transforms, composites).
+		if ts.font.ttf.hasColrV1(gid) {
+			cmds := ts.font.ttf.evalColrV1(gid, gs.fill, gs.fillAlpha)
+			if rn.paintColrV1(ts.font, cmds, m, gs, res) {
+				rn.text.drawn++
+				return
+			}
+		}
+
+		// 2. OpenType COLR v0 / CPAL multi-colour layered glyphs.
+		if layers := ts.font.ttf.colorGlyphLayers(gid); len(layers) > 0 {
+			painted := false
+			for _, layer := range layers {
+				lo := ts.font.outline(layer.GlyphID)
+				if lo == nil {
+					continue
+				}
+				var lp rasterPath
+				lo.appendTo(&lp, m)
+				if lp.empty() {
+					continue
+				}
+				painted = true
+				if layer.UseForeground {
+					rn.fill(&lp, gs, false, res)
+				} else {
+					rgb := [3]float64{float64(layer.R) / 255, float64(layer.G) / 255, float64(layer.B) / 255}
+					a := gs.fillAlpha * float64(layer.A) / 255
+					rn.paint(&lp, false, rgb, a, gs.clip, gs.mode)
+				}
+			}
+			if painted {
+				rn.text.drawn++
+				return
+			}
+		}
+
+		// 3. OpenType sbix or CBDT/CBLC PNG colour bitmap glyphs.
+		if bmp, ok := ts.font.ttf.colorBitmap(gid); ok {
+			if rn.paintColorBitmapGlyph(bmp, ts.font.ttf, gid, m, gs) {
+				rn.text.drawn++
+				return
+			}
+		}
+	}
+
 	outline := ts.font.outline(gid)
 	if outline == nil {
 		// An empty glyph — a space, most often — is not a failure.
@@ -235,10 +306,10 @@ func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res 
 		case 0, 4:
 			rn.fill(&path, gs, false, res)
 		case 1, 5:
-			rn.strokeText(&path, gs)
+			rn.strokeText(&path, gs, res)
 		case 2, 6:
 			rn.fill(&path, gs, false, res)
-			rn.strokeText(&path, gs)
+			rn.strokeText(&path, gs, res)
 		}
 	}
 	if ts.mode >= 4 {
@@ -265,10 +336,10 @@ func (rn *renderer) noteClipMode(ts *glyphState) {
 	}
 }
 
-// strokeText outlines a glyph with the current stroke settings.
-func (rn *renderer) strokeText(path *rasterPath, gs *renderState) {
-	outline := strokeOutline(path, gs.line)
-	rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, gs.mode)
+// strokeText outlines a glyph with the current stroke settings (including
+// stroke patterns, overprint, dashes, line width scaling, and stroke adjust).
+func (rn *renderer) strokeText(path *rasterPath, gs *renderState, res Dict) {
+	rn.stroke(path, gs, res)
 }
 
 // endTextObject applies whatever the text object added to the clip.
@@ -278,6 +349,10 @@ func (rn *renderer) strokeText(path *rasterPath, gs *renderState) {
 // mode and showed nothing clips everything away, which is the rule that
 // makes an empty ET meaningful rather than a no-op.
 func (rn *renderer) endTextObject(gs *renderState) {
+	if rn.textKnockoutActive {
+		rn.knockoutBase = nil
+		rn.textKnockoutActive = false
+	}
 	if !rn.text.clipAny {
 		return
 	}
@@ -472,4 +547,256 @@ func (rn *renderer) showAdjusted(arr Array, gs *renderState, ts *glyphState, res
 			ts.tm = matrix{1, 0, 0, 1, d, 0}.mul(ts.tm)
 		}
 	}
+}
+
+// paintColrV1 executes flattened OpenType COLR v1 paint commands (solid fills,
+// linear gradients, radial gradients, affine transforms, and blend modes).
+func (rn *renderer) paintColrV1(f *glyphFont, cmds []colrV1Command, m matrix, gs *renderState, res Dict) bool {
+	painted := false
+	for _, cmd := range cmds {
+		lo := f.outline(cmd.glyphID)
+		if lo == nil {
+			continue
+		}
+		var lp rasterPath
+		lo.appendTo(&lp, cmd.glyphMat.mul(m))
+		if lp.empty() {
+			continue
+		}
+		painted = true
+		mode := cmd.blendMode
+		if mode == blendNormal {
+			mode = gs.mode
+		}
+		switch cmd.kind {
+		case colrPaintSolid:
+			if cmd.useFG {
+				rn.paint(&lp, false, gs.fill, cmd.alpha, gs.clip, mode)
+			} else {
+				rn.paint(&lp, false, cmd.rgb, cmd.alpha*gs.fillAlpha, gs.clip, mode)
+			}
+		case colrPaintLinearGrad, colrPaintRadialGrad:
+			inv, ok := invert(cmd.paintMat.mul(m))
+			if !ok || len(cmd.stops) == 0 {
+				continue
+			}
+			fillPath(&lp, rn.w, rn.h, false, func(y, x0, x1 int, cov []float64) {
+				for x := x0; x < x1; x++ {
+					a := cov[x]
+					if a <= 0 {
+						continue
+					}
+					if a > 1 {
+						a = 1
+					}
+					a *= gs.fillAlpha * gs.clip.at(x, y)
+					if a <= 0 {
+						continue
+					}
+					gx, gy := inv.apply(float64(x)+0.5, float64(y)+0.5)
+					var t float64
+					var valid bool
+					if cmd.kind == colrPaintLinearGrad {
+						t, valid = evalColrLinearT(gx, gy, cmd.x0, cmd.y0, cmd.x1, cmd.y1, cmd.x2, cmd.y2)
+					} else {
+						t, valid = evalColrRadialT(gx, gy, cmd.x0, cmd.y0, cmd.r0, cmd.x1, cmd.y1, cmd.r1)
+					}
+					if !valid {
+						continue
+					}
+					rgb, sa := evalColrStops(cmd.stops, cmd.extend, t)
+					if sa <= 0 {
+						continue
+					}
+					cr := uint8(clamp01(rgb[0])*255 + 0.5)
+					cg := uint8(clamp01(rgb[1])*255 + 0.5)
+					cb := uint8(clamp01(rgb[2])*255 + 0.5)
+					rn.blended(x, y, cr, cg, cb, a*sa, mode)
+				}
+			})
+		}
+	}
+	return painted
+}
+
+// evalColrLinearT evaluates the OpenType COLR v1 3-point linear gradient
+// parameter t at (gx, gy).
+func evalColrLinearT(gx, gy, x0, y0, x1, y1, x2, y2 float64) (float64, bool) {
+	// Per OpenType COLR v1 spec, p0->p1 is projected perpendicular to p0->p2.
+	vx, vy := x1-x0, y1-y0
+	rx, ry := x2-x0, y2-y0
+	rLen2 := rx*rx + ry*ry
+	if rLen2 > 1e-9 {
+		// Subtract component along rotation vector (p2 - p0).
+		proj := (vx*rx + vy*ry) / rLen2
+		vx -= proj * rx
+		vy -= proj * ry
+	}
+	denom := vx*vx + vy*vy
+	if denom < 1e-9 {
+		return 0, false
+	}
+	return ((gx-x0)*vx + (gy-y0)*vy) / denom, true
+}
+
+// evalColrRadialT solves the quadratic for a two-circle radial gradient.
+func evalColrRadialT(gx, gy, x0, y0, r0, x1, y1, r1 float64) (float64, bool) {
+	dx, dy, dr := x1-x0, y1-y0, r1-r0
+	px, py := gx-x0, gy-y0
+	A := dx*dx + dy*dy - dr*dr
+	B := -2 * (px*dx + py*dy + r0*dr)
+	C := px*px + py*py - r0*r0
+	if math.Abs(A) < 1e-9 {
+		if math.Abs(B) < 1e-9 {
+			return 0, false
+		}
+		t := -C / B
+		if r0+t*dr >= 0 {
+			return t, true
+		}
+		return 0, false
+	}
+	disc := B*B - 4*A*C
+	if disc < 0 {
+		return 0, false
+	}
+	sq := math.Sqrt(disc)
+	t1 := (-B + sq) / (2 * A)
+	t2 := (-B - sq) / (2 * A)
+	if t1 < t2 {
+		t1, t2 = t2, t1
+	}
+	if r0+t1*dr >= 0 {
+		return t1, true
+	}
+	if r0+t2*dr >= 0 {
+		return t2, true
+	}
+	return 0, false
+}
+
+// evalColrStops maps parameter t with extend mode (0=pad, 1=repeat, 2=reflect)
+// onto the sorted COLR ColorLine stops.
+func evalColrStops(stops []colrStop, extend uint8, t float64) ([3]float64, float64) {
+	if len(stops) == 1 {
+		return stops[0].rgb, stops[0].a
+	}
+	minP, maxP := stops[0].pos, stops[len(stops)-1].pos
+	span := maxP - minP
+	if span <= 1e-9 {
+		return stops[len(stops)-1].rgb, stops[len(stops)-1].a
+	}
+	switch extend {
+	case 1: // repeat
+		u := math.Mod((t-minP)/span, 1)
+		if u < 0 {
+			u += 1
+		}
+		t = minP + u*span
+	case 2: // reflect
+		u := math.Mod((t-minP)/span, 2)
+		if u < 0 {
+			u += 2
+		}
+		if u > 1 {
+			u = 2 - u
+		}
+		t = minP + u*span
+	default: // pad
+		if t <= minP {
+			return stops[0].rgb, stops[0].a
+		}
+		if t >= maxP {
+			return stops[len(stops)-1].rgb, stops[len(stops)-1].a
+		}
+	}
+	for i := 1; i < len(stops); i++ {
+		if t <= stops[i].pos {
+			seg := stops[i].pos - stops[i-1].pos
+			if seg <= 1e-9 {
+				return stops[i].rgb, stops[i].a
+			}
+			f := (t - stops[i-1].pos) / seg
+			return [3]float64{
+				stops[i-1].rgb[0] + f*(stops[i].rgb[0]-stops[i-1].rgb[0]),
+				stops[i-1].rgb[1] + f*(stops[i].rgb[1]-stops[i-1].rgb[1]),
+				stops[i-1].rgb[2] + f*(stops[i].rgb[2]-stops[i-1].rgb[2]),
+			}, stops[i-1].a + f*(stops[i].a-stops[i-1].a)
+		}
+	}
+	last := stops[len(stops)-1]
+	return last.rgb, last.a
+}
+
+// paintColorBitmapGlyph paints an OpenType sbix or CBDT/CBLC PNG colour bitmap
+// into the glyph's em box transformed by m (font units -> device pixels).
+func (rn *renderer) paintColorBitmapGlyph(img image.Image, f *ttfFont, gid uint16, m matrix, gs *renderState) bool {
+	b := img.Bounds()
+	bw, bh := b.Dx(), b.Dy()
+	if bw <= 0 || bh <= 0 || f.unitsPerEm <= 0 {
+		return false
+	}
+	em := float64(f.unitsPerEm)
+	adv := em
+	if int(gid) < len(f.advances) && f.advances[gid] > 0 {
+		adv = float64(f.advances[gid])
+	}
+	yMin := float64(f.descent)
+	yMax := float64(f.ascent)
+	if yMax <= yMin {
+		yMin, yMax = 0, em
+	}
+	// Map unit square [0,1]x[0,1] -> font box [0,adv] x [yMin,yMax] -> device space.
+	toDev := matrix{adv, 0, 0, yMax - yMin, 0, yMin}.mul(m)
+	inv, ok := invert(toDev)
+	if !ok {
+		return false
+	}
+	xs := [4]float64{}
+	ys := [4]float64{}
+	corners := [4][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}}
+	for i, c := range corners {
+		xs[i], ys[i] = toDev.apply(c[0], c[1])
+	}
+	minX, maxX := xs[0], xs[0]
+	minY, maxY := ys[0], ys[0]
+	for i := 1; i < 4; i++ {
+		if xs[i] < minX {
+			minX = xs[i]
+		}
+		if xs[i] > maxX {
+			maxX = xs[i]
+		}
+		if ys[i] < minY {
+			minY = ys[i]
+		}
+		if ys[i] > maxY {
+			maxY = ys[i]
+		}
+	}
+	x0 := clampInt(int(math.Floor(minX)), 0, rn.w)
+	x1 := clampInt(int(math.Ceil(maxX)), 0, rn.w)
+	y0 := clampInt(int(math.Floor(minY)), 0, rn.h)
+	y1 := clampInt(int(math.Ceil(maxY)), 0, rn.h)
+	if x0 >= x1 || y0 >= y1 {
+		return false
+	}
+	for py := y0; py < y1; py++ {
+		for px := x0; px < x1; px++ {
+			u, v := inv.apply(float64(px)+0.5, float64(py)+0.5)
+			if u < 0 || u >= 1 || v < 0 || v >= 1 {
+				continue
+			}
+			// Bitmap y=0 is top, while v=1 is top (yMax) in font space.
+			sx := u*float64(bw) - 0.5
+			sy := (1-v)*float64(bh) - 0.5
+			c := sampleBilinearNRGBA(img, b, sx, sy)
+			a := (float64(c.A) / 255) * gs.fillAlpha * gs.clip.at(px, py)
+			if a <= 0 {
+				continue
+			}
+			rn.blended(px, py, c.R, c.G, c.B, a, gs.mode)
+		}
+	}
+	return true
 }

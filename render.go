@@ -66,6 +66,21 @@ type RenderOpts struct {
 	MinTextSize float64
 	// Transparent leaves untouched pixels clear instead of white.
 	Transparent bool
+	// ApplyHalftones screens fills and strokes through any active PDF /HT
+	// halftone (Types 1, 5, 6, 10, 16) and PDF 2.0 /HTO halftone origin
+	// (ISO 32000-1 §10.5). Off by default for continuous-tone RGB output.
+	ApplyHalftones bool
+	// ApplyOutputIntent uses any page-level (PDF 2.0) or catalog-level
+	// /OutputIntents /DestOutputProfile ICC profile as the working colour space
+	// for uncalibrated DeviceRGB/DeviceCMYK/DeviceGray when no explicit
+	// DefaultRGB/DefaultCMYK/DefaultGray resource is declared (§14.11.5).
+	ApplyOutputIntent bool
+	// OCConfig selects a named alternate optional-content configuration from
+	// /OCProperties /Configs (§8.11.4.3); empty uses the default /D config.
+	OCConfig string
+	// OCEvent applies /AS usage application dictionaries for "View", "Print",
+	// or "Export" (§8.11.4.4); empty uses static configuration states only.
+	OCEvent string
 	// SubstituteFont supplies a font program for a font the document
 	// names but does not embed. It is asked for TrueType or OpenType
 	// bytes and may return nil, in which case that font's glyphs are
@@ -169,12 +184,21 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 	// runs upwards; the picture runs downwards from the top left.
 	base := matrix{scale, 0, 0, -scale, -vis.LLX * scale, vis.URY * scale}
 	if pi.rotate != 0 {
-		base = rotationMatrix(pi.rotate, visSize, dpiScale).mul(base)
+		base = base.mul(rotationMatrix(pi.rotate, visSize, dpiScale))
 	}
 
 	rn := &renderer{r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
-		hidden: hiddenLayers(r)}
-	rn.run(content, pi.resources, base, newRenderState(), 0)
+		pageRotate: pi.rotate, dpiScale: dpiScale,
+		hidden: hiddenLayersFor(r, opts.OCConfig, opts.OCEvent)}
+	rn.loadOutputIntentSpaces(pi.dict)
+	if kind, ok := rn.transparencyGroup(pi.dict); ok {
+		// ISO 32000-1 §11.4.7: Page-level transparency group establishes the
+		// page's blending colour space and backdrop compositing.
+		kind.isolated = true
+		rn.drawGroup(content, pi.resources, base, newRenderState(), 0, kind)
+	} else {
+		rn.run(content, pi.resources, base, newRenderState(), 0)
+	}
 	if opts.IncludeAnnotations {
 		rn.drawAnnotations(pi.dict, base, 0)
 	}
@@ -219,9 +243,12 @@ type renderState struct {
 	baseClip *clipMask
 	softMask *clipMask
 	// fillPattern / strokePattern name the tiling or shading pattern used when
-	// the corresponding colour space is /Pattern.
-	fillPattern   Name
-	strokePattern Name
+	// the corresponding colour space is /Pattern; fillPatternRGB / strokePatternRGB
+	// carry the colour supplied to scn/SCN for uncoloured (/PaintType 2) patterns.
+	fillPattern      Name
+	strokePattern    Name
+	fillPatternRGB   [3]float64
+	strokePatternRGB [3]float64
 	// mode is how a paint combines with what is under it.
 	mode blendMode
 	// Colour reproduction & overprint state (ISO 32000-1 §8.6.7, §10.3-10.5).
@@ -244,15 +271,18 @@ type renderState struct {
 	flatness        float64
 	smoothness      float64
 	strokeAdjust    bool
+	alphaIsShape    bool
+	textKnockout    bool
 }
 
 func newRenderState() renderState {
 	return renderState{
-		fillAlpha:   1,
-		strokeAlpha: 1,
-		line:        strokeStyle{width: 1, miterLimit: 10},
-		intent:      "RelativeColorimetric",
-		flatness:    1,
+		fillAlpha:    1,
+		strokeAlpha:  1,
+		line:         strokeStyle{width: 1, miterLimit: 10},
+		intent:       "RelativeColorimetric",
+		flatness:     1,
+		textKnockout: true, // ISO 32000-1 Table 58 default
 	}
 }
 
@@ -406,8 +436,10 @@ type renderer struct {
 	opts RenderOpts
 	// baseCTM is the transform the page began with, which is the space a
 	// pattern is placed in however deep it is used.
-	baseCTM   matrix
-	maskDepth int
+	baseCTM    matrix
+	pageRotate int
+	dpiScale   float64
+	maskDepth  int
 	// groupDepth bounds how deep a transparency group may nest before
 	// its own surface stops being worth allocating.
 	groupDepth int
@@ -415,6 +447,22 @@ type renderer struct {
 	// inside it composites against this rather than against the paints
 	// before it.
 	knockoutBase *image.NRGBA
+	// textKnockoutActive marks a temporary knockout backdrop frozen at BT
+	// for translucent/blended text objects with /TK true (§11.7.4.4).
+	textKnockoutActive bool
+	// aisActive reflects the current ExtGState /AIS flag (§11.6.4.4) during
+	// compositing so knockout groups treat alpha as shape rather than opacity.
+	aisActive bool
+	// groupShape tracks accumulated per-pixel group alpha for non-isolated
+	// transparency groups so initial backdrop colour can be removed per
+	// ISO 32000-1 §11.4.4.
+	groupShape []float32
+	// blendSpace holds the active transparency group blending colour space /CS
+	// ("", "DeviceRGB", "DeviceCMYK", "DeviceGray") per ISO 32000-1 §11.4.3.
+	blendSpace Name
+	// oiGray / oiRGB / oiCMYK hold the active OutputIntent ICC profile (when
+	// RenderOpts.ApplyOutputIntent is set) as fallback calibrated device spaces.
+	oiGray, oiRGB, oiCMYK *colorSpace
 	// hidden holds the optional-content groups the document switches
 	// off, by object number.
 	hidden map[int]bool
@@ -552,6 +600,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				stack = stack[:n-1]
 				ts = tsStack[n-1]
 				tsStack = tsStack[:n-1]
+				rn.aisActive = gs.alphaIsShape
 			}
 		case "cm":
 			if len(operands) >= 6 {
@@ -639,6 +688,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			if len(operands) >= 1 {
 				if n, ok := operands[0].val.(Name); ok {
 					rn.applyExtGState(&gs, res, n)
+					rn.aisActive = gs.alphaIsShape
 				}
 			}
 
@@ -667,35 +717,71 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			}
 		case "g":
 			if !rn.ignoreColor {
-				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = nil, "", false
-				gs.fill = gs.applyTransferRGB(grayRGB(num(0)))
+				gs.fillPattern, gs.fillIsCMYK = "", false
+				if def := rn.defaultSpace(res, "DefaultGray"); def != nil {
+					gs.fillSpace = def
+					gs.fill = gs.applyTransferRGB(def.toRGBWithOptions([]float64{num(0)}, gs.fill, gs.intent, gs.blackPtComp))
+				} else {
+					gs.fillSpace = nil
+					gs.fill = gs.applyTransferRGB(grayRGB(num(0)))
+				}
 			}
 		case "G":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = nil, "", false
-				gs.stroke = gs.applyTransferRGB(grayRGB(num(0)))
+				gs.strokePattern, gs.strokeIsCMYK = "", false
+				if def := rn.defaultSpace(res, "DefaultGray"); def != nil {
+					gs.strokeSpace = def
+					gs.stroke = gs.applyTransferRGB(def.toRGBWithOptions([]float64{num(0)}, gs.stroke, gs.intent, gs.blackPtComp))
+				} else {
+					gs.strokeSpace = nil
+					gs.stroke = gs.applyTransferRGB(grayRGB(num(0)))
+				}
 			}
 		case "rg":
 			if !rn.ignoreColor {
-				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = nil, "", false
-				gs.fill = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
+				gs.fillPattern, gs.fillIsCMYK = "", false
+				if def := rn.defaultSpace(res, "DefaultRGB"); def != nil {
+					gs.fillSpace = def
+					gs.fill = gs.applyTransferRGB(def.toRGBWithOptions([]float64{num(0), num(1), num(2)}, gs.fill, gs.intent, gs.blackPtComp))
+				} else {
+					gs.fillSpace = nil
+					gs.fill = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
+				}
 			}
 		case "RG":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = nil, "", false
-				gs.stroke = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
+				gs.strokePattern, gs.strokeIsCMYK = "", false
+				if def := rn.defaultSpace(res, "DefaultRGB"); def != nil {
+					gs.strokeSpace = def
+					gs.stroke = gs.applyTransferRGB(def.toRGBWithOptions([]float64{num(0), num(1), num(2)}, gs.stroke, gs.intent, gs.blackPtComp))
+				} else {
+					gs.strokeSpace = nil
+					gs.stroke = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
+				}
 			}
 		case "k":
 			if !rn.ignoreColor {
-				gs.fillSpace, gs.fillPattern, gs.fillIsCMYK = nil, "", true
-				gs.fillCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
-				gs.fill = gs.applyTransferCMYK(gs.fillCMYK[0], gs.fillCMYK[1], gs.fillCMYK[2], gs.fillCMYK[3])
+				gs.fillPattern = ""
+				if def := rn.defaultSpace(res, "DefaultCMYK"); def != nil {
+					gs.fillSpace, gs.fillIsCMYK = def, false
+					gs.fill = gs.applyTransferRGB(def.toRGBWithOptions([]float64{num(0), num(1), num(2), num(3)}, gs.fill, gs.intent, gs.blackPtComp))
+				} else {
+					gs.fillSpace, gs.fillIsCMYK = nil, true
+					gs.fillCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
+					gs.fill = gs.applyTransferCMYK(gs.fillCMYK[0], gs.fillCMYK[1], gs.fillCMYK[2], gs.fillCMYK[3])
+				}
 			}
 		case "K":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = nil, "", true
-				gs.strokeCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
-				gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
+				gs.strokePattern = ""
+				if def := rn.defaultSpace(res, "DefaultCMYK"); def != nil {
+					gs.strokeSpace, gs.strokeIsCMYK = def, false
+					gs.stroke = gs.applyTransferRGB(def.toRGBWithOptions([]float64{num(0), num(1), num(2), num(3)}, gs.stroke, gs.intent, gs.blackPtComp))
+				} else {
+					gs.strokeSpace, gs.strokeIsCMYK = nil, true
+					gs.strokeCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
+					gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
+				}
 			}
 		case "cs":
 			if !rn.ignoreColor {
@@ -713,6 +799,19 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				if len(operands) > 0 {
 					if n, ok := operands[len(operands)-1].val.(Name); ok {
 						gs.fillPattern = n
+						if len(operands) > 1 {
+							var vals []float64
+							for _, o := range operands[:len(operands)-1] {
+								if f, ok := toFloat(o.val); ok {
+									vals = append(vals, f)
+								}
+							}
+							var base *colorSpace
+							if gs.fillSpace != nil {
+								base = gs.fillSpace.base
+							}
+							gs.fillPatternRGB = gs.applyTransferRGB(base.toRGBWithOptions(vals, gs.fill, gs.intent, gs.blackPtComp))
+						}
 					}
 				}
 				if gs.fillPattern == "" {
@@ -723,7 +822,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 						gs.fill = gs.applyTransferCMYK(gs.fillCMYK[0], gs.fillCMYK[1], gs.fillCMYK[2], gs.fillCMYK[3])
 					} else {
 						gs.fillIsCMYK = false
-						gs.fill = gs.applyTransferRGB(gs.fillSpace.toRGBWithIntent(vals, gs.fill, gs.intent))
+						gs.fill = gs.applyTransferRGB(gs.fillSpace.toRGBWithOptions(vals, gs.fill, gs.intent, gs.blackPtComp))
 					}
 				}
 			}
@@ -733,6 +832,19 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				if len(operands) > 0 {
 					if n, ok := operands[len(operands)-1].val.(Name); ok {
 						gs.strokePattern = n
+						if len(operands) > 1 {
+							var vals []float64
+							for _, o := range operands[:len(operands)-1] {
+								if f, ok := toFloat(o.val); ok {
+									vals = append(vals, f)
+								}
+							}
+							var base *colorSpace
+							if gs.strokeSpace != nil {
+								base = gs.strokeSpace.base
+							}
+							gs.strokePatternRGB = gs.applyTransferRGB(base.toRGBWithOptions(vals, gs.stroke, gs.intent, gs.blackPtComp))
+						}
 					}
 				}
 				if gs.strokePattern == "" {
@@ -743,7 +855,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 						gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
 					} else {
 						gs.strokeIsCMYK = false
-						gs.stroke = gs.applyTransferRGB(gs.strokeSpace.toRGBWithIntent(vals, gs.stroke, gs.intent))
+						gs.stroke = gs.applyTransferRGB(gs.strokeSpace.toRGBWithOptions(vals, gs.stroke, gs.intent, gs.blackPtComp))
 					}
 				}
 			}
@@ -762,6 +874,9 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				}
 			}
 
+		// Compatibility sections (ISO 32000-1 §7.8.2): unknown operators
+		// between BX and EX are already silently ignored by the interpreter.
+		case "BX", "EX":
 		// --- marked content ---
 		case "BDC", "BMC":
 			mcDepth++
@@ -928,7 +1043,7 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 		return
 	}
 	if gs.fillPattern != "" {
-		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern) {
+		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern, gs.fillPatternRGB) {
 			return
 		}
 		// Too fine to tile, or a kind not drawn: a mid grey says
@@ -939,6 +1054,15 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 	if gs.fillOverprint && gs.overprintMode == 1 && gs.fillIsCMYK &&
 		(gs.fillCMYK[0] == 0 || gs.fillCMYK[1] == 0 || gs.fillCMYK[2] == 0 || gs.fillCMYK[3] == 0) {
 		rn.paintOverprintCMYK(path, evenOdd, gs.fillCMYK, gs, gs.fillAlpha)
+		return
+	}
+	if gs.fillOverprint && gs.mode == blendNormal && gs.fillSpace != nil &&
+		(gs.fillSpace.family == "Separation" || gs.fillSpace.family == "DeviceN") {
+		rn.paint(path, evenOdd, gs.fill, gs.fillAlpha, gs.clip, blendMultiply)
+		return
+	}
+	if rn.opts.ApplyHalftones && gs.halftone != nil {
+		rn.paintHalftone(path, evenOdd, gs.fill, gs.fillAlpha, gs)
 		return
 	}
 	rn.paint(path, evenOdd, gs.fill, gs.fillAlpha, gs.clip, gs.mode)
@@ -967,7 +1091,7 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 	if gs.strokePattern != "" {
 		patGS := *gs
 		patGS.fillAlpha = gs.strokeAlpha
-		if rn.fillWithPattern(outline, &patGS, false, res, gs.strokePattern) {
+		if rn.fillWithPattern(outline, &patGS, false, res, gs.strokePattern, gs.strokePatternRGB) {
 			return
 		}
 		rn.paint(outline, false, [3]float64{0.6, 0.6, 0.6}, gs.strokeAlpha, gs.clip, gs.mode)
@@ -976,6 +1100,15 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 	if gs.strokeOverprint && gs.overprintMode == 1 && gs.strokeIsCMYK &&
 		(gs.strokeCMYK[0] == 0 || gs.strokeCMYK[1] == 0 || gs.strokeCMYK[2] == 0 || gs.strokeCMYK[3] == 0) {
 		rn.paintOverprintCMYK(outline, false, gs.strokeCMYK, gs, gs.strokeAlpha)
+		return
+	}
+	if gs.strokeOverprint && gs.mode == blendNormal && gs.strokeSpace != nil &&
+		(gs.strokeSpace.family == "Separation" || gs.strokeSpace.family == "DeviceN") {
+		rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, blendMultiply)
+		return
+	}
+	if rn.opts.ApplyHalftones && gs.halftone != nil {
+		rn.paintHalftone(outline, false, gs.stroke, gs.strokeAlpha, gs)
 		return
 	}
 	rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, gs.mode)
@@ -1081,16 +1214,101 @@ func (rn *renderer) paint(path *rasterPath, evenOdd bool, rgb [3]float64,
 	})
 }
 
+// defaultSpace looks up ISO 32000-1 §8.6.5.6 DefaultGray / DefaultRGB /
+// DefaultCMYK substitute colour spaces in the current /Resources /ColorSpace
+// dict, falling back to an active OutputIntent ICC space when requested.
+func (rn *renderer) defaultSpace(res Dict, defaultName Name) *colorSpace {
+	if res != nil {
+		if spaces, ok := rn.r.resolve(res["ColorSpace"]).(Dict); ok {
+			if raw, ok := spaces[defaultName]; ok && raw != nil {
+				if cs := rn.readSpace(raw, 0); cs != nil && cs.isCalibrated() {
+					return cs
+				}
+			}
+		}
+	}
+	if rn.opts.ApplyOutputIntent {
+		switch defaultName {
+		case "DefaultGray":
+			return rn.oiGray
+		case "DefaultRGB":
+			return rn.oiRGB
+		case "DefaultCMYK":
+			return rn.oiCMYK
+		}
+	}
+	return nil
+}
+
+// loadOutputIntentSpaces populates rn.oiGray/oiRGB/oiCMYK from page-level
+// (PDF 2.0) or catalog-level /OutputIntents /DestOutputProfile ICC streams.
+func (rn *renderer) loadOutputIntentSpaces(page Dict) {
+	if !rn.opts.ApplyOutputIntent {
+		return
+	}
+	load := func(v any) {
+		arr, ok := rn.r.resolve(v).(Array)
+		if !ok {
+			return
+		}
+		for _, item := range arr {
+			od, ok := rn.r.resolve(item).(Dict)
+			if !ok {
+				continue
+			}
+			profStm, ok := rn.r.resolve(od["DestOutputProfile"]).(*rawStream)
+			if !ok {
+				continue
+			}
+			raw, err := rn.r.decodeStream(profStm.dict, profStm.data)
+			if err != nil {
+				continue
+			}
+			prof, err := parseICCProfile(raw)
+			if err != nil {
+				continue
+			}
+			cs := &colorSpace{n: prof.channels, family: "ICCBased", icc: prof}
+			switch prof.channels {
+			case 1:
+				if rn.oiGray == nil {
+					rn.oiGray = cs
+				}
+			case 3:
+				if rn.oiRGB == nil {
+					rn.oiRGB = cs
+				}
+			case 4:
+				if rn.oiCMYK == nil {
+					rn.oiCMYK = cs
+				}
+			}
+		}
+	}
+	// Page-level /OutputIntents take precedence over catalog-level (ISO 32000-2 §14.11.5).
+	load(page["OutputIntents"])
+	if cat := rn.r.Catalog(); cat != nil {
+		load(cat["OutputIntents"])
+	}
+}
+
 // blend puts one colour over what is already there.
 func (rn *renderer) blend(x, y int, r, g, b uint8, a float64) {
+	if rn.groupShape != nil {
+		idx := y*rn.w + x
+		prev := float64(rn.groupShape[idx])
+		rn.groupShape[idx] = float32(prev + a*(1-prev))
+	}
 	i := rn.dst.PixOffset(x, y)
 	p := rn.dst.Pix
 	// In a knockout group each operation composites against what the
 	// group started with rather than against the ones before it, so two
 	// overlapping shapes stay opaque to each other however transparent
-	// the group as a whole is.
+	// the group as a whole is. When /AIS is true (alpha-is-shape, §11.6.4.4),
+	// alpha represents shape f_k with opacity q_k=1, so the element only
+	// knocks out fraction f_k of the previous element in dst.
 	back := p
-	if rn.knockoutBase != nil {
+	if rn.knockoutBase != nil && !rn.aisActive {
 		back = rn.knockoutBase.Pix
 	}
 	dstA := float64(back[i+3]) / 255
@@ -1197,6 +1415,12 @@ func (rn *renderer) applyExtGState(gs *renderState, res Dict, name Name) {
 	if sav, ok := rn.r.resolve(d["SA"]).(bool); ok {
 		gs.strokeAdjust = sav
 	}
+	if ais, ok := rn.r.resolve(d["AIS"]).(bool); ok {
+		gs.alphaIsShape = ais
+	}
+	if tk, ok := rn.r.resolve(d["TK"]).(bool); ok {
+		gs.textKnockout = tk
+	}
 	if sm, has := d["SMask"]; has {
 		rn.applySoftMask(gs, sm)
 	}
@@ -1299,7 +1523,8 @@ func (rn *renderer) doXObject(res Dict, name Name, gs renderState, depth int) {
 		if formRes == nil {
 			formRes = res
 		}
-		if kind, ok := rn.transparencyGroup(stm.dict); ok && kind.needsOwnSurface() {
+		if kind, ok := rn.transparencyGroup(stm.dict); ok &&
+			(kind.needsOwnSurface() || sub.fillAlpha < 1 || sub.mode != blendNormal) {
 			rn.drawGroup(content, formRes, inner, sub, depth, kind)
 			return
 		}
@@ -1345,6 +1570,8 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 	}
 	box.close()
 	b := src.Bounds()
+	interpolate, _ := rn.r.resolve(stm.dict["Interpolate"]).(bool)
+	cmykOP := !stencil && gs.fillOverprint && gs.overprintMode == 1 && img.ColorSpace == "DeviceCMYK"
 	fillPath(&box, rn.w, rn.h, false, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
@@ -1359,26 +1586,98 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 				continue
 			}
 			u, v := inv.apply(float64(x)+0.5, float64(y)+0.5)
-			sx := b.Min.X + int(u*float64(b.Dx()))
-			sy := b.Min.Y + int((1-v)*float64(b.Dy()))
-			if sx < b.Min.X || sy < b.Min.Y || sx >= b.Max.X || sy >= b.Max.Y {
+			if u < 0 || u >= 1 || v < 0 || v >= 1 {
 				continue
 			}
-			cr, cg, cb, ca := src.At(sx, sy).RGBA()
-			if ca == 0 {
+			var c color.NRGBA
+			if interpolate && !stencil && b.Dx() > 1 && b.Dy() > 1 {
+				c = sampleBilinearNRGBA(src, b, u, 1-v)
+			} else {
+				sx := b.Min.X + int(u*float64(b.Dx()))
+				sy := b.Min.Y + int((1-v)*float64(b.Dy()))
+				if sx < b.Min.X || sy < b.Min.Y || sx >= b.Max.X || sy >= b.Max.Y {
+					continue
+				}
+				c = color.NRGBAModel.Convert(src.At(sx, sy)).(color.NRGBA)
+			}
+			if c.A == 0 {
 				continue
 			}
 			if stencil {
-				if cr >= 0x8000 {
+				if c.R >= 128 {
 					continue // an unpainted sample
 				}
 				rn.blended(x, y, ink[0], ink[1], ink[2], a, gs.mode)
 				continue
 			}
-			rn.blended(x, y, uint8(cr>>8), uint8(cg>>8), uint8(cb>>8),
-				a*float64(ca)/65535, gs.mode)
+			if cmykOP {
+				// ISO 32000-1 §8.6.7.2: OPM=1 overprint for DeviceCMYK images preserves
+				// backdrop ink channels wherever the image pixel has zero ink.
+				srcC, srcM, srcY, srcK := gs.rgbToCMYKWithState(float64(c.R)/255, float64(c.G)/255, float64(c.B)/255)
+				idx := rn.dst.PixOffset(x, y)
+				dstC, dstM, dstY, dstK := gs.rgbToCMYKWithState(
+					float64(rn.dst.Pix[idx])/255, float64(rn.dst.Pix[idx+1])/255, float64(rn.dst.Pix[idx+2])/255)
+				outC, outM, outY, outK := srcC, srcM, srcY, srcK
+				if outC == 0 {
+					outC = dstC
+				}
+				if outM == 0 {
+					outM = dstM
+				}
+				if outY == 0 {
+					outY = dstY
+				}
+				if outK == 0 {
+					outK = dstK
+				}
+				rgb := gs.applyTransferCMYK(outC, outM, outY, outK)
+				rn.blended(x, y, clampByte(rgb[0]*255), clampByte(rgb[1]*255), clampByte(rgb[2]*255),
+					a*float64(c.A)/255, gs.mode)
+				continue
+			}
+			rn.blended(x, y, c.R, c.G, c.B,
+				a*float64(c.A)/255, gs.mode)
 		}
 	})
+}
+
+// sampleBilinearNRGBA performs straight-alpha bilinear sampling at normalized
+// image coordinates (u, v) in [0, 1]^2 for images with /Interpolate true (§8.9.5.3).
+func sampleBilinearNRGBA(src image.Image, b image.Rectangle, u, v float64) color.NRGBA {
+	fx := u*float64(b.Dx()) - 0.5
+	fy := v*float64(b.Dy()) - 0.5
+	x0 := int(math.Floor(fx))
+	y0 := int(math.Floor(fy))
+	tx := fx - float64(x0)
+	ty := fy - float64(y0)
+	clamp := func(val, lo, hi int) int {
+		if val < lo {
+			return lo
+		}
+		if val > hi {
+			return hi
+		}
+		return val
+	}
+	cx0, cx1 := clamp(b.Min.X+x0, b.Min.X, b.Max.X-1), clamp(b.Min.X+x0+1, b.Min.X, b.Max.X-1)
+	cy0, cy1 := clamp(b.Min.Y+y0, b.Min.Y, b.Max.Y-1), clamp(b.Min.Y+y0+1, b.Min.Y, b.Max.Y-1)
+	c00 := color.NRGBAModel.Convert(src.At(cx0, cy0)).(color.NRGBA)
+	c10 := color.NRGBAModel.Convert(src.At(cx1, cy0)).(color.NRGBA)
+	c01 := color.NRGBAModel.Convert(src.At(cx0, cy1)).(color.NRGBA)
+	c11 := color.NRGBAModel.Convert(src.At(cx1, cy1)).(color.NRGBA)
+	w00 := (1 - tx) * (1 - ty)
+	w10 := tx * (1 - ty)
+	w01 := (1 - tx) * ty
+	w11 := tx * ty
+	blend := func(a, b, c, d uint8) uint8 {
+		return clampByte(float64(a)*w00 + float64(b)*w10 + float64(c)*w01 + float64(d)*w11)
+	}
+	return color.NRGBA{
+		R: blend(c00.R, c10.R, c01.R, c11.R),
+		G: blend(c00.G, c10.G, c01.G, c11.G),
+		B: blend(c00.B, c10.B, c01.B, c11.B),
+		A: blend(c00.A, c10.A, c01.A, c11.A),
+	}
 }
 
 // invert returns the inverse of a transform.

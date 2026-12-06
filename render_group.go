@@ -29,11 +29,14 @@ import "image"
 type groupKind struct {
 	isolated bool
 	knockout bool
+	blendCS  Name // "", "DeviceRGB", "DeviceCMYK", "DeviceGray" (§11.4.3)
 }
 
 // needsOwnSurface reports whether the group cannot simply be drawn onto
 // the page.
-func (g groupKind) needsOwnSurface() bool { return g.isolated || g.knockout }
+func (g groupKind) needsOwnSurface() bool {
+	return g.isolated || g.knockout || g.blendCS == "DeviceCMYK" || g.blendCS == "DeviceGray"
+}
 
 // transparencyGroup reads a form's group dictionary.
 func (rn *renderer) transparencyGroup(d Dict) (groupKind, bool) {
@@ -44,6 +47,29 @@ func (rn *renderer) transparencyGroup(d Dict) (groupKind, bool) {
 	var g groupKind
 	g.isolated, _ = rn.r.resolve(grp["I"]).(bool)
 	g.knockout, _ = rn.r.resolve(grp["K"]).(bool)
+	if cs := grp["CS"]; cs != nil {
+		switch t := rn.r.resolve(cs).(type) {
+		case Name:
+			if t == "DeviceCMYK" || t == "CMYK" {
+				g.blendCS = "DeviceCMYK"
+			} else if t == "DeviceGray" || t == "G" || t == "CalGray" {
+				g.blendCS = "DeviceGray"
+			} else if t == "DeviceRGB" || t == "RGB" || t == "CalRGB" {
+				g.blendCS = "DeviceRGB"
+			}
+		case Array:
+			if parsed := readColorSpace(rn.r, t, 0); parsed != nil {
+				switch parsed.components() {
+				case 1:
+					g.blendCS = "DeviceGray"
+				case 4:
+					g.blendCS = "DeviceCMYK"
+				default:
+					g.blendCS = "DeviceRGB"
+				}
+			}
+		}
+	}
 	return g, true
 }
 
@@ -73,8 +99,15 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		baseCTM:    rn.baseCTM,
 		maskDepth:  rn.maskDepth,
 		groupDepth: rn.groupDepth + 1,
+		blendSpace: kind.blendCS,
+		oiGray:     rn.oiGray,
+		oiRGB:      rn.oiRGB,
+		oiCMYK:     rn.oiCMYK,
 		hidden:     rn.hidden,
 		text:       textRenderer{fonts: rn.text.fonts, info: rn.text.info},
+	}
+	if !kind.isolated {
+		sub.groupShape = make([]float32, rn.w*rn.h)
 	}
 	// Inside the group the alpha is spent once on the way out, so the
 	// contents are drawn at full strength.
@@ -92,7 +125,7 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 
 	rn.text.drawn += sub.text.drawn
 	rn.text.missing += sub.text.missing
-	rn.compositeGroup(sub.dst, gs, kind)
+	rn.compositeGroup(sub.dst, sub.groupShape, gs, kind)
 }
 
 // groupCanvas is the surface a group draws on.
@@ -107,8 +140,9 @@ func (rn *renderer) groupCanvas(kind groupKind) *image.NRGBA {
 	return m
 }
 
-// compositeGroup puts a finished group onto the page.
-func (rn *renderer) compositeGroup(src *image.NRGBA, gs renderState, kind groupKind) {
+// compositeGroup puts a finished group onto the page, applying ISO 32000-1
+// §11.4.4 backdrop removal for non-isolated groups.
+func (rn *renderer) compositeGroup(src *image.NRGBA, groupShape []float32, gs renderState, kind groupKind) {
 	alpha := gs.fillAlpha
 	if alpha <= 0 {
 		return
@@ -116,24 +150,44 @@ func (rn *renderer) compositeGroup(src *image.NRGBA, gs renderState, kind groupK
 	for y := 0; y < rn.h; y++ {
 		for x := 0; x < rn.w; x++ {
 			i := src.PixOffset(x, y)
-			sa := float64(src.Pix[i+3]) / 255
-			if sa <= 0 {
-				continue
-			}
-			// A non-isolated group started from the page, so where it
-			// changed nothing it must change nothing now.
-			if !kind.isolated {
-				j := rn.dst.PixOffset(x, y)
-				if src.Pix[i] == rn.dst.Pix[j] && src.Pix[i+1] == rn.dst.Pix[j+1] &&
-					src.Pix[i+2] == rn.dst.Pix[j+2] && src.Pix[i+3] == rn.dst.Pix[j+3] {
+			if kind.isolated {
+				sa := float64(src.Pix[i+3]) / 255
+				if sa <= 0 {
 					continue
 				}
+				a := sa * alpha * gs.clip.at(x, y)
+				if a <= 0 {
+					continue
+				}
+				rn.blended(x, y, src.Pix[i], src.Pix[i+1], src.Pix[i+2], a, gs.mode)
+				continue
 			}
-			a := sa * alpha * gs.clip.at(x, y)
+			// Non-isolated group (ISO 32000-1 §11.4.4): remove initial backdrop C_0
+			// from accumulated canvas C_n using net group alpha a_g.
+			ag := float64(groupShape[y*rn.w+x])
+			if ag <= 1e-6 {
+				continue
+			}
+			j := rn.dst.PixOffset(x, y)
+			a0 := float64(rn.dst.Pix[j+3]) / 255
+			factor := a0/ag - a0
+			unback := func(cn, c0 uint8) uint8 {
+				v := float64(cn) + (float64(cn)-float64(c0))*factor
+				if v < 0 {
+					v = 0
+				} else if v > 255 {
+					v = 255
+				}
+				return uint8(v + 0.5)
+			}
+			r := unback(src.Pix[i], rn.dst.Pix[j])
+			g := unback(src.Pix[i+1], rn.dst.Pix[j+1])
+			b := unback(src.Pix[i+2], rn.dst.Pix[j+2])
+			a := ag * alpha * gs.clip.at(x, y)
 			if a <= 0 {
 				continue
 			}
-			rn.blended(x, y, src.Pix[i], src.Pix[i+1], src.Pix[i+2], a, gs.mode)
+			rn.blended(x, y, r, g, b, a, gs.mode)
 		}
 	}
 }

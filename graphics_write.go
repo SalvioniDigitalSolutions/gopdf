@@ -137,18 +137,33 @@ func (p *Page) EndGroup() {
 
 // --- Tiling Patterns (§8.7.3) ---
 
-// TilingPattern is a repeating vector cell created via Document.NewTilingPattern.
+// TilingPattern is a repeating vector cell created via Document.NewTilingPattern
+// or Document.NewUncoloredTilingPattern.
 type TilingPattern struct {
-	doc     *Document
-	index   int
-	w, h    float64
-	content []byte
+	doc       *Document
+	index     int
+	w, h      float64
+	content   []byte
+	uncolored bool // PaintType 2 (ISO 32000-1 §8.7.3.3)
+	csIdx     int  // index into d.customCS for [/Pattern /DeviceRGB]
 }
 
 // NewTilingPattern defines a colored repeating tiling pattern of size (w, h)
-// points. The draw callback receives a scratch Page sized (w, h) in standard
-// top-left coordinates.
+// points (PaintType 1). The draw callback receives a scratch Page sized (w, h)
+// in standard top-left coordinates.
 func (d *Document) NewTilingPattern(w, h float64, draw func(*Page)) *TilingPattern {
+	return d.newTilingPattern(w, h, false, draw)
+}
+
+// NewUncoloredTilingPattern defines an uncolored (PaintType 2, ISO 32000-1
+// §8.7.3.3) repeating tiling pattern whose geometry inherits the colour supplied
+// to Page.SetFillUncoloredPattern or Page.SetStrokeUncoloredPattern.
+// Inside draw, emit geometry without colour operators (e.g. Rect, Circle, Line).
+func (d *Document) NewUncoloredTilingPattern(w, h float64, draw func(*Page)) *TilingPattern {
+	return d.newTilingPattern(w, h, true, draw)
+}
+
+func (d *Document) newTilingPattern(w, h float64, uncolored bool, draw func(*Page)) *TilingPattern {
 	if w <= 0 {
 		w = 10
 	}
@@ -160,17 +175,23 @@ func (d *Document) NewTilingPattern(w, h float64, draw func(*Page)) *TilingPatte
 		draw(cell)
 	}
 	pat := &TilingPattern{
-		doc:     d,
-		index:   len(d.patterns),
-		w:       w,
-		h:       h,
-		content: append([]byte(nil), cell.buf.Bytes()...),
+		doc:       d,
+		index:     len(d.patterns),
+		w:         w,
+		h:         h,
+		content:   append([]byte(nil), cell.buf.Bytes()...),
+		uncolored: uncolored,
+		csIdx:     -1,
+	}
+	if uncolored {
+		cs := d.addCustomColorSpace(3, Array{Name("Pattern"), Name("DeviceRGB")})
+		pat.csIdx = cs.index
 	}
 	d.patterns = append(d.patterns, pat)
 	return pat
 }
 
-// SetFillPattern sets the fill colour space to /Pattern using pat.
+// SetFillPattern sets the fill colour space to /Pattern using a colored pat.
 func (p *Page) SetFillPattern(pat *TilingPattern) {
 	if pat == nil {
 		return
@@ -179,13 +200,33 @@ func (p *Page) SetFillPattern(pat *TilingPattern) {
 	p.op("/Pattern cs /%s scn", p.resName("P", pat.index+1))
 }
 
-// SetStrokePattern sets the stroke colour space to /Pattern using pat.
+// SetStrokePattern sets the stroke colour space to /Pattern using a colored pat.
 func (p *Page) SetStrokePattern(pat *TilingPattern) {
 	if pat == nil {
 		return
 	}
 	p.state.stroke = nil
 	p.op("/Pattern CS /%s SCN", p.resName("P", pat.index+1))
+}
+
+// SetFillUncoloredPattern selects an uncolored (/PaintType 2) tiling pattern
+// painted in colour c.
+func (p *Page) SetFillUncoloredPattern(pat *TilingPattern, c Color) {
+	if pat == nil || !pat.uncolored || pat.csIdx < 0 {
+		return
+	}
+	p.state.fill = nil
+	p.op("/%s cs %s /%s scn", p.resName("CCS", pat.csIdx+1), c.components(), p.resName("P", pat.index+1))
+}
+
+// SetStrokeUncoloredPattern selects an uncolored (/PaintType 2) tiling pattern
+// stroked in colour c.
+func (p *Page) SetStrokeUncoloredPattern(pat *TilingPattern, c Color) {
+	if pat == nil || !pat.uncolored || pat.csIdx < 0 {
+		return
+	}
+	p.state.stroke = nil
+	p.op("/%s CS %s /%s SCN", p.resName("CCS", pat.csIdx+1), c.components(), p.resName("P", pat.index+1))
 }
 
 // --- CMYK & Spot/Separation Colours (§8.6.4, §8.6.6.4) ---

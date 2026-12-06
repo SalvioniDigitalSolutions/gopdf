@@ -54,6 +54,8 @@ type Signature struct {
 	Permissions int
 	// FieldMDP holds the optional /FieldMDP field-locking transform (§12.8.2.4).
 	FieldMDP *FieldMDP
+	// UsageRights holds the optional /UR3 usage-rights transform (§12.8.2.3).
+	UsageRights *UsageRights
 	// IsDocumentTimestamp is true for PAdES-LTA standalone document timestamps
 	// (/Type /DocTimeStamp or /SubFilter /ETSI.RFC3161).
 	IsDocumentTimestamp bool
@@ -68,6 +70,7 @@ type Signature struct {
 	r         *Reader
 	blob      []byte
 	subFilter string
+	certs     []*x509.Certificate // /Cert entries (used by adbe.x509.rsa_sha1)
 }
 
 // HasSignatures reports whether the document carries any signature.
@@ -112,13 +115,17 @@ func (r *Reader) Signatures() []Signature {
 		}
 		if len(s.ByteRange) == 4 && s.ByteRange[0] == 0 &&
 			s.ByteRange[1] >= 0 && s.ByteRange[2] >= s.ByteRange[1] && s.ByteRange[3] >= 0 {
-			end := s.ByteRange[2] + s.ByteRange[3]
-			s.CoversWholeFile = end >= len(r.data)-2
+			end := int64(s.ByteRange[2]) + int64(s.ByteRange[3])
+			s.CoversWholeFile = end >= r.fileSize()-2
 		}
 		s.blob = r.signatureBlob(sig, s.ByteRange)
+		s.certs = r.signatureCerts(sig)
 		if cert := signerCertificate(s.blob); cert != nil {
 			s.Certificate = cert
 			s.Signer = cert.Subject.CommonName
+		} else if len(s.certs) > 0 {
+			s.Certificate = s.certs[0]
+			s.Signer = s.certs[0].Subject.CommonName
 		}
 		if ts := extractSignatureTimestamp(s.blob, s.subFilter); ts != nil {
 			s.Timestamp = ts
@@ -143,6 +150,10 @@ func (r *Reader) Signatures() []Signature {
 					if fm := parseFieldMDP(r, ref); fm != nil {
 						s.FieldMDP = fm
 					}
+				case Name("UR3"), Name("UR"):
+					if ur := parseUsageRights(r, ref); ur != nil {
+						s.UsageRights = ur
+					}
 				}
 			}
 		}
@@ -151,17 +162,76 @@ func (r *Reader) Signatures() []Signature {
 	return out
 }
 
+// UsageRights holds ISO 32000-1 §12.8.2.3 /UR3 signature usage rights
+// transform parameters (/TransformMethod /UR3).
+type UsageRights struct {
+	Document  []string // /Document rights (e.g. "FullSave")
+	Form      []string // /Form rights (e.g. "Add", "FillIn", "Import", "Export")
+	Annots    []string // /Annots rights (e.g. "Create", "Delete", "Modify", "Copy")
+	EF        []string // /EF embedded-file rights
+	Signature []string // /Signature rights (e.g. "Modify")
+	Msg       string   // /Msg message
+	P         bool     // /P restrict other permissions
+}
+
+// HasUsageRights reports whether the document catalog's /Perms dictionary
+// carries a /UR3 usage-rights signature (ISO 32000-1 §12.8.2.3).
+func (r *Reader) HasUsageRights() bool {
+	perms, ok := r.resolve(r.Catalog()["Perms"]).(Dict)
+	if !ok {
+		return false
+	}
+	_, ok = r.resolve(perms["UR3"]).(Dict)
+	return ok
+}
+
+func parseUsageRights(r *Reader, ref Dict) *UsageRights {
+	params, ok := r.resolve(ref["TransformParams"]).(Dict)
+	if !ok {
+		return nil
+	}
+	readNames := func(key Name) []string {
+		arr, ok := r.resolve(params[key]).(Array)
+		if !ok {
+			return nil
+		}
+		var out []string
+		for _, item := range arr {
+			if nm, ok := r.resolve(item).(Name); ok {
+				out = append(out, string(nm))
+			}
+		}
+		return out
+	}
+	ur := &UsageRights{
+		Document:  readNames("Document"),
+		Form:      readNames("Form"),
+		Annots:    readNames("Annots"),
+		EF:        readNames("EF"),
+		Signature: readNames("Signature"),
+	}
+	if msg, ok := r.resolve(params["Msg"]).(String); ok {
+		ur.Msg = decodeTextString(msg)
+	}
+	if p, ok := r.resolve(params["P"]).(bool); ok {
+		ur.P = p
+	}
+	return ur
+}
+
 // signatureBlob returns a signature's raw CMS bytes. It reads them out of
 // the gap the byte range leaves in the file rather than out of the parsed
 // string, because a signature's /Contents is exempt from the document's
 // encryption: in a protected file the decrypted object is nonsense.
 func (r *Reader) signatureBlob(sig Dict, byteRange []int) []byte {
 	if len(byteRange) >= 4 {
-		open, end := byteRange[1], byteRange[2]
-		if 0 <= open && open < end && end <= len(r.data) &&
-			r.data[open] == '<' && r.data[end-1] == '>' {
-			if blob, ok := decodeHexString(r.data[open+1 : end-1]); ok {
-				return blob
+		open, end := int64(byteRange[1]), int64(byteRange[2])
+		if 0 <= open && open < end && end <= r.fileSize() {
+			if rawGap, err := r.readAtRange(open, end-open); err == nil &&
+				len(rawGap) >= 2 && rawGap[0] == '<' && rawGap[len(rawGap)-1] == '>' {
+				if blob, ok := decodeHexString(rawGap[1 : len(rawGap)-1]); ok {
+					return blob
+				}
 			}
 		}
 	}
@@ -171,6 +241,98 @@ func (r *Reader) signatureBlob(sig Dict, byteRange []int) []byte {
 		return []byte(blob)
 	}
 	return nil
+}
+
+// signatureCerts parses the /Cert entry (single DER string or array of DER
+// strings) used by legacy /SubFilter /adbe.x509.rsa_sha1 signatures (§12.8.3.2).
+func (r *Reader) signatureCerts(sig Dict) []*x509.Certificate {
+	raw := r.resolve(sig["Cert"])
+	if raw == nil {
+		return nil
+	}
+	var out []*x509.Certificate
+	parseOne := func(v any) {
+		if s, ok := r.resolve(v).(String); ok && len(s) > 0 {
+			if c, err := parseCertificateCompat([]byte(s)); err == nil {
+				out = append(out, c)
+			}
+		}
+	}
+	switch t := raw.(type) {
+	case String:
+		parseOne(t)
+	case Array:
+		for _, item := range t {
+			parseOne(item)
+		}
+	}
+	return out
+}
+
+// verifyX509RSASHA1 verifies a legacy ISO 32000-1 §12.8.3.2
+// /SubFilter /adbe.x509.rsa_sha1 signature (DER OCTET STRING wrapping raw
+// PKCS#1 v1.5 RSA signature + X.509 certificate(s) in /Cert).
+func (s Signature) verifyX509RSASHA1() (*x509.Certificate, []*x509.Certificate, error) {
+	if s.r == nil {
+		return nil, nil, errors.New("gopdf: signature is not bound to a document")
+	}
+	if len(s.blob) == 0 {
+		return nil, nil, errors.New("gopdf: adbe.x509.rsa_sha1 signature carries no /Contents data")
+	}
+	if len(s.certs) == 0 {
+		return nil, nil, errors.New("gopdf: adbe.x509.rsa_sha1 signature carries no /Cert certificate")
+	}
+	if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
+		return nil, nil, err
+	}
+	signer := s.certs[0]
+	rsaPub, ok := signer.PublicKey.(*rsa.PublicKey)
+	if !ok {
+		return nil, nil, errors.New("gopdf: adbe.x509.rsa_sha1 certificate does not hold an RSA public key")
+	}
+
+	// ISO 32000-1 §12.8.3.2: /Contents is a DER-encoded OCTET STRING
+	// containing the PKCS#1 signature (possibly followed by zero padding from
+	// the hex placeholder). Some producers omit the OCTET STRING wrapper.
+	sigBytes := s.blob
+	var unwrapped []byte
+	if rest, err := asn1.Unmarshal(s.blob, &unwrapped); err == nil && len(unwrapped) > 0 {
+		allZero := true
+		for _, b := range rest {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			sigBytes = unwrapped
+		}
+	}
+
+	// Try SHA-1 first (the nominal algorithm), then SHA-256/384/512 per
+	// ISO 32000-1 §12.8.3.2 / Adobe Acrobat practice.
+	algs := []struct {
+		h crypto.Hash
+		n func() hash.Hash
+	}{
+		{crypto.SHA1, sha1.New},
+		{crypto.SHA256, sha256.New},
+		{crypto.SHA384, sha512.New384},
+		{crypto.SHA512, sha512.New},
+	}
+	var lastErr error
+	for _, alg := range algs {
+		hh := alg.n()
+		if err := s.r.writeByteRangeTo(hh, s.ByteRange); err != nil {
+			return nil, nil, err
+		}
+		if err := rsa.VerifyPKCS1v15(rsaPub, alg.h, hh.Sum(nil), sigBytes); err == nil {
+			return signer, s.certs, nil
+		} else {
+			lastErr = err
+		}
+	}
+	return nil, nil, fmt.Errorf("gopdf: adbe.x509.rsa_sha1 signature verification failed: %w", lastErr)
 }
 
 // decodeHexString decodes the body of a PDF hexadecimal string.
@@ -284,6 +446,10 @@ func (s Signature) Verify() error {
 	if s.subFilter == "ETSI.RFC3161" {
 		return s.VerifyTimestamp()
 	}
+	if s.subFilter == "adbe.x509.rsa_sha1" {
+		_, _, err := s.verifyX509RSASHA1()
+		return err
+	}
 	_, _, err := s.verifyCMS()
 	return err
 }
@@ -305,7 +471,14 @@ func (s Signature) VerifyWith(opts x509.VerifyOptions) ([][]*x509.Certificate, e
 	if err := checkOfflineVerifyRoots(opts.Roots); err != nil {
 		return nil, err
 	}
-	signer, allCerts, err := s.verifyCMS()
+	var signer *x509.Certificate
+	var allCerts []*x509.Certificate
+	var err error
+	if s.subFilter == "adbe.x509.rsa_sha1" {
+		signer, allCerts, err = s.verifyX509RSASHA1()
+	} else {
+		signer, allCerts, err = s.verifyCMS()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -319,12 +492,81 @@ func (s Signature) VerifyWith(opts x509.VerifyOptions) ([][]*x509.Certificate, e
 			opts.Intermediates.AddCert(c)
 		}
 	}
+	// Also offer certificates stored locally in /DSS and /DSS /VRI as intermediates.
+	if s.r != nil {
+		if dss := s.r.DSS(); dss != nil {
+			addDSSCerts := func(raws [][]byte) {
+				for _, raw := range raws {
+					if c, err := parseCertificateCompat(raw); err == nil && !bytes.Equal(c.Raw, signer.Raw) {
+						opts.Intermediates.AddCert(c)
+					}
+				}
+			}
+			addDSSCerts(dss.Certs)
+			if vri, ok := dss.VRI[s.VRIKey()]; ok {
+				addDSSCerts(vri.Certs)
+			}
+		}
+	}
 	if len(opts.KeyUsages) == 0 {
 		opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageAny}
 	}
 	chains, err := signer.Verify(opts)
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: certificate verification failed: %w", err)
+	}
+	if status, revErr := s.CheckRevocation(chains, opts.CurrentTime); status == RevocationRevoked {
+		return nil, revErr
+	}
+	return chains, nil
+}
+
+// VerifyChain verifies the signature cryptographically, builds and validates
+// the signer certificate chain strictly offline against roots and intermediates
+// (supporting both standard RSA/ECDSA/Ed25519 and ISO/TS 32002 secp256k1,
+// Brainpool, and Ed448 CAs), and checks offline revocation data.
+func (s Signature) VerifyChain(roots, intermediates []*x509.Certificate, at time.Time) ([][]*x509.Certificate, error) {
+	if len(roots) == 0 {
+		return nil, errors.New("gopdf: VerifyChain requires at least one trusted root certificate")
+	}
+	var signer *x509.Certificate
+	var allCerts []*x509.Certificate
+	var err error
+	if s.subFilter == "adbe.x509.rsa_sha1" {
+		signer, allCerts, err = s.verifyX509RSASHA1()
+	} else {
+		signer, allCerts, err = s.verifyCMS()
+	}
+	if err != nil {
+		return nil, err
+	}
+	combined := append([]*x509.Certificate(nil), intermediates...)
+	for _, c := range allCerts {
+		if !bytes.Equal(c.Raw, signer.Raw) {
+			combined = append(combined, c)
+		}
+	}
+	if s.r != nil {
+		if dss := s.r.DSS(); dss != nil {
+			addDSS := func(raws [][]byte) {
+				for _, raw := range raws {
+					if c, err := parseCertificateCompat(raw); err == nil && !bytes.Equal(c.Raw, signer.Raw) {
+						combined = append(combined, c)
+					}
+				}
+			}
+			addDSS(dss.Certs)
+			if vri, ok := dss.VRI[s.VRIKey()]; ok {
+				addDSS(vri.Certs)
+			}
+		}
+	}
+	chains, err := verifyCertChainCompat(signer, roots, combined, at)
+	if err != nil {
+		return nil, err
+	}
+	if status, revErr := s.CheckRevocation(chains, at); status == RevocationRevoked {
+		return nil, revErr
 	}
 	return chains, nil
 }
@@ -366,7 +608,7 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	if len(s.blob) == 0 {
 		return nil, nil, errors.New("gopdf: signature carries no CMS data")
 	}
-	if err := validateByteRange(s.r.data, s.ByteRange); err != nil {
+	if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
 		return nil, nil, err
 	}
 
@@ -393,9 +635,8 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 		return nil, nil, err
 	}
 	h := newHash()
-	for i := 0; i < len(s.ByteRange); i += 2 {
-		off, length := s.ByteRange[i], s.ByteRange[i+1]
-		h.Write(s.r.data[off : off+length])
+	if err := s.r.writeByteRangeTo(h, s.ByteRange); err != nil {
+		return nil, nil, err
 	}
 	fileDigest := h.Sum(nil)
 
@@ -413,9 +654,8 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 		wantEncap := fileDigest
 		if s.subFilter == "adbe.pkcs7.sha1" && hashAlg != crypto.SHA1 {
 			sh1 := sha1.New()
-			for i := 0; i < len(s.ByteRange); i += 2 {
-				off, length := s.ByteRange[i], s.ByteRange[i+1]
-				sh1.Write(s.r.data[off : off+length])
+			if err := s.r.writeByteRangeTo(sh1, s.ByteRange); err != nil {
+				return nil, nil, err
 			}
 			wantEncap = sh1.Sum(nil)
 		}
@@ -460,6 +700,14 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 				if !ct.Equal(sd.EncapContentInfo.EContentType) {
 					return nil, nil, errors.New("gopdf: CMS contentType attribute does not match encapsulated content")
 				}
+			case a.Type.Equal(oidSigningCertV2):
+				if err := verifySigningCertificateV2Attr(a.Values.Bytes, signer); err != nil {
+					return nil, nil, err
+				}
+			case a.Type.Equal(oidSigningCertV1):
+				if err := verifySigningCertificateV1Attr(a.Values.Bytes, signer); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 		if digestCount != 1 {
@@ -480,21 +728,85 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 			signedDigest = expectedDigest
 		} else {
 			signedDigest = fileDigest
-			if si.SignatureAlgorithm.Algorithm.Equal(oidEd25519) {
+			if si.SignatureAlgorithm.Algorithm.Equal(oidEd25519) || si.SignatureAlgorithm.Algorithm.Equal(oidEd448) {
 				var raw bytes.Buffer
-				for i := 0; i < len(s.ByteRange); i += 2 {
-					off, length := s.ByteRange[i], s.ByteRange[i+1]
-					raw.Write(s.r.data[off : off+length])
+				if err := s.r.writeByteRangeTo(&raw, s.ByteRange); err != nil {
+					return nil, nil, err
 				}
 				signedMsg = raw.Bytes()
 			}
 		}
 	}
 
-	if err := verifyCMSSignature(signer.PublicKey, si.SignatureAlgorithm, hashAlg, signedDigest, signedMsg, si.Signature); err != nil {
+	if err := verifyCMSSignatureWithSPKI(signer.PublicKey, signer.RawSubjectPublicKeyInfo, si.SignatureAlgorithm, hashAlg, signedDigest, signedMsg, si.Signature); err != nil {
 		return nil, nil, err
 	}
 	return signer, certs, nil
+}
+
+// ErrSigningCertMismatch is returned when a CMS signature carries an
+// id-aa-signingCertificate or id-aa-signingCertificateV2 signed attribute whose
+// certificate digest does not match the signer's leaf certificate.
+var ErrSigningCertMismatch = errors.New("gopdf: signing certificate does not match signingCertificate attribute")
+
+// verifySigningCertificateV2Attr validates a CAdES/PAdES RFC 5035
+// id-aa-signingCertificateV2 attribute against the signer's leaf certificate.
+func verifySigningCertificateV2Attr(raw []byte, signer *x509.Certificate) error {
+	var sc struct {
+		Certs []asn1.RawValue
+	}
+	if _, err := asn1.Unmarshal(raw, &sc); err != nil || len(sc.Certs) == 0 {
+		return errors.New("gopdf: malformed signingCertificateV2 attribute")
+	}
+	rest := sc.Certs[0].Bytes
+	var first asn1.RawValue
+	rest, err := asn1.Unmarshal(rest, &first)
+	if err != nil {
+		return fmt.Errorf("gopdf: malformed ESSCertIDv2: %w", err)
+	}
+	hashAlg := crypto.SHA256
+	var certHash []byte
+	if first.Class == asn1.ClassUniversal && first.Tag == asn1.TagSequence {
+		var alg pkix.AlgorithmIdentifier
+		if _, err := asn1.Unmarshal(first.FullBytes, &alg); err != nil {
+			return fmt.Errorf("gopdf: malformed ESSCertIDv2 hashAlgorithm: %w", err)
+		}
+		h, _, err := cmsDigestHash(alg.Algorithm)
+		if err != nil {
+			return err
+		}
+		hashAlg = h
+		if _, err := asn1.Unmarshal(rest, &certHash); err != nil {
+			return fmt.Errorf("gopdf: malformed ESSCertIDv2 certHash: %w", err)
+		}
+	} else if first.Class == asn1.ClassUniversal && first.Tag == asn1.TagOctetString {
+		certHash = first.Bytes
+	} else {
+		return errors.New("gopdf: malformed ESSCertIDv2 fields")
+	}
+	want := hashBytes(hashAlg, signer.Raw)
+	if !bytes.Equal(want, certHash) {
+		return ErrSigningCertMismatch
+	}
+	return nil
+}
+
+// verifySigningCertificateV1Attr validates an RFC 2634 id-aa-signingCertificate
+// attribute (SHA-1 digest of the signer certificate).
+func verifySigningCertificateV1Attr(raw []byte, signer *x509.Certificate) error {
+	var sc struct {
+		Certs []struct {
+			CertHash []byte
+		}
+	}
+	if _, err := asn1.Unmarshal(raw, &sc); err != nil || len(sc.Certs) == 0 {
+		return errors.New("gopdf: malformed signingCertificate attribute")
+	}
+	want := sha1.Sum(signer.Raw)
+	if !bytes.Equal(want[:], sc.Certs[0].CertHash) {
+		return ErrSigningCertMismatch
+	}
+	return nil
 }
 
 // validateByteRange checks that br has exactly two [offset, length] spans
@@ -546,7 +858,7 @@ func parseCMSCertificates(raw []byte) []*x509.Certificate {
 		}
 		rest = next
 		if elem.Class == asn1.ClassUniversal && elem.Tag == asn1.TagSequence {
-			if c, err := x509.ParseCertificate(elem.FullBytes); err == nil {
+			if c, err := parseCertificateCompat(elem.FullBytes); err == nil {
 				out = append(out, c)
 			}
 		}
@@ -601,6 +913,14 @@ func cmsDigestHash(oid asn1.ObjectIdentifier) (crypto.Hash, func() hash.Hash, er
 		return crypto.SHA384, sha512.New384, nil
 	case oid.Equal(oidSHA512):
 		return crypto.SHA512, sha512.New, nil
+	case oid.Equal(oidSHA3_256):
+		return crypto.SHA3_256, newSHA3_256, nil
+	case oid.Equal(oidSHA3_384):
+		return crypto.SHA3_384, newSHA3_384, nil
+	case oid.Equal(oidSHA3_512):
+		return crypto.SHA3_512, newSHA3_512, nil
+	case oid.Equal(oidSHAKE256):
+		return crypto.SHA512, newSHAKE256_64, nil
 	default:
 		return 0, nil, fmt.Errorf("gopdf: unsupported signature digest algorithm %v", oid)
 	}
@@ -614,17 +934,29 @@ type rsassaPSSParams struct {
 }
 
 func verifyCMSSignature(pub any, sigAlg pkix.AlgorithmIdentifier, digestHash crypto.Hash, digest, msg, sig []byte) error {
+	return verifyCMSSignatureWithSPKI(pub, nil, sigAlg, digestHash, digest, msg, sig)
+}
+
+func verifyCMSSignatureWithSPKI(pub any, rawSPKI []byte, sigAlg pkix.AlgorithmIdentifier, digestHash crypto.Hash, digest, msg, sig []byte) error {
 	oid := sigAlg.Algorithm
 	switch {
 	case oid.Equal(oidRSA),
 		oid.Equal(oidSHA1WithRSA), oid.Equal(oidSHA256WithRSA),
-		oid.Equal(oidSHA384WithRSA), oid.Equal(oidSHA512WithRSA):
+		oid.Equal(oidSHA384WithRSA), oid.Equal(oidSHA512WithRSA),
+		oid.Equal(oidSHA3_256WithRSA), oid.Equal(oidSHA3_384WithRSA),
+		oid.Equal(oidSHA3_512WithRSA):
 		rsaPub, ok := pub.(*rsa.PublicKey)
 		if !ok {
 			return errors.New("gopdf: signature algorithm is RSA but certificate key is not RSA")
 		}
 		if expected := sigAlgHash(oid); expected != 0 && expected != digestHash {
 			return errors.New("gopdf: signature algorithm hash does not match digest algorithm")
+		}
+		if isSHA3Hash(digestHash) {
+			if err := verifyRSAPKCS1v15SHA3(rsaPub, digestHash, digest, sig); err != nil {
+				return fmt.Errorf("gopdf: RSA SHA-3 signature verification failed: %w", err)
+			}
+			return nil
 		}
 		if err := rsa.VerifyPKCS1v15(rsaPub, digestHash, digest, sig); err != nil {
 			return fmt.Errorf("gopdf: RSA signature verification failed: %w", err)
@@ -667,18 +999,25 @@ func verifyCMSSignature(pub any, sigAlg pkix.AlgorithmIdentifier, digestHash cry
 
 	case oid.Equal(oidECDSA),
 		oid.Equal(oidECDSAWithSHA1), oid.Equal(oidECDSAWithSHA256),
-		oid.Equal(oidECDSAWithSHA384), oid.Equal(oidECDSAWithSHA512):
-		ecPub, ok := pub.(*ecdsa.PublicKey)
-		if !ok {
-			return errors.New("gopdf: signature algorithm is ECDSA but certificate key is not ECDSA")
-		}
+		oid.Equal(oidECDSAWithSHA384), oid.Equal(oidECDSAWithSHA512),
+		oid.Equal(oidECDSAWithSHA3_256), oid.Equal(oidECDSAWithSHA3_384),
+		oid.Equal(oidECDSAWithSHA3_512):
 		if expected := sigAlgHash(oid); expected != 0 && expected != digestHash {
 			return errors.New("gopdf: ECDSA signature algorithm hash does not match digest algorithm")
 		}
-		if !ecdsa.VerifyASN1(ecPub, digest, sig) {
-			return errors.New("gopdf: ECDSA signature verification failed")
+		if ecPub, ok := pub.(*ecdsa.PublicKey); ok {
+			if !ecdsa.VerifyASN1(ecPub, digest, sig) {
+				return errors.New("gopdf: ECDSA signature verification failed")
+			}
+			return nil
 		}
-		return nil
+		if isoPub, ok := parseISO32002PublicKey(rawSPKI); ok && isoPub.Curve != CurveEd448 {
+			if !isoPub.Verify(digest, sig) {
+				return errors.New("gopdf: ISO/TS 32002 ECDSA signature verification failed")
+			}
+			return nil
+		}
+		return errors.New("gopdf: signature algorithm is ECDSA but certificate key is not ECDSA")
 
 	case oid.Equal(oidEd25519):
 		edPub, ok := pub.(ed25519.PublicKey)
@@ -687,6 +1026,16 @@ func verifyCMSSignature(pub any, sigAlg pkix.AlgorithmIdentifier, digestHash cry
 		}
 		if !ed25519.Verify(edPub, msg, sig) {
 			return errors.New("gopdf: Ed25519 signature verification failed")
+		}
+		return nil
+
+	case oid.Equal(oidEd448):
+		isoPub, ok := parseISO32002PublicKey(rawSPKI)
+		if !ok || isoPub.Curve != CurveEd448 {
+			return errors.New("gopdf: signature algorithm is Ed448 but certificate key is not Ed448")
+		}
+		if !isoPub.Verify(msg, sig) {
+			return errors.New("gopdf: Ed448 signature verification failed")
 		}
 		return nil
 
@@ -705,9 +1054,45 @@ func sigAlgHash(oid asn1.ObjectIdentifier) crypto.Hash {
 		return crypto.SHA384
 	case oid.Equal(oidSHA512WithRSA), oid.Equal(oidECDSAWithSHA512):
 		return crypto.SHA512
+	case oid.Equal(oidSHA3_256WithRSA), oid.Equal(oidECDSAWithSHA3_256):
+		return crypto.SHA3_256
+	case oid.Equal(oidSHA3_384WithRSA), oid.Equal(oidECDSAWithSHA3_384):
+		return crypto.SHA3_384
+	case oid.Equal(oidSHA3_512WithRSA), oid.Equal(oidECDSAWithSHA3_512):
+		return crypto.SHA3_512
 	default:
 		return 0
 	}
+}
+
+// buildSHA3DigestInfo builds the RFC 8017 / RFC 8702 DigestInfo ASN.1 DER
+// structure for RSA PKCS#1 v1.5 signing/verification with SHA-3 (ISO/TS 32001).
+func buildSHA3DigestInfo(h crypto.Hash, digest []byte, withNull bool) ([]byte, error) {
+	oid, _ := hashOIDAndFunc(h)
+	alg := pkix.AlgorithmIdentifier{Algorithm: oid}
+	if withNull {
+		alg.Parameters = asn1.NullRawValue
+	}
+	return asn1.Marshal(struct {
+		Algorithm pkix.AlgorithmIdentifier
+		Digest    []byte
+	}{Algorithm: alg, Digest: digest})
+}
+
+func verifyRSAPKCS1v15SHA3(pub *rsa.PublicKey, h crypto.Hash, digest, sig []byte) error {
+	// Accept both RFC 8702 absent-parameters and explicit-NULL AlgorithmIdentifier.
+	diNoNull, err := buildSHA3DigestInfo(h, digest, false)
+	if err != nil {
+		return err
+	}
+	if err := rsa.VerifyPKCS1v15(pub, 0, diNoNull, sig); err == nil {
+		return nil
+	}
+	diNull, err := buildSHA3DigestInfo(h, digest, true)
+	if err != nil {
+		return err
+	}
+	return rsa.VerifyPKCS1v15(pub, 0, diNull, sig)
 }
 
 // signerCertificate pulls the signing certificate out of a CMS blob.
@@ -744,28 +1129,39 @@ func signerCertificate(blob []byte) *x509.Certificate {
 // --- CMS SignedData ---
 
 var (
-	oidSignedData      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
-	oidData            = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
-	oidContentType     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}
-	oidMessageDigest   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}
-	oidSigningTime     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}
-	oidSigningCertV2   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 2, 47}
-	oidSHA1            = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 26}
-	oidSHA256          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
-	oidSHA384          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 2}
-	oidSHA512          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
-	oidRSA             = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}
-	oidSHA1WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 5}
-	oidRSASSAPSS       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 10}
-	oidSHA256WithRSA   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
-	oidSHA384WithRSA   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 12}
-	oidSHA512WithRSA   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 13}
-	oidECDSA           = asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1}
-	oidECDSAWithSHA1   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 1}
-	oidECDSAWithSHA256 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
-	oidECDSAWithSHA384 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
-	oidECDSAWithSHA512 = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
-	oidEd25519         = asn1.ObjectIdentifier{1, 3, 101, 112}
+	oidSignedData        = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	oidData              = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
+	oidContentType       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}
+	oidMessageDigest     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}
+	oidSigningTime       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 5}
+	oidSigningCertV1     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 2, 12}
+	oidSigningCertV2     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 2, 47}
+	oidSHA1              = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 26}
+	oidSHA256            = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 1}
+	oidSHA384            = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 2}
+	oidSHA512            = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
+	oidSHA3_256          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 8}
+	oidSHA3_384          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 9}
+	oidSHA3_512          = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 10}
+	oidRSA               = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 1}
+	oidSHA1WithRSA       = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 5}
+	oidMGF1              = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
+	oidRSASSAPSS         = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 10}
+	oidSHA256WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
+	oidSHA384WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 12}
+	oidSHA512WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 13}
+	oidSHA3_256WithRSA   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 13}
+	oidSHA3_384WithRSA   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 14}
+	oidSHA3_512WithRSA   = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 15}
+	oidECDSA             = asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1}
+	oidECDSAWithSHA1     = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 1}
+	oidECDSAWithSHA256   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 2}
+	oidECDSAWithSHA384   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 3}
+	oidECDSAWithSHA512   = asn1.ObjectIdentifier{1, 2, 840, 10045, 4, 3, 4}
+	oidECDSAWithSHA3_256 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 9}
+	oidECDSAWithSHA3_384 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 10}
+	oidECDSAWithSHA3_512 = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 11}
+	oidEd25519           = asn1.ObjectIdentifier{1, 3, 101, 112}
 )
 
 type contentInfo struct {
@@ -929,6 +1325,17 @@ type SignOptions struct {
 	// PAdES sets /SubFilter to /ETSI.CAdES.detached instead of
 	// /adbe.pkcs7.detached.
 	PAdES bool
+	// UsePSS signs RSA signatures using RSASSA-PSS (RFC 8017 / RFC 4056)
+	// with MGF1 matching Hash and salt length equal to the hash length
+	// instead of PKCS#1 v1.5.
+	UsePSS bool
+	// Hash selects the digest algorithm for RSA and ECDSA signatures
+	// (crypto.SHA256, crypto.SHA384, or crypto.SHA512; zero defaults to SHA256).
+	// Ed25519 always uses SHA-512 per RFC 8419 §3.
+	Hash crypto.Hash
+	// Appearance, when non-nil, renders a visible signature box on a page
+	// (or inside an existing unsigned signature field matching FieldName).
+	Appearance *SignatureAppearance
 	// TimestampFunc, when non-nil, is called locally with the raw signature
 	// bytes to obtain a DER-encoded RFC 3161 TimeStampToken, which is
 	// embedded as an id-aa-timeStampToken unsigned attribute. gopdf never
@@ -945,8 +1352,75 @@ func (o SignOptions) signingTime() time.Time {
 	return o.When
 }
 
+func (o SignOptions) effectiveHash() crypto.Hash {
+	if o.Certificate != nil && o.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
+		return crypto.SHA512
+	}
+	switch o.Hash {
+	case crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_384, crypto.SHA3_512:
+		return o.Hash
+	default:
+		return crypto.SHA256
+	}
+}
+
+func hashOIDAndFunc(h crypto.Hash) (asn1.ObjectIdentifier, func([]byte) []byte) {
+	switch h {
+	case crypto.SHA384:
+		return oidSHA384, func(b []byte) []byte { s := sha512.Sum384(b); return s[:] }
+	case crypto.SHA512:
+		return oidSHA512, func(b []byte) []byte { s := sha512.Sum512(b); return s[:] }
+	case crypto.SHA3_256:
+		return oidSHA3_256, sumSHA3_256
+	case crypto.SHA3_384:
+		return oidSHA3_384, sumSHA3_384
+	case crypto.SHA3_512:
+		return oidSHA3_512, sumSHA3_512
+	default:
+		return oidSHA256, sha256Sum
+	}
+}
+
+func ecdsaSigOID(h crypto.Hash) asn1.ObjectIdentifier {
+	switch h {
+	case crypto.SHA384:
+		return oidECDSAWithSHA384
+	case crypto.SHA512:
+		return oidECDSAWithSHA512
+	case crypto.SHA3_256:
+		return oidECDSAWithSHA3_256
+	case crypto.SHA3_384:
+		return oidECDSAWithSHA3_384
+	case crypto.SHA3_512:
+		return oidECDSAWithSHA3_512
+	default:
+		return oidECDSAWithSHA256
+	}
+}
+
+func rsaSHA3SigOID(h crypto.Hash) asn1.ObjectIdentifier {
+	switch h {
+	case crypto.SHA3_256:
+		return oidSHA3_256WithRSA
+	case crypto.SHA3_384:
+		return oidSHA3_384WithRSA
+	case crypto.SHA3_512:
+		return oidSHA3_512WithRSA
+	default:
+		return oidRSA
+	}
+}
+
 // buildCMS produces the detached signature blob covering digest.
 func buildCMS(opts SignOptions, digest []byte) ([]byte, error) {
+	return buildCMSWithMAC(opts, digest, nil)
+}
+
+// buildCMSWithMAC produces the detached CMS SignedData signature blob covering
+// digest, optionally embedding an ISO/TS 32004:2024 AttachedToSig PDF MAC
+// AuthenticatedData token inside SignerInfo.UnsignedAttrs alongside any
+// RFC 3161 timestamp token.
+func buildCMSWithMAC(opts SignOptions, digest, pdfMacToken []byte) ([]byte, error) {
 	when := opts.When
 	if when.IsZero() {
 		when = time.Now()
@@ -956,26 +1430,83 @@ func buildCMS(opts SignOptions, digest []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	hAlg := opts.effectiveHash()
+	hOID, sumFn := hashOIDAndFunc(hAlg)
+
 	var (
 		signature []byte
 		digestAlg pkix.AlgorithmIdentifier
 		sigAlg    pkix.AlgorithmIdentifier
 	)
-	switch opts.Certificate.PublicKeyAlgorithm {
-	case x509.ECDSA:
-		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
-		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidECDSAWithSHA256}
-		signature, err = opts.Key.Sign(rand.Reader, sha256Sum(signedForm), crypto.SHA256)
-	case x509.Ed25519:
+	var isoCurve ISO32002Curve
+	if k, ok := opts.Key.(*ISO32002Key); ok {
+		isoCurve = k.Curve
+	} else if pub, ok := parseISO32002PublicKey(opts.Certificate.RawSubjectPublicKeyInfo); ok {
+		isoCurve = pub.Curve
+	}
+	switch {
+	case isoCurve == CurveEd448:
+		// RFC 8419 §3 / ISO/TS 32002: Ed448 in CMS uses SHAKE256 as digestAlgorithm
+		// and signs the DER-encoded SignedAttributes directly without pre-hashing.
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHAKE256}
+		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidEd448}
+		signature, err = opts.Key.Sign(rand.Reader, signedForm, crypto.Hash(0))
+	case opts.Certificate.PublicKeyAlgorithm == x509.ECDSA || isoCurve != 0:
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: hOID}
+		if !isSHA3Hash(hAlg) {
+			digestAlg.Parameters = asn1.NullRawValue
+		}
+		sigAlg = pkix.AlgorithmIdentifier{Algorithm: ecdsaSigOID(hAlg)}
+		signature, err = opts.Key.Sign(rand.Reader, sumFn(signedForm), hAlg)
+	case opts.Certificate.PublicKeyAlgorithm == x509.Ed25519:
 		// RFC 8419 §3: Ed25519 in CMS uses SHA-512 as digestAlgorithm and
 		// signs the DER-encoded SignedAttributes directly without pre-hashing.
 		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA512}
 		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidEd25519}
 		signature, err = opts.Key.Sign(rand.Reader, signedForm, crypto.Hash(0))
 	default:
-		digestAlg = pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
-		sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue}
-		signature, err = opts.Key.Sign(rand.Reader, sha256Sum(signedForm), crypto.SHA256)
+		digestAlg = pkix.AlgorithmIdentifier{Algorithm: hOID}
+		if !isSHA3Hash(hAlg) {
+			digestAlg.Parameters = asn1.NullRawValue
+		}
+		if opts.UsePSS {
+			hashAlg := digestAlg
+			mgfParam, mErr := asn1.Marshal(hashAlg)
+			if mErr != nil {
+				return nil, mErr
+			}
+			pssParams, mErr := asn1.Marshal(rsassaPSSParams{
+				HashAlgorithm: hashAlg,
+				MaskGenAlgorithm: pkix.AlgorithmIdentifier{
+					Algorithm:  oidMGF1,
+					Parameters: asn1.RawValue{FullBytes: mgfParam},
+				},
+				SaltLength:   hAlg.Size(),
+				TrailerField: 1,
+			})
+			if mErr != nil {
+				return nil, mErr
+			}
+			sigAlg = pkix.AlgorithmIdentifier{
+				Algorithm:  oidRSASSAPSS,
+				Parameters: asn1.RawValue{FullBytes: pssParams},
+			}
+			signature, err = opts.Key.Sign(rand.Reader, sumFn(signedForm), &rsa.PSSOptions{
+				SaltLength: rsa.PSSSaltLengthEqualsHash,
+				Hash:       hAlg,
+			})
+		} else if isSHA3Hash(hAlg) {
+			// ISO/TS 32001 / RFC 8702: PKCS#1 v1.5 RSA with SHA-3 DigestInfo.
+			sigAlg = pkix.AlgorithmIdentifier{Algorithm: rsaSHA3SigOID(hAlg)}
+			di, mErr := buildSHA3DigestInfo(hAlg, sumFn(signedForm), false)
+			if mErr != nil {
+				return nil, mErr
+			}
+			signature, err = opts.Key.Sign(rand.Reader, di, crypto.Hash(0))
+		} else {
+			sigAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue}
+			signature, err = opts.Key.Sign(rand.Reader, sumFn(signedForm), hAlg)
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: signing failed: %w", err)
@@ -1003,18 +1534,32 @@ func buildCMS(opts SignOptions, digest []byte) ([]byte, error) {
 		SignatureAlgorithm: sigAlg,
 		Signature:          signature,
 	}
+	var unsignedAttrs [][]byte
 	if opts.TimestampFunc != nil {
 		tsToken, err := opts.TimestampFunc(signature)
 		if err != nil {
 			return nil, fmt.Errorf("gopdf: timestamp callback failed: %w", err)
 		}
 		if len(tsToken) > 0 {
-			uaBytes, err := encodeUnsignedTimestampAttr(tsToken)
+			attrBytes, err := asn1.Marshal(attribute{
+				Type:   oidTimestampToken,
+				Values: asn1.RawValue{FullBytes: append(derHeader(0x31, len(tsToken)), tsToken...)},
+			})
 			if err != nil {
 				return nil, fmt.Errorf("gopdf: encode timestamp attribute: %w", err)
 			}
-			si.UnsignedAttrs = asn1.RawValue{FullBytes: uaBytes}
+			unsignedAttrs = append(unsignedAttrs, attrBytes)
 		}
+	}
+	if len(pdfMacToken) > 0 {
+		macAttr, err := encodeUnsignedPDFMacAttr(pdfMacToken)
+		if err != nil {
+			return nil, fmt.Errorf("gopdf: encode PDF MAC attribute: %w", err)
+		}
+		unsignedAttrs = append(unsignedAttrs, macAttr)
+	}
+	if len(unsignedAttrs) > 0 {
+		si.UnsignedAttrs = asn1.RawValue{FullBytes: derSet(0xA1, unsignedAttrs)}
 	}
 
 	sd := signedData{

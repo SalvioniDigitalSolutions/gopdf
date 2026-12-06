@@ -155,6 +155,34 @@ func (p *Page) SetHalftoneOrigin(x, y float64) {
 	})
 }
 
+// SetAlphaIsShape sets the /AIS (alpha source) ExtGState flag (ISO 32000-1
+// §11.6.4.4). When true, ca/CA values are interpreted as shape rather than
+// opacity during transparency compositing.
+func (p *Page) SetAlphaIsShape(ais bool) {
+	p.emitExtGState(alphaState{
+		fill:        p.state.fillAlphaVal(),
+		stroke:      p.state.strokeAlphaVal(),
+		blend:       p.state.blend,
+		blackPtComp: p.state.blackPtComp,
+		hasAIS:      true,
+		ais:         ais,
+	})
+}
+
+// SetTextKnockout sets the /TK (text knockout) ExtGState flag (ISO 32000-1
+// §9.3.8, §11.7.4.4). When true (the PDF default), overlapping glyphs within a
+// single text object knock out one another instead of compounding translucency.
+func (p *Page) SetTextKnockout(tk bool) {
+	p.emitExtGState(alphaState{
+		fill:        p.state.fillAlphaVal(),
+		stroke:      p.state.strokeAlphaVal(),
+		blend:       p.state.blend,
+		blackPtComp: p.state.blackPtComp,
+		hasTK:       true,
+		tk:          tk,
+	})
+}
+
 // SetHalftone writes a halftone dictionary or stream (Types 1, 5, 6, 10, 16)
 // and activates it via ExtGState /HT (ISO 32000-1 §10.5).
 func (p *Page) SetHalftone(ht Halftone) error {

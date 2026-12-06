@@ -25,6 +25,18 @@ type FieldOptions struct {
 	MaxLen int
 	// Multiline makes a text field accept line breaks.
 	Multiline bool
+	// Password masks text input (ISO 32000-1 Table 228 bit 14).
+	Password bool
+	// Comb divides a text field into MaxLen equal-width cells (Table 228 bit 25).
+	Comb bool
+	// MultiSelect permits multiple selections in a list box (Table 230 bit 22).
+	MultiSelect bool
+	// RichText sets /RV rich text string and the RichText flag (bit 26).
+	RichText string
+	// Caption sets /MK /CA normal caption text on buttons/widgets.
+	Caption string
+	// Action attaches an /A action dictionary to the widget (e.g. pushbutton).
+	Action *Action
 	// ReadOnly and Required set the corresponding field flags.
 	ReadOnly, Required bool
 	// Border is the colour of the field's outline. Set NoBorder to omit
@@ -39,6 +51,8 @@ type FieldOptions struct {
 	Selected bool
 	// AdditionalActions attaches optional passive /AA field trigger actions (§12.6.3).
 	AdditionalActions *FieldActions
+	// SignatureLock attaches a /Lock field-locking dictionary (Table 233) on signature fields.
+	SignatureLock *FieldMDP
 }
 
 func (o FieldOptions) font() *Font {
@@ -67,9 +81,13 @@ type acroField struct {
 	maxLen    int
 	options   []string
 	value     string
+	richText  string
+	caption   string
+	action    *Action
 	tooltip   string
 	aa        *FieldActions
 	seedValue *SignatureSeedValue
+	sigLock   *FieldMDP
 	widgets   []*acroWidget
 
 	num int // object number, assigned at write time
@@ -152,7 +170,142 @@ func (p *Page) AddTextField(name string, x, y, w, h float64, opts FieldOptions) 
 	if opts.Multiline {
 		flags |= 1 << 12
 	}
+	if opts.Password {
+		flags |= 1 << 13
+	}
+	if opts.Comb {
+		if opts.MaxLen <= 0 {
+			return fmt.Errorf("gopdf: comb text field %q requires MaxLen > 0", name)
+		}
+		flags |= 1 << 24
+	}
+	if opts.RichText != "" {
+		flags |= 1 << 25
+	}
 	return p.addTextLike(name, "Tx", x, y, w, h, opts, flags, nil)
+}
+
+// AddListBox adds a scrollable list box (/FT /Ch without Combo flag,
+// ISO 32000-1 §12.7.4.4). Set opts.MultiSelect for multi-selection.
+func (p *Page) AddListBox(name string, x, y, w, h float64, options []string, opts FieldOptions) error {
+	if name == "" {
+		return fmt.Errorf("gopdf: a list box needs a name")
+	}
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("gopdf: list box %q has an empty rectangle", name)
+	}
+	if len(options) == 0 {
+		return fmt.Errorf("gopdf: list box %q needs at least one option", name)
+	}
+	flags := fieldFlags(opts)
+	if opts.MultiSelect {
+		flags |= 1 << 21
+	}
+	font := opts.font()
+	fontIdx := p.doc.addFont(font)
+	size := opts.FontSize
+	if size <= 0 {
+		size = 10
+	}
+	da := fmt.Sprintf("/F%d %s Tf %s rg", fontIdx+1, fl(size), opts.Color.components())
+	var b strings.Builder
+	b.WriteString("q\n")
+	fieldFrame(&b, w, h, opts)
+	fmt.Fprintf(&b, "1 1 %s %s re W n\n", fl(maxF(1, w-2)), fl(maxF(1, h-2)))
+	b.WriteString("BT\n")
+	fmt.Fprintf(&b, "/F%d %s Tf\n%s rg\n", fontIdx+1, fl(size), opts.Color.components())
+	yPos := h - size - 2
+	for _, opt := range options {
+		if yPos < 1 {
+			break
+		}
+		fmt.Fprintf(&b, "1 0 0 1 3 %s Tm (%s) Tj\n", fl(yPos), escapeString(winAnsiEncode(opt)))
+		yPos -= size * 1.25
+	}
+	b.WriteString("ET\nQ")
+	field := &acroField{
+		name: name, ftype: "Ch", da: da, flags: flags,
+		options: options, value: opts.Value, tooltip: opts.Tooltip,
+		aa: opts.AdditionalActions, action: opts.Action, caption: opts.Caption,
+	}
+	field.widgets = []*acroWidget{{
+		page:   p,
+		rect:   p.pdfRect(x, y, w, h),
+		fonts:  []int{fontIdx},
+		states: map[string][]byte{"": []byte(b.String())},
+		order:  []string{""},
+		apNums: map[string]int{},
+	}}
+	return p.doc.addField(field)
+}
+
+// AddPushButton adds an interactive pushbutton form field (/FT /Btn with
+// Pushbutton flag 1<<16, ISO 32000-1 §12.7.4.2.2) displaying label and
+// triggering optional action.
+func (p *Page) AddPushButton(name string, x, y, w, h float64, label string, action *Action, opts FieldOptions) error {
+	if name == "" {
+		return fmt.Errorf("gopdf: a pushbutton needs a name")
+	}
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("gopdf: pushbutton %q has an empty rectangle", name)
+	}
+	font := opts.font()
+	fontIdx := p.doc.addFont(font)
+	size := opts.FontSize
+	if size <= 0 {
+		size = h * 0.52
+		if size > 12 {
+			size = 12
+		}
+		if size < 6 {
+			size = 6
+		}
+	}
+	bg := Gray(230)
+	if opts.Background == nil {
+		opts.Background = &bg
+	}
+	var b strings.Builder
+	b.WriteString("q\n")
+	fieldFrame(&b, w, h, opts)
+	if label != "" {
+		tw := font.TextWidth(label, size)
+		tx := maxF(2, (w-tw)/2)
+		ty := (h - size*0.72) / 2
+		fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n(%s) Tj\nET\n",
+			fontIdx+1, fl(size), opts.Color.components(), fl(tx), fl(ty),
+			escapeString(winAnsiEncode(label)))
+	}
+	b.WriteString("Q")
+	if action == nil {
+		action = opts.Action
+	}
+	caption := label
+	if caption == "" {
+		caption = opts.Caption
+	}
+	field := &acroField{
+		name: name, ftype: "Btn", flags: fieldFlags(opts) | (1 << 16),
+		da:      fmt.Sprintf("/F%d %s Tf %s rg", fontIdx+1, fl(size), opts.Color.components()),
+		tooltip: opts.Tooltip, caption: caption, action: action,
+		aa: opts.AdditionalActions,
+	}
+	field.widgets = []*acroWidget{{
+		page:   p,
+		rect:   p.pdfRect(x, y, w, h),
+		fonts:  []int{fontIdx},
+		states: map[string][]byte{"": []byte(b.String())},
+		order:  []string{""},
+		apNums: map[string]int{},
+	}}
+	return p.doc.addField(field)
+}
+
+// SetCalculationOrder sets /AcroForm /CO to the ordered list of form field
+// names whose /AA /C calculation actions should run in sequence (ISO 32000-1
+// §12.7.2, Table 218).
+func (d *Document) SetCalculationOrder(fieldNames ...string) {
+	d.calcOrder = append([]string(nil), fieldNames...)
 }
 
 // AddChoiceField adds a drop-down list of the given options.
@@ -196,16 +349,43 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 	}
 	da := fmt.Sprintf("/F%d %s Tf %s rg", fontIdx+1, fl(size), opts.Color.components())
 
+	val := opts.Value
+	if val == "" && opts.RichText != "" {
+		_, val = parseRichTextXHTML(opts.RichText, size, opts.Color)
+	}
 	field := &acroField{
 		name: name, ftype: ftype, da: da, flags: flags,
-		maxLen: opts.MaxLen, options: options, value: opts.Value,
+		maxLen: opts.MaxLen, options: options, value: val,
+		richText: opts.RichText, caption: opts.Caption, action: opts.Action,
 		tooltip: opts.Tooltip, aa: opts.AdditionalActions,
 	}
-	ap := textFieldAppearance(w, h, size, fontIdx, font, opts)
+	widgetFonts := []int{fontIdx}
+	var ap []byte
+	if opts.RichText != "" && !opts.Password {
+		var b strings.Builder
+		b.WriteString("/Tx BMC\nq\n")
+		fieldFrame(&b, w, h, opts)
+		fmt.Fprintf(&b, "1 1 %s %s re W n\n", fl(w-2), fl(h-2))
+		lines, _ := parseRichTextXHTML(opts.RichText, size, opts.Color)
+		seenFont := map[int]bool{fontIdx: true}
+		renderRichTextRuns(&b, lines, w, h, int(opts.Align), func(bold, italic bool) (string, *Font) {
+			f, _ := richTextStandardFont(bold, italic)
+			idx := p.doc.addFont(f)
+			if !seenFont[idx] {
+				seenFont[idx] = true
+				widgetFonts = append(widgetFonts, idx)
+			}
+			return fmt.Sprintf("F%d", idx+1), f
+		})
+		b.WriteString("Q\nEMC")
+		ap = []byte(b.String())
+	} else {
+		ap = textFieldAppearance(w, h, size, fontIdx, font, opts)
+	}
 	field.widgets = []*acroWidget{{
 		page:   p,
 		rect:   p.pdfRect(x, y, w, h),
-		fonts:  []int{fontIdx},
+		fonts:  widgetFonts,
 		states: map[string][]byte{"": ap},
 		order:  []string{""},
 		apNums: map[string]int{},

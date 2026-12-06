@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // JPEG 2000 (ISO/IEC 15444-1), which a PDF carries under JPXDecode.
@@ -61,7 +62,44 @@ type jpxCoding struct {
 	cbw, cbh   int // code-block size, as exponents
 	style      int
 	reversible bool
+	atkIndex   int   // ISO/IEC 15444-2 ATK kernel index (0 = standard 9/7 or 5/3)
 	ppx, ppy   []int // precinct size per resolution, as exponents
+}
+
+// ISO/IEC 15444-2 (JPEG 2000 Part 2) codestream extension structures.
+type jpxATKStep struct {
+	even   bool
+	alpha  float64
+	eps    int // reversible bit-shift exponent
+	beta   int // reversible rounding offset
+	coeffs []float64
+}
+
+type jpxATK struct {
+	index      int
+	reversible bool
+	gain       float64
+	steps      []jpxATKStep
+}
+
+type jpxMCTArray struct {
+	index   int
+	kind    int // 1=decorrelation matrix, 2=offset array
+	vals    []float64
+	intVals []int32
+}
+
+type jpxMCCStage struct {
+	inputs     []int
+	outputs    []int
+	reversible bool
+	decorIdx   int
+	offsetIdx  int
+}
+
+type jpxMCC struct {
+	index  int
+	stages []jpxMCCStage
 }
 
 // jpxQuant is the quantization of one component of one tile.
@@ -81,6 +119,12 @@ type jpxParams struct {
 	qcd               []jpxQuant
 	roi               []int // per component, how far a region of interest is shifted up
 	poc               []jpxProgression
+	// ISO/IEC 15444-2 Part 2 extension tables.
+	dfs       map[int][]byte
+	atk       map[int]*jpxATK
+	mctArrays map[int]*jpxMCTArray
+	mcc       map[int]*jpxMCC
+	mco       []int
 }
 
 // jpxProgression is one stretch of a tile's packets: an order, and the
@@ -100,6 +144,9 @@ func (p jpxParams) clone() jpxParams {
 	out.qcd = append([]jpxQuant(nil), p.qcd...)
 	out.roi = append([]int(nil), p.roi...)
 	out.poc = append([]jpxProgression(nil), p.poc...)
+	if len(p.mco) > 0 {
+		out.mco = append([]int(nil), p.mco...)
+	}
 	return out
 }
 
@@ -169,7 +216,7 @@ func jpxCodestream(data []byte, img *jpxImage) ([]byte, error) {
 	var cs []byte
 	err := jpxBoxes(data, func(kind string, body []byte) error {
 		switch kind {
-		case "jp2h":
+		case "jp2h", "jpch", "jplh":
 			return jpxBoxes(body, func(kind string, b []byte) error {
 				jpxHeaderBox(kind, b, img)
 				return nil
@@ -226,10 +273,11 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 	switch kind {
 	case "colr":
 		// First colour specification wins: meth 1 is enumerated CS,
-		// meth 2/3 carry an embedded ICC profile (ISO/IEC 15444-1 §I.5.3.3).
+		// meth 2/3/4 carry an embedded ICC profile (ISO/IEC 15444-1 §I.5.3.3
+		// and ISO/IEC 15444-2 §M.11.7.2).
 		if len(b) >= 7 && b[0] == 1 && img.enumCS == 0 && len(img.icc) == 0 {
 			img.enumCS = int(binary.BigEndian.Uint32(b[3:]))
-		} else if len(b) > 3 && (b[0] == 2 || b[0] == 3) && img.enumCS == 0 && len(img.icc) == 0 {
+		} else if len(b) > 3 && (b[0] == 2 || b[0] == 3 || b[0] == 4) && img.enumCS == 0 && len(img.icc) == 0 {
 			img.icc = append([]byte(nil), b[3:]...)
 		}
 	case "pclr":
@@ -290,21 +338,27 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 // --- the codestream's markers ---
 
 const (
-	jpxSOC = 0xFF4F
-	jpxSIZ = 0xFF51
-	jpxCOD = 0xFF52
-	jpxCOC = 0xFF53
-	jpxQCD = 0xFF5C
-	jpxQCC = 0xFF5D
-	jpxRGN = 0xFF5E
-	jpxPOC = 0xFF5F
-	jpxPPM = 0xFF60
-	jpxPPT = 0xFF61
-	jpxSOT = 0xFF90
-	jpxSOP = 0xFF91
-	jpxEPH = 0xFF92
-	jpxSOD = 0xFF93
-	jpxEOC = 0xFFD9
+	jpxSOC       = 0xFF4F
+	jpxMarkerCAP = 0xFF50 // ISO/IEC 15444-2 / Part 15 extended capabilities
+	jpxSIZ       = 0xFF51
+	jpxCOD       = 0xFF52
+	jpxCOC       = 0xFF53
+	jpxQCD       = 0xFF5C
+	jpxQCC       = 0xFF5D
+	jpxRGN       = 0xFF5E
+	jpxPOC       = 0xFF5F
+	jpxPPM       = 0xFF60
+	jpxPPT       = 0xFF61
+	jpxMarkerDFS = 0xFF72 // ISO/IEC 15444-2 downsampling factor styles
+	jpxMarkerMCT = 0xFF74 // ISO/IEC 15444-2 multiple component transformation array
+	jpxMarkerMCC = 0xFF75 // ISO/IEC 15444-2 multiple component collection
+	jpxMarkerMCO = 0xFF77 // ISO/IEC 15444-2 multiple component transform ordering
+	jpxMarkerATK = 0xFF79 // ISO/IEC 15444-2 arbitrary transformation kernel
+	jpxSOT       = 0xFF90
+	jpxSOP       = 0xFF91
+	jpxEPH       = 0xFF92
+	jpxSOD       = 0xFF93
+	jpxEOC       = 0xFFD9
 )
 
 // parse reads the main header and gathers each tile's parts.
@@ -560,6 +614,18 @@ func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) err
 				return errJPX
 			}
 			p.roi[c] = int(rest[1])
+		case jpxMarkerCAP:
+			// ISO/IEC 15444-2 extended capability flags (accepted cleanly).
+		case jpxMarkerDFS:
+			jpxReadDFS(p, s.body)
+		case jpxMarkerATK:
+			jpxReadATK(p, s.body)
+		case jpxMarkerMCT:
+			jpxReadMCT(p, s.body)
+		case jpxMarkerMCC:
+			jpxReadMCC(p, s.body)
+		case jpxMarkerMCO:
+			jpxReadMCO(p, s.body)
 		}
 	}
 	if poc != nil {
@@ -680,7 +746,10 @@ func jpxReadCoding(b []byte, precincts bool) (jpxCoding, error) {
 	c.cbw, c.cbh = int(b[1]&0xF)+2, int(b[2]&0xF)+2
 	c.style = int(b[3])
 	c.reversible = b[4] == 1
-	if c.levels > 32 || c.cbw > 10 || c.cbh > 10 || c.cbw+c.cbh > 12 || b[4] > 1 {
+	if b[4] >= 2 {
+		c.atkIndex = int(b[4])
+	}
+	if c.levels > 32 || c.cbw > 10 || c.cbh > 10 || c.cbw+c.cbh > 12 {
 		return c, errJPX
 	}
 	c.ppx = make([]int, c.levels+1)
@@ -746,4 +815,269 @@ func jpxFloorLog2(n int) int {
 		l++
 	}
 	return l
+}
+
+// --- ISO/IEC 15444-2 (JPEG 2000 Part 2) Marker Segment Parsers ---
+
+// jpxReadDFS parses a Part 2 DFS (Downsampling Factor Styles, 0xFF72) segment.
+func jpxReadDFS(p *jpxParams, b []byte) {
+	if len(b) < 3 {
+		return
+	}
+	idx := int(binary.BigEndian.Uint16(b[0:2]))
+	ids := int(b[2])
+	if ids <= 0 || ids > 32 {
+		return
+	}
+	// Each decomposition level uses 2 bits in packed bytes (4 levels per byte).
+	need := (ids + 3) / 4
+	if len(b) < 3+need {
+		return
+	}
+	styles := make([]byte, ids)
+	for i := 0; i < ids; i++ {
+		styles[i] = (b[3+i/4] >> uint(6-2*(i%4))) & 0x03
+	}
+	if p.dfs == nil {
+		p.dfs = make(map[int][]byte)
+	}
+	p.dfs[idx] = styles
+}
+
+// jpxReadATK parses a Part 2 ATK (Arbitrary Transformation Kernel, 0xFF79) segment.
+func jpxReadATK(p *jpxParams, b []byte) {
+	if len(b) < 5 {
+		return
+	}
+	satk := binary.BigEndian.Uint16(b[0:2])
+	idx := int(satk & 0xFF)
+	coeffType := int((satk >> 8) & 0x07) // 0=int8, 1=int16, 2=float32, 3=float64
+	wt := (satk >> 12) & 1               // 0=irreversible, 1=reversible
+	off := 2
+	readVal := func() (float64, bool) {
+		switch coeffType {
+		case 0:
+			if off+1 > len(b) {
+				return 0, false
+			}
+			v := float64(int8(b[off]))
+			off++
+			return v, true
+		case 1:
+			if off+2 > len(b) {
+				return 0, false
+			}
+			v := float64(int16(binary.BigEndian.Uint16(b[off:])))
+			off += 2
+			return v, true
+		case 2:
+			if off+4 > len(b) {
+				return 0, false
+			}
+			v := float64(math.Float32frombits(binary.BigEndian.Uint32(b[off:])))
+			off += 4
+			return v, true
+		case 3:
+			if off+8 > len(b) {
+				return 0, false
+			}
+			v := math.Float64frombits(binary.BigEndian.Uint64(b[off:]))
+			off += 8
+			return v, true
+		}
+		return 0, false
+	}
+	atk := &jpxATK{index: idx, reversible: wt == 1, gain: 1}
+	if wt == 0 {
+		g, ok := readVal()
+		if !ok || g == 0 {
+			return
+		}
+		atk.gain = g
+	}
+	if off >= len(b) {
+		return
+	}
+	nSteps := int(b[off])
+	off++
+	even := (satk>>11)&1 == 0
+	for s := 0; s < nSteps && off < len(b); s++ {
+		st := jpxATKStep{even: even}
+		even = !even
+		if wt == 1 {
+			if off+2 > len(b) {
+				break
+			}
+			st.eps = int(b[off])
+			st.beta = int(int16(binary.BigEndian.Uint16(b[off+1:])))
+			off += 3
+		}
+		if off >= len(b) {
+			break
+		}
+		lc := int(b[off])
+		off++
+		if lc <= 0 || lc > 16 {
+			break
+		}
+		st.coeffs = make([]float64, lc)
+		for k := 0; k < lc; k++ {
+			v, ok := readVal()
+			if !ok {
+				return
+			}
+			st.coeffs[k] = v
+		}
+		if lc > 0 {
+			st.alpha = st.coeffs[0]
+		}
+		atk.steps = append(atk.steps, st)
+	}
+	if p.atk == nil {
+		p.atk = make(map[int]*jpxATK)
+	}
+	p.atk[idx] = atk
+}
+
+// jpxReadMCT parses a Part 2 MCT (Multiple Component Transformation, 0xFF74)
+// decorrelation matrix or offset array segment.
+func jpxReadMCT(p *jpxParams, b []byte) {
+	if len(b) < 6 {
+		return
+	}
+	// Zmct (2 bytes), Imct (2 bytes): bits 0..7=index, 8..9=array type (1=decorr, 2=offset), 10..11=elem type
+	imct := binary.BigEndian.Uint16(b[2:4])
+	idx := int(imct & 0xFF)
+	kind := int((imct >> 8) & 0x03)
+	elemType := int((imct >> 10) & 0x03) // 0=int16, 1=int32, 2=float32, 3=float64
+	// Skip Ymct (2 bytes).
+	off := 6
+	arr := &jpxMCTArray{index: idx, kind: kind}
+	switch elemType {
+	case 0:
+		for ; off+2 <= len(b); off += 2 {
+			v := int32(int16(binary.BigEndian.Uint16(b[off:])))
+			arr.intVals = append(arr.intVals, v)
+			arr.vals = append(arr.vals, float64(v))
+		}
+	case 1:
+		for ; off+4 <= len(b); off += 4 {
+			v := int32(binary.BigEndian.Uint32(b[off:]))
+			arr.intVals = append(arr.intVals, v)
+			arr.vals = append(arr.vals, float64(v))
+		}
+	case 2:
+		for ; off+4 <= len(b); off += 4 {
+			v := float64(math.Float32frombits(binary.BigEndian.Uint32(b[off:])))
+			arr.vals = append(arr.vals, v)
+		}
+	case 3:
+		for ; off+8 <= len(b); off += 8 {
+			v := math.Float64frombits(binary.BigEndian.Uint64(b[off:]))
+			arr.vals = append(arr.vals, v)
+		}
+	}
+	if len(arr.vals) == 0 {
+		return
+	}
+	if p.mctArrays == nil {
+		p.mctArrays = make(map[int]*jpxMCTArray)
+	}
+	// Key uniquely by (kind<<8 | idx) so decorrelation matrix & offset array with same index don't collide.
+	p.mctArrays[(kind<<8)|idx] = arr
+}
+
+// jpxReadMCC parses a Part 2 MCC (Multiple Component Collection, 0xFF75) segment.
+func jpxReadMCC(p *jpxParams, b []byte) {
+	if len(b) < 7 {
+		return
+	}
+	// Zmcc (2), Imcc (1), Ymcc (2), Qmcc (2)
+	idx := int(b[2])
+	nColls := int(binary.BigEndian.Uint16(b[5:7]))
+	off := 7
+	mcc := &jpxMCC{index: idx}
+	for c := 0; c < nColls && off < len(b); c++ {
+		if off+1 > len(b) {
+			break
+		}
+		x := b[off]
+		off++
+		rev := (x & 0x02) != 0
+		if off+2 > len(b) {
+			break
+		}
+		nm := binary.BigEndian.Uint16(b[off:])
+		off += 2
+		inWide := (nm & 0x8000) != 0
+		nIn := int(nm & 0x7FFF)
+		inStep := 1
+		if inWide {
+			inStep = 2
+		}
+		if off+nIn*inStep+2 > len(b) {
+			break
+		}
+		ins := make([]int, nIn)
+		for i := 0; i < nIn; i++ {
+			if inWide {
+				ins[i] = int(binary.BigEndian.Uint16(b[off:]))
+			} else {
+				ins[i] = int(b[off])
+			}
+			off += inStep
+		}
+		mm := binary.BigEndian.Uint16(b[off:])
+		off += 2
+		outWide := (mm & 0x8000) != 0
+		nOut := int(mm & 0x7FFF)
+		outStep := 1
+		if outWide {
+			outStep = 2
+		}
+		if off+nOut*outStep+3 > len(b) {
+			break
+		}
+		outs := make([]int, nOut)
+		for i := 0; i < nOut; i++ {
+			if outWide {
+				outs[i] = int(binary.BigEndian.Uint16(b[off:]))
+			} else {
+				outs[i] = int(b[off])
+			}
+			off += outStep
+		}
+		// Tmcc (3 bytes for array-based transform): byte 0 = decorIdx, byte 1 = offsetIdx, byte 2 = flags
+		decorIdx := int(b[off])
+		offsetIdx := int(b[off+1])
+		off += 3
+		mcc.stages = append(mcc.stages, jpxMCCStage{
+			inputs:     ins,
+			outputs:    outs,
+			reversible: rev,
+			decorIdx:   decorIdx,
+			offsetIdx:  offsetIdx,
+		})
+	}
+	if len(mcc.stages) > 0 {
+		if p.mcc == nil {
+			p.mcc = make(map[int]*jpxMCC)
+		}
+		p.mcc[idx] = mcc
+	}
+}
+
+// jpxReadMCO parses a Part 2 MCO (Multiple Component Transform Ordering, 0xFF77) segment.
+func jpxReadMCO(p *jpxParams, b []byte) {
+	if len(b) < 1 {
+		return
+	}
+	n := int(b[0])
+	if len(b) < 1+n {
+		return
+	}
+	p.mco = make([]int, n)
+	for i := 0; i < n; i++ {
+		p.mco[i] = int(b[1+i])
+	}
 }

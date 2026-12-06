@@ -122,7 +122,7 @@ func parseCFFDict(data []byte) ([]cffDictEntry, error) {
 	for i := 0; i < len(data); {
 		b := data[i]
 		switch {
-		case b <= 21: // an operator ends the current entry
+		case b <= 24: // an operator ends the current entry (0..21 CFF1; 22..24 CFF2)
 			op := int(b)
 			size := 1
 			if b == 12 {

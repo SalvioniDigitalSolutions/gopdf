@@ -56,6 +56,9 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 			rs.fontNums[i].descriptor = alloc()
 			rs.fontNums[i].fontFile = alloc()
 			rs.fontNums[i].toUnicode = alloc()
+			if f.customCMap != "" {
+				rs.fontNums[i].cmapStream = alloc()
+			}
 		} else if f.type3 != nil {
 			rs.fontNums[i].charProcs = make([]int, len(f.type3.order))
 			for j := range f.type3.order {
@@ -277,6 +280,12 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 			}
 			ow.str(" >>")
 		}
+		if a.hasAIS {
+			ow.printf(" /AIS %v", a.ais)
+		}
+		if a.hasTK {
+			ow.printf(" /TK %v", a.tk)
+		}
 		ow.str(" >>\n")
 		endObj()
 	}
@@ -339,9 +348,13 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, pat := range d.patterns {
 		beginObj(rs.patternNums[i])
+		paintType := 1
+		if pat.uncolored {
+			paintType = 2
+		}
 		var extra strings.Builder
-		fmt.Fprintf(&extra, "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 %s %s] /XStep %s /YStep %s /Resources << %s >> ",
-			fl(pat.w), fl(pat.h), fl(pat.w), fl(pat.h), rs.subResourceDict(-1))
+		fmt.Fprintf(&extra, "/Type /Pattern /PatternType 1 /PaintType %d /TilingType 1 /BBox [0 0 %s %s] /XStep %s /YStep %s /Resources << %s >> ",
+			paintType, fl(pat.w), fl(pat.h), fl(pat.w), fl(pat.h), rs.subResourceDict(-1))
 		if err := ow.writeStream(extra.String(), pat.content, d.Compress); err != nil {
 			return err
 		}

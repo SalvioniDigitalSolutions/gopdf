@@ -20,12 +20,30 @@ package gopdf
 // them: a name in the resources leads to a group object, and it is the
 // object that is on or off.
 func hiddenLayers(r *Reader) map[int]bool {
+	return hiddenLayersFor(r, "", "")
+}
+
+// hiddenLayersFor computes the set of hidden OCG object numbers under the named
+// optional-content configuration (or /D when configName is empty) and applies
+// any matching /AS usage application event ("View", "Print", "Export") per
+// ISO 32000-1 §8.11.4.3–4.
+func hiddenLayersFor(r *Reader, configName, event string) map[int]bool {
 	props, ok := r.resolve(r.Catalog()["OCProperties"]).(Dict)
 	if !ok {
 		return nil
 	}
-	cfg, ok := r.resolve(props["D"]).(Dict)
-	if !ok {
+	cfg, _ := r.resolve(props["D"]).(Dict)
+	if configName != "" {
+		for _, entry := range arrayOf(r, props["Configs"]) {
+			if cd, ok := r.resolve(entry).(Dict); ok {
+				if nm, ok := r.resolve(cd["Name"]).(String); ok && decodeTextString(nm) == configName {
+					cfg = cd
+					break
+				}
+			}
+		}
+	}
+	if cfg == nil {
 		return nil
 	}
 	off := make(map[int]bool)
@@ -45,13 +63,72 @@ func hiddenLayers(r *Reader) map[int]bool {
 				delete(off, ref.Num)
 			}
 		}
-		return off
-	}
-	for _, e := range arrayOf(r, cfg["OFF"]) {
-		if ref, ok := e.(Ref); ok {
-			off[ref.Num] = true
+	} else {
+		for _, e := range arrayOf(r, cfg["OFF"]) {
+			if ref, ok := e.(Ref); ok {
+				off[ref.Num] = true
+			}
 		}
 	}
+
+	// ISO 32000-1 §8.11.4.4: apply /AS usage application dictionaries matching event.
+	if event != "" {
+		applyUsage := func(ref Ref, cats []string) {
+			d, ok := r.resolve(ref).(Dict)
+			if !ok {
+				return
+			}
+			u := parseLayerUsage(r, d["Usage"])
+			if u == nil {
+				return
+			}
+			for _, cat := range cats {
+				var state string
+				switch cat {
+				case "View":
+					state = u.ViewState
+				case "Print":
+					state = u.PrintState
+				case "Export":
+					state = u.ExportState
+				}
+				if state == "OFF" {
+					off[ref.Num] = true
+				} else if state == "ON" {
+					delete(off, ref.Num)
+				}
+			}
+		}
+		for _, entry := range arrayOf(r, cfg["AS"]) {
+			ad, ok := r.resolve(entry).(Dict)
+			if !ok {
+				continue
+			}
+			ev, _ := r.resolve(ad["Event"]).(Name)
+			if string(ev) != event {
+				continue
+			}
+			var cats []string
+			for _, c := range arrayOf(r, ad["Category"]) {
+				if nm, ok := r.resolve(c).(Name); ok {
+					cats = append(cats, string(nm))
+				}
+			}
+			if len(cats) == 0 {
+				continue
+			}
+			targets := arrayOf(r, ad["OCGs"])
+			if len(targets) == 0 {
+				targets = arrayOf(r, props["OCGs"])
+			}
+			for _, t := range targets {
+				if ref, ok := t.(Ref); ok {
+					applyUsage(ref, cats)
+				}
+			}
+		}
+	}
+
 	if len(off) == 0 {
 		return nil
 	}

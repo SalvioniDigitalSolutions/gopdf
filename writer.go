@@ -29,8 +29,11 @@ type offsetWriter struct {
 
 	// Encryption state: when crypt is non-nil, strings and stream data
 	// are encrypted with a key derived from the object being written.
-	crypt *stdCrypt
-	obj   int
+	// skipStrEncrypt suppresses per-string encryption while capturing
+	// non-stream objects destined for an encrypted /ObjStm (ISO 32000-1 §7.5.7).
+	crypt          *stdCrypt
+	skipStrEncrypt bool
+	obj            int
 	// utf8Strings encodes non-ASCII text strings with a PDF 2.0 UTF-8 BOM.
 	utf8Strings bool
 }
@@ -55,16 +58,17 @@ func (ow *offsetWriter) encryptBytes(data []byte, method cryptMethod) []byte {
 // the document is protected. Plain ASCII is written as a literal string
 // for readability; anything else becomes UTF-16BE, matching pdfTextString.
 func (ow *offsetWriter) pdfString(s string) {
+	enc := ow.crypt != nil && !ow.skipStrEncrypt
 	if ow.utf8Strings && !isASCII(s) {
 		raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...)
-		if ow.crypt == nil {
+		if !enc {
 			ow.printf("<%X>", raw)
 			return
 		}
 		ow.pdfBytes(raw)
 		return
 	}
-	if ow.crypt == nil {
+	if !enc {
 		ow.str(pdfTextString(s))
 		return
 	}
@@ -73,6 +77,10 @@ func (ow *offsetWriter) pdfString(s string) {
 
 // pdfBytes writes raw bytes as a (possibly encrypted) hex string.
 func (ow *offsetWriter) pdfBytes(b []byte) {
+	if ow.skipStrEncrypt {
+		ow.printf("<%X>", b)
+		return
+	}
 	ow.printf("<%X>", ow.encryptBytes(b, ow.strMethod()))
 }
 

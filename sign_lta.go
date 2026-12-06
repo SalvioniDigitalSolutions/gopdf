@@ -82,6 +82,132 @@ func parseFieldMDP(r *Reader, ref Dict) *FieldMDP {
 	return out
 }
 
+func (m *FieldMDP) toSigFieldLockDict() Dict {
+	d := Dict{
+		"Type":   Name("SigFieldLock"),
+		"Action": Name(m.Action),
+	}
+	if m.Action != "All" && len(m.Fields) > 0 {
+		arr := make(Array, len(m.Fields))
+		for i, f := range m.Fields {
+			arr[i] = String(textStringBytes(f))
+		}
+		d["Fields"] = arr
+	}
+	return d
+}
+
+func parseSigFieldLock(r *Reader, v any) *FieldMDP {
+	d, ok := r.resolve(v).(Dict)
+	if !ok {
+		return nil
+	}
+	act, ok := r.resolve(d["Action"]).(Name)
+	if !ok || act == "" {
+		return nil
+	}
+	out := &FieldMDP{Action: string(act)}
+	if arr, ok := r.resolve(d["Fields"]).(Array); ok {
+		for _, e := range arr {
+			if s, ok := r.resolve(e).(String); ok {
+				out.Fields = append(out.Fields, decodeTextString(s))
+			}
+		}
+	}
+	return out
+}
+
+// SignatureAppearance configures a visible signature box rendered on a page
+// when signing (ISO 32000-1 §12.7.4.5).
+type SignatureAppearance struct {
+	// Page is the 0-based page index where the signature box is drawn.
+	Page int
+	// Rect is [x, y, w, h] in top-left page points. When signing an existing
+	// unsigned signature field with non-empty Rect and Rect is zero, the
+	// existing field's rectangle is reused.
+	Rect [4]float64
+	// Lines overrides the default label lines ("Digitally signed by ...",
+	// "Reason: ...", "Location: ...", "Date: ...").
+	Lines []string
+	// BorderColor sets the frame stroke colour (defaults to gray).
+	BorderColor *Color
+	// Background fills the signature box when non-nil.
+	Background *Color
+	// TextColor sets the text colour (defaults to Black).
+	TextColor Color
+	// FontSize sets the text size in points (0 auto-fits to the box height).
+	FontSize float64
+}
+
+func (u *Updater) addSignatureAppearance(w, h float64, opts SignOptions) Ref {
+	app := opts.Appearance
+	lines := app.Lines
+	if len(lines) == 0 {
+		who := opts.Name
+		if who == "" && opts.Certificate != nil {
+			who = opts.Certificate.Subject.CommonName
+		}
+		if who == "" {
+			who = "Signed"
+		}
+		lines = append(lines, "Digitally signed by "+who)
+		if opts.Reason != "" {
+			lines = append(lines, "Reason: "+opts.Reason)
+		}
+		if opts.Location != "" {
+			lines = append(lines, "Location: "+opts.Location)
+		}
+		lines = append(lines, "Date: "+opts.signingTime().UTC().Format("2006-01-02 15:04:05 UTC"))
+	}
+	fontSize := app.FontSize
+	if fontSize <= 0 {
+		fontSize = (h - 8) / (float64(len(lines)) * 1.35)
+		if fontSize > 11 {
+			fontSize = 11
+		}
+		if fontSize < 5 {
+			fontSize = 5
+		}
+	}
+	var content strings.Builder
+	content.WriteString("q\n")
+	if app.Background != nil {
+		fmt.Fprintf(&content, "%s rg 0 0 %s %s re f\n", app.Background.components(), fl(w), fl(h))
+	}
+	border := Gray(100)
+	if app.BorderColor != nil {
+		border = *app.BorderColor
+	}
+	fmt.Fprintf(&content, "%s RG 1 w 0.5 0.5 %s %s re S\n", border.components(), fl(w-1), fl(h-1))
+	fmt.Fprintf(&content, "2 2 %s %s re W n\n", fl(maxF(1, w-4)), fl(maxF(1, h-4)))
+	content.WriteString("BT\n")
+	fmt.Fprintf(&content, "/F1 %s Tf\n%s rg\n", fl(fontSize), app.TextColor.components())
+	leading := fontSize * 1.25
+	y := h - 4 - fontSize
+	for _, ln := range lines {
+		fmt.Fprintf(&content, "1 0 0 1 5 %s Tm (%s) Tj\n", fl(y), escapeString(winAnsiEncode(ln)))
+		y -= leading
+	}
+	content.WriteString("ET\nQ")
+
+	fontRef := Ref{Num: u.add(Dict{
+		"Type":     Name("Font"),
+		"Subtype":  Name("Type1"),
+		"BaseFont": Name("Helvetica"),
+		"Encoding": Name("WinAnsiEncoding"),
+	})}
+	stm := &rawStream{
+		dict: Dict{
+			"Type":      Name("XObject"),
+			"Subtype":   Name("Form"),
+			"BBox":      Array{float64(0), float64(0), w, h},
+			"Resources": Dict{"Font": Dict{"F1": fontRef}},
+		},
+		data: []byte(content.String()),
+	}
+	return Ref{Num: u.add(stm)}
+}
+
 // DocumentTimestampOptions configures Updater.AddDocumentTimestamp for a
 // PAdES-LTA standalone document timestamp (ISO 32000-2 §12.8.5, /Type
 // /DocTimeStamp, /SubFilter /ETSI.RFC3161).
@@ -347,6 +473,9 @@ func (p *Page) AddSignatureField(name string, x, y, w, h float64, opts FieldOpti
 	if w < 0 || h < 0 {
 		return fmt.Errorf("gopdf: signature field %q has negative dimensions", name)
 	}
+	if err := validateFieldMDP(opts.SignatureLock); err != nil {
+		return err
+	}
 	var ap []byte
 	if w > 0 && h > 0 {
 		var b strings.Builder
@@ -364,6 +493,7 @@ func (p *Page) AddSignatureField(name string, x, y, w, h float64, opts FieldOpti
 		tooltip:   opts.Tooltip,
 		aa:        opts.AdditionalActions,
 		seedValue: seed,
+		sigLock:   opts.SignatureLock,
 	}
 	field.widgets = []*acroWidget{{
 		page:   p,

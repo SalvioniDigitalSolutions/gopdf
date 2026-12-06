@@ -33,6 +33,15 @@ type FormField struct {
 	Options []string
 	// ReadOnly and Required mirror the field's flags.
 	ReadOnly, Required bool
+	// Multiline, Password, Comb, and MultiSelect mirror /Ff bit flags
+	// (ISO 32000-1 Tables 228 & 230).
+	Multiline, Password, Comb, MultiSelect bool
+	// RichText holds the field's /RV rich text string (Table 222), if any.
+	RichText string
+	// Caption holds the widget's /MK /CA normal caption (Table 189), if any.
+	Caption string
+	// Action holds the widget's /A action dictionary, if any.
+	Action *Action
 	// MaxLen is a text field's character limit, or 0 when unlimited.
 	MaxLen int
 	// Page is the 0-based index of the page the field appears on, or -1
@@ -46,6 +55,8 @@ type FormField struct {
 	// SeedValue holds the optional /SV seed value dictionary (§12.7.4.5) on a
 	// signature field.
 	SeedValue *SignatureSeedValue
+	// Lock holds the optional /Lock dictionary (Table 233) on a signature field.
+	Lock *FieldMDP
 }
 
 // widget pairs a field with one of its on-page annotations.
@@ -70,6 +81,38 @@ func (r *Reader) HasForm() bool {
 	acro, _ := r.resolve(root["AcroForm"]).(Dict)
 	fields, _ := r.resolve(acro["Fields"]).(Array)
 	return len(fields) > 0
+}
+
+// CalculationOrder returns the fully-qualified names of form fields listed in
+// /AcroForm /CO in calculation order (ISO 32000-1 §12.7.2, Table 218).
+func (r *Reader) CalculationOrder() []string {
+	root, _ := r.resolve(r.trailer["Root"]).(Dict)
+	acro, _ := r.resolve(root["AcroForm"]).(Dict)
+	co, _ := r.resolve(acro["CO"]).(Array)
+	if len(co) == 0 {
+		return nil
+	}
+	byRef := make(map[Ref]string)
+	for _, w := range r.formWidgets() {
+		if ref, ok := w.fieldNode.(Ref); ok {
+			byRef[ref] = w.field.Name
+		}
+	}
+	var out []string
+	for _, item := range co {
+		if ref, ok := item.(Ref); ok {
+			if name, found := byRef[ref]; found {
+				out = append(out, name)
+				continue
+			}
+		}
+		if d, ok := r.resolve(item).(Dict); ok {
+			if t, ok := r.resolve(d["T"]).(String); ok {
+				out = append(out, decodeTextString(t))
+			}
+		}
+	}
+	return out
 }
 
 // FormFields lists the document's interactive form fields, in a stable
@@ -191,18 +234,34 @@ func (r *Reader) formWidgets() []*widget {
 		}
 
 		field := &FormField{
-			Name:     name,
-			Type:     inh.ftype,
-			ReadOnly: inh.flags&1 != 0,
-			Required: inh.flags&2 != 0,
-			Page:     -1,
+			Name:        name,
+			Type:        inh.ftype,
+			ReadOnly:    inh.flags&1 != 0,
+			Required:    inh.flags&2 != 0,
+			Multiline:   inh.flags&(1<<12) != 0,
+			Password:    inh.flags&(1<<13) != 0,
+			MultiSelect: inh.flags&(1<<21) != 0,
+			Comb:        inh.flags&(1<<24) != 0,
+			Page:        -1,
 		}
 		if ml, ok := toInt(r.resolve(d["MaxLen"])); ok {
 			field.MaxLen = ml
 		}
+		if rv, ok := r.resolve(d["RV"]).(String); ok {
+			field.RichText = decodeTextString(rv)
+		}
+		if mk, ok := r.resolve(d["MK"]).(Dict); ok {
+			if ca, ok := r.resolve(mk["CA"]).(String); ok {
+				field.Caption = decodeTextString(ca)
+			}
+		}
+		if act := parseAction(r, d["A"]); act != nil {
+			field.Action = act
+		}
 		field.AdditionalActions = parseFieldActions(r, d["AA"])
 		if inh.ftype == FieldSignature {
 			field.SeedValue = parseSignatureSeedValue(r, d["SV"])
+			field.Lock = parseSigFieldLock(r, d["Lock"])
 		}
 		field.Value = formValueString(inh.value)
 		field.Options = formOptions(r, d)

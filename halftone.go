@@ -31,6 +31,8 @@ type Halftone struct {
 	Thresholds []byte
 	// Colorants holds per-colorant halftones (including "Default") for Type 5.
 	Colorants map[string]*Halftone
+	// spotFunc holds a parsed custom PDF Function spot function for Type 1.
+	spotFunc pdfFunction
 }
 
 // PageHalftones returns any halftone dictionaries declared in the ExtGState
@@ -119,6 +121,7 @@ func parseHalftone(r *Reader, v any, depth int) *Halftone {
 			ht.SpotFunction = string(sf)
 		case Dict, *rawStream:
 			ht.SpotFunction = "Function"
+			ht.spotFunc = loadFunction(r, sf)
 		}
 	case 5:
 		ht.Colorants = make(map[string]*Halftone)

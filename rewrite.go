@@ -207,8 +207,9 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 // lower than the source claimed.
 func (rw *rewriter) version() string {
 	v := "1.7"
-	if len(rw.r.data) >= 8 {
-		if got := string(rw.r.data[5:8]); got >= "1.0" && got <= "2.9" {
+	hdr := rw.r.headBytes(16)
+	if len(hdr) >= 8 {
+		if got := string(hdr[5:8]); got >= "1.0" && got <= "2.9" {
 			v = got
 		}
 	}

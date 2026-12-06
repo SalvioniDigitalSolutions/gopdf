@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 )
 
 // A decoded JPEG 2000 picture as a PDF image.
@@ -63,12 +64,22 @@ func (im ImageRef) fromJPX(j *jpxImage) (image.Image, error) {
 	}
 
 	// Opacity carried in the file itself counts only where the image
-	// says to use it.
+	// says to use it (ISO 32000-1 §8.9.6.4: 1 = straight alpha, 2 = pre-multiplied).
 	if j.alpha >= 0 && j.alpha < n && im.stream != nil {
 		if v, _ := toInt(im.r.resolve(im.stream.dict["SMaskInData"])); v > 0 {
 			if rgba, ok := out.(*image.NRGBA); ok {
 				for i := 0; i < w*h; i++ {
-					rgba.Pix[i*4+3] = at8(j.alpha, i)
+					a := at8(j.alpha, i)
+					rgba.Pix[i*4+3] = a
+					if v == 2 && a > 0 && a < 255 {
+						// Un-premultiply colour channels from white matte.
+						af := float64(a) / 255.0
+						for c := 0; c < 3; c++ {
+							cp := float64(rgba.Pix[i*4+c]) / 255.0
+							orig := (cp - (1.0 - af)) / af
+							rgba.Pix[i*4+c] = clampByte(orig * 255.0)
+						}
+					}
 				}
 			}
 		}
@@ -129,6 +140,16 @@ func (j *jpxImage) own(at8 func(c, i int) uint8) image.Image {
 				uint8((255 - int(at8(0, i))) * k / 255),
 				uint8((255 - int(at8(1, i))) * k / 255),
 				uint8((255 - int(at8(2, i))) * k / 255), 255}
+		case colours >= 3 && j.enumCS == 11:
+			// CMY (ISO/IEC 15444-2 EnumCS 11).
+			px = color.NRGBA{255 - at8(0, i), 255 - at8(1, i), 255 - at8(2, i), 255}
+		case colours >= 3 && j.enumCS == 14:
+			// CIELab (ISO/IEC 15444-2 EnumCS 14, default D50 scaling).
+			L := float64(at8(0, i)) * (100.0 / 255.0)
+			a := float64(at8(1, i)) - 128.0
+			b := float64(at8(2, i)) - 128.0
+			rgb := xyzD50ToSRGB(labToXYZ(L, a, b, whiteD50))
+			px = color.NRGBA{clampByte(rgb[0] * 255), clampByte(rgb[1] * 255), clampByte(rgb[2] * 255), 255}
 		case colours >= 3 && j.enumCS == 18:
 			// sYCC: luma and two colour differences about the middle.
 			y, cb, cr := float64(at8(0, i)), float64(at8(1, i))-128, float64(at8(2, i))-128
@@ -136,6 +157,18 @@ func (j *jpxImage) own(at8 func(c, i int) uint8) image.Image {
 				clampByte(y + 1.402*cr),
 				clampByte(y - 0.344136*cb - 0.714136*cr),
 				clampByte(y + 1.772*cb), 255}
+		case colours >= 3 && j.enumCS == 21:
+			// ROMM-RGB / ProPhoto RGB (ISO/IEC 15444-2 EnumCS 21) -> D50 XYZ -> sRGB.
+			r := mathPow18(float64(at8(0, i)) / 255.0)
+			g := mathPow18(float64(at8(1, i)) / 255.0)
+			b := mathPow18(float64(at8(2, i)) / 255.0)
+			xyz := [3]float64{
+				0.7976749*r + 0.1351917*g + 0.0313534*b,
+				0.2880402*r + 0.7118741*g + 0.0000857*b,
+				0.0000000*r + 0.0000000*g + 0.8252100*b,
+			}
+			rgb := xyzD50ToSRGB(xyz)
+			px = color.NRGBA{clampByte(rgb[0] * 255), clampByte(rgb[1] * 255), clampByte(rgb[2] * 255), 255}
 		case colours >= 3:
 			px = color.NRGBA{at8(0, i), at8(1, i), at8(2, i), 255}
 		default:
@@ -145,6 +178,16 @@ func (j *jpxImage) own(at8 func(c, i int) uint8) image.Image {
 		out.SetNRGBA(i%w, i/w, px)
 	}
 	return out
+}
+
+func mathPow18(v float64) float64 {
+	if v <= 0 {
+		return 0
+	}
+	if v < 1.0/512.0*16.0 {
+		return v / 16.0
+	}
+	return math.Pow(v, 1.8)
 }
 
 func clampByte(v float64) uint8 {

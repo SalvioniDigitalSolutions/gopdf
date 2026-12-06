@@ -147,7 +147,7 @@ func combineMasks(clip, mask *clipMask) *clipMask {
 // The alternative is to paint the area in whatever colour was set last,
 // which for a light hatch over white can be solid black.
 func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
-	evenOdd bool, res Dict, name Name) bool {
+	evenOdd bool, res Dict, name Name, patRGB [3]float64) bool {
 	patterns, ok := rn.r.resolve(res["Pattern"]).(Dict)
 	if !ok {
 		return false
@@ -211,6 +211,16 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	sub.clip = clip
 	sub.baseClip = clip
 	sub.fillAlpha, sub.strokeAlpha = gs.fillAlpha, gs.strokeAlpha
+	paintType, _ := toInt(rn.r.resolve(stm.dict["PaintType"]))
+	uncolored := paintType == 2
+	if uncolored {
+		sub.fill = patRGB
+		sub.stroke = patRGB
+	}
+	prevIgnore := rn.ignoreColor
+	if uncolored {
+		rn.ignoreColor = true
+	}
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
@@ -219,6 +229,7 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 			rn.run(content, stm.dict["Resources"], cell, st, rn.maskDepth+1)
 		}
 	}
+	rn.ignoreColor = prevIgnore
 	return true
 }
 

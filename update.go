@@ -493,6 +493,22 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 		n, err := w.Write(signed)
 		return int64(n), err
 	}
+	if salt, alg, ok := u.r.macSaltAndAlg(); ok {
+		var buf bytes.Buffer
+		if _, err := u.writeAll(&buf); err != nil {
+			return 0, err
+		}
+		if len(u.changed) == 0 && u.info == nil {
+			n, err := w.Write(buf.Bytes())
+			return int64(n), err
+		}
+		patched, err := patchPDFMAC(buf.Bytes(), u.r.crypt.key, salt, alg)
+		if err != nil {
+			return 0, err
+		}
+		n, err := w.Write(patched)
+		return int64(n), err
+	}
 	return u.writeAll(w)
 }
 
@@ -514,6 +530,11 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	}
 	if u.docTimestamp != nil && u.sigValueNum == 0 {
 		if err := u.prepareDocumentTimestamp(); err != nil {
+			return 0, err
+		}
+	}
+	if u.r.src != nil && u.r.data == nil {
+		if _, err := u.r.materialize(); err != nil {
 			return 0, err
 		}
 	}
@@ -571,7 +592,18 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 			data := v.data
 			dict := cloneDict(v.dict)
 			delete(dict, "Length")
-			data = ow.encryptBytes(data, ow.stmMethod())
+			method := ow.stmMethod()
+			if ow.crypt != nil {
+				switch dict["Type"] {
+				case Name("EmbeddedFile"):
+					method = ow.crypt.eff
+				case Name("Metadata"):
+					if !ow.crypt.encryptMetadata {
+						method = cryptNone
+					}
+				}
+			}
+			data = ow.encryptBytes(data, method)
 			ow.str("<<")
 			for _, k := range sortedKeys(dict) {
 				ow.str(" ")
@@ -671,6 +703,13 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 		ow.str(" /Encrypt ")
 		writeValue(ow, enc, ctx)
 	}
+	if _, _, needMAC := u.r.macSaltAndAlg(); needMAC {
+		if u.signing != nil {
+			ow.str(formatAttachedToSigAuthCode())
+		} else if u.docTimestamp == nil {
+			ow.str(formatAuthCodePlaceholder())
+		}
+	}
 	ow.printf(" /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", u.r.startXref, xrefOffset)
 	return ow.err
 }
@@ -733,6 +772,13 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 	if enc := u.r.trailer["Encrypt"]; enc != nil {
 		ow.str(" /Encrypt ")
 		writeValue(ow, enc, ctx)
+	}
+	if _, _, needMAC := u.r.macSaltAndAlg(); needMAC {
+		if u.signing != nil {
+			ow.str(formatAttachedToSigAuthCode())
+		} else if u.docTimestamp == nil {
+			ow.str(formatAuthCodePlaceholder())
+		}
 	}
 	// A cross-reference stream is never encrypted.
 	ow.printf(" /Prev %d %s/Length %d >>\nstream\n", u.r.startXref, filter, len(payload))

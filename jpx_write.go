@@ -6,22 +6,58 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"math/bits"
 )
 
-// Pure-Go lossless JPEG 2000 Part 1 (ISO/IEC 15444-1) encoder for PDF
-// /Filter /JPXDecode (ISO 32000-1 §7.4.9).
+// Pure-Go JPEG 2000 Part 1 (ISO/IEC 15444-1) lossless (5/3 reversible + RCT)
+// and lossy (9/7 irreversible + ICT + scalar dead-zone quantization) encoder
+// for PDF /Filter /JPXDecode (ISO 32000-1 §7.4.9).
 //
-// Produces a standard JP2 box container (jP, ftyp, jp2h [ihdr + colr], jp2c)
-// wrapping a single-tile, 0-level reversible (5/3 lossless) J2K codestream
-// with 64x64 Tier-1 MQ arithmetic coded code-blocks and Tier-2 tag-tree packet
-// headers. Every pixel round-trips bit-for-bit identically through gopdf,
-// OpenJPEG, and Poppler.
+// Produces a standard JP2 box container (jP, ftyp, jp2h [ihdr, colr, optional
+// cdef], jp2c) wrapping a multi-level single-tile J2K codestream with 64x64
+// Tier-1 MQ arithmetic coded code-blocks and Tier-2 tag-tree packet headers.
 
-// EncodeJPEG2000 encodes m losslessly as a JPEG 2000 Part 1 (.jp2) file.
+// JPEG2000Options configures JPEG 2000 encoding via EncodeJPEG2000WithOptions.
+type JPEG2000Options struct {
+	// Lossy selects the 9/7 irreversible wavelet with dead-zone scalar
+	// quantization instead of the 5/3 lossless reversible wavelet.
+	Lossy bool
+	// Quality controls lossy compression quality in (0, 100] (default 80).
+	// Higher values produce sharper output and larger streams.
+	Quality float64
+	// Levels sets the number of DWT decomposition levels (0..5). Negative or
+	// zero auto-selects based on image dimensions (up to 3 for images >= 16x16).
+	// Set DisableDWT to force 0 levels explicitly.
+	Levels int
+	// DisableDWT forces 0 wavelet decomposition levels.
+	DisableDWT bool
+	// ICCProfile optionally embeds an ICC colour profile in the JP2 colr box
+	// (METH=2) instead of an enumerated colourspace.
+	ICCProfile []byte
+	// EmbedAlpha encodes the alpha channel as a 4th (or 2nd for grayscale)
+	// component inside the JP2 codestream with a cdef opacity box, compatible
+	// with PDF /SMaskInData 1.
+	EmbedAlpha bool
+}
+
+// EncodeJPEG2000 encodes m losslessly as a JPEG 2000 Part 1 (.jp2) file using
+// multi-level 5/3 reversible wavelet decomposition and RCT for RGB images.
 // *image.Gray is encoded as 1-component 8-bit greyscale (EnumCS=17); all other
 // image types are encoded as 3-component 8-bit sRGB (EnumCS=16).
 func EncodeJPEG2000(m image.Image) ([]byte, error) {
+	return EncodeJPEG2000WithOptions(m, JPEG2000Options{})
+}
+
+// EncodeJPEG2000Lossy encodes m as a lossy JPEG 2000 Part 1 (.jp2) file using
+// multi-level 9/7 irreversible wavelet decomposition, ICT colour decorrelation,
+// and dead-zone scalar quantization. quality is in (0, 100] (default 80).
+func EncodeJPEG2000Lossy(m image.Image, quality float64) ([]byte, error) {
+	return EncodeJPEG2000WithOptions(m, JPEG2000Options{Lossy: true, Quality: quality})
+}
+
+// EncodeJPEG2000WithOptions encodes m as a JP2 file according to opts.
+func EncodeJPEG2000WithOptions(m image.Image, opts JPEG2000Options) ([]byte, error) {
 	if m == nil {
 		return nil, fmt.Errorf("gopdf: nil image")
 	}
@@ -34,8 +70,32 @@ func EncodeJPEG2000(m image.Image) ([]byte, error) {
 		return nil, fmt.Errorf("gopdf: JPEG 2000 dimensions %dx%d exceed maximum %d", w, h, jpxMaxDim)
 	}
 
+	levels := opts.Levels
+	if opts.DisableDWT {
+		levels = 0
+	} else if levels <= 0 {
+		minDim := min(w, h)
+		switch {
+		case minDim >= 64:
+			levels = 3
+		case minDim >= 16:
+			levels = 2
+		case minDim >= 4:
+			levels = 1
+		default:
+			levels = 0
+		}
+	}
+	if levels > 5 {
+		levels = 5
+	}
+	for levels > 0 && (w < (1<<uint(levels)) || h < (1<<uint(levels))) {
+		levels--
+	}
+
 	var planes [][]int32
 	enumCS := uint32(16) // sRGB
+	alphaChan := -1
 	if gray, ok := m.(*image.Gray); ok {
 		enumCS = 17 // greyscale
 		p := make([]int32, w*h)
@@ -51,6 +111,11 @@ func EncodeJPEG2000(m image.Image) ([]byte, error) {
 		rPlane := make([]int32, w*h)
 		gPlane := make([]int32, w*h)
 		bPlane := make([]int32, w*h)
+		var aPlane []int32
+		if opts.EmbedAlpha {
+			aPlane = make([]int32, w*h)
+			alphaChan = 3
+		}
 		for y := 0; y < h; y++ {
 			off := y * w
 			for x := 0; x < w; x++ {
@@ -58,20 +123,48 @@ func EncodeJPEG2000(m image.Image) ([]byte, error) {
 				rPlane[off+x] = int32(c.R) - 128
 				gPlane[off+x] = int32(c.G) - 128
 				bPlane[off+x] = int32(c.B) - 128
+				if aPlane != nil {
+					aPlane[off+x] = int32(c.A) - 128
+				}
 			}
 		}
 		planes = [][]int32{rPlane, gPlane, bPlane}
+		if aPlane != nil {
+			planes = append(planes, aPlane)
+		}
 	}
 
-	cs := encodeJP2Codestream(w, h, planes)
-	return wrapJP2Boxes(w, h, len(planes), enumCS, cs), nil
+	var cs []byte
+	if opts.Lossy {
+		q := opts.Quality
+		if q <= 0 {
+			q = 80
+		}
+		if q > 100 {
+			q = 100
+		}
+		cs = encodeJP2CodestreamLossy(w, h, planes, levels, q)
+	} else {
+		cs = encodeJP2CodestreamLossless(w, h, planes, levels)
+	}
+	return wrapJP2BoxesEx(w, h, len(planes), enumCS, opts.ICCProfile, alphaChan, cs), nil
 }
 
 // AddJPEG2000Image registers m compressed losslessly with JPEG 2000
 // (ISO 32000-1 §7.4.9, /Filter /JPXDecode). If m contains non-opaque pixels,
 // the alpha channel is preserved as a PDF /SMask.
 func (d *Document) AddJPEG2000Image(m image.Image) (*Image, error) {
-	jp2, err := EncodeJPEG2000(m)
+	return d.addJPEG2000ImageWithOpts(m, JPEG2000Options{})
+}
+
+// AddJPEG2000ImageLossy registers m compressed with lossy 9/7 JPEG 2000
+// (ISO 32000-1 §7.4.9, /Filter /JPXDecode). quality is in (0, 100] (default 80).
+func (d *Document) AddJPEG2000ImageLossy(m image.Image, quality float64) (*Image, error) {
+	return d.addJPEG2000ImageWithOpts(m, JPEG2000Options{Lossy: true, Quality: quality})
+}
+
+func (d *Document) addJPEG2000ImageWithOpts(m image.Image, opts JPEG2000Options) (*Image, error) {
+	jp2, err := EncodeJPEG2000WithOptions(m, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -110,13 +203,13 @@ func (d *Document) AddJPEG2000Image(m image.Image) (*Image, error) {
 
 // --- JP2 File Box Wrapping (ISO/IEC 15444-1 Annex I) ---
 
-func wrapJP2Boxes(w, h, nc int, enumCS uint32, codestream []byte) []byte {
+func wrapJP2BoxesEx(w, h, nc int, enumCS uint32, icc []byte, alphaChan int, codestream []byte) []byte {
 	var out bytes.Buffer
 	// 1. Signature box "jP  ".
 	out.Write([]byte{0x00, 0x00, 0x00, 0x0C, 'j', 'P', ' ', ' ', 0x0D, 0x0A, 0x87, 0x0A})
 	// 2. File Type box "ftyp" (brand="jp2 ", minVer=0, compat=["jp2 "]).
 	writeJP2Box(&out, "ftyp", []byte{'j', 'p', '2', ' ', 0, 0, 0, 0, 'j', 'p', '2', ' '})
-	// 3. JP2 Header superbox "jp2h" containing "ihdr" and "colr".
+	// 3. JP2 Header superbox "jp2h" containing "ihdr", "colr", and optional "cdef".
 	var jp2h bytes.Buffer
 	var ihdr [14]byte
 	binary.BigEndian.PutUint32(ihdr[0:4], uint32(h))
@@ -128,12 +221,40 @@ func wrapJP2Boxes(w, h, nc int, enumCS uint32, codestream []byte) []byte {
 	ihdr[13] = 0 // no intellectual property box
 	writeJP2Box(&jp2h, "ihdr", ihdr[:])
 
-	var colr [7]byte
-	colr[0] = 1 // METH = 1 (Enumerated Colourspace)
-	colr[1] = 0 // PREC
-	colr[2] = 0 // APPROX
-	binary.BigEndian.PutUint32(colr[3:7], enumCS)
-	writeJP2Box(&jp2h, "colr", colr[:])
+	if len(icc) > 0 {
+		colr := make([]byte, 3+len(icc))
+		colr[0] = 2 // METH = 2 (Restricted ICC profile)
+		colr[1] = 0
+		colr[2] = 0
+		copy(colr[3:], icc)
+		writeJP2Box(&jp2h, "colr", colr)
+	} else {
+		var colr [7]byte
+		colr[0] = 1 // METH = 1 (Enumerated Colourspace)
+		colr[1] = 0 // PREC
+		colr[2] = 0 // APPROX
+		binary.BigEndian.PutUint32(colr[3:7], enumCS)
+		writeJP2Box(&jp2h, "colr", colr[:])
+	}
+
+	if alphaChan >= 0 && alphaChan < nc {
+		var cdef bytes.Buffer
+		writeU16(&cdef, uint16(nc))
+		colourIdx := uint16(1)
+		for i := 0; i < nc; i++ {
+			writeU16(&cdef, uint16(i))
+			if i == alphaChan {
+				writeU16(&cdef, 1) // opacity
+				writeU16(&cdef, 0) // whole image
+			} else {
+				writeU16(&cdef, 0) // colour
+				writeU16(&cdef, colourIdx)
+				colourIdx++
+			}
+		}
+		writeJP2Box(&jp2h, "cdef", cdef.Bytes())
+	}
+
 	writeJP2Box(&out, "jp2h", jp2h.Bytes())
 
 	// 4. Contiguous Codestream box "jp2c".
@@ -149,24 +270,450 @@ func writeJP2Box(dst *bytes.Buffer, boxType string, body []byte) {
 	dst.Write(body)
 }
 
-// --- J2K Codestream Writer (ISO/IEC 15444-1 Annex A) ---
+// --- Forward 5/3 Reversible and 9/7 Irreversible DWT ---
 
-func encodeJP2Codestream(w, h int, planes [][]int32) []byte {
-	nc := len(planes)
-	const (
-		cbExp      = 6 // 64x64 code-blocks
-		cbSize     = 1 << cbExp
-		guardBits  = 2
-		expBits    = 8
-		bandNumBps = expBits + guardBits - 1 // 9 bit-planes available; max |v|=128 needs 8
-	)
+type jpxEncSubband struct {
+	orient int // 0 LL, 1 HL, 2 LH, 3 HH
+	w, h   int
+	ints   []int32
+	floats []float32
+}
 
-	var tileData bytes.Buffer
-	// Progression order 0 (LRCP), 1 layer, 1 resolution (0 DWT levels), 1 precinct/comp.
-	for ci := 0; ci < nc; ci++ {
-		writeJPXPacket(&tileData, w, h, cbSize, bandNumBps, planes[ci])
+// jpxForward53 runs levels of 2D forward 5/3 analysis (columns then rows — the
+// exact inverse of jpxInverse53's rows-then-columns synthesis) and returns
+// sub-bands ordered [LL_0, HL_1, LH_1, HH_1, ..., HL_L, LH_L, HH_L].
+func jpxForward53(plane []int32, w, h, levels int) []jpxEncSubband {
+	cur := append([]int32(nil), plane...)
+	curW, curH := w, h
+	details := make([][3]jpxEncSubband, levels)
+	var col []int32
+
+	for lv := levels - 1; lv >= 0; lv-- {
+		if cap(col) < curH {
+			col = make([]int32, curH)
+		}
+		cBuf := col[:curH]
+		for x := 0; x < curW; x++ {
+			for y := 0; y < curH; y++ {
+				cBuf[y] = cur[y*curW+x]
+			}
+			jpxAnal53(cBuf)
+			for y := 0; y < curH; y++ {
+				cur[y*curW+x] = cBuf[y]
+			}
+		}
+		for y := 0; y < curH; y++ {
+			jpxAnal53(cur[y*curW : (y+1)*curW])
+		}
+		llW, llH := (curW+1)/2, (curH+1)/2
+		hlW, hlH := curW/2, llH
+		lhW, lhH := llW, curH/2
+		hhW, hhH := curW/2, curH/2
+		ll := make([]int32, llW*llH)
+		hl := make([]int32, hlW*hlH)
+		lh := make([]int32, lhW*lhH)
+		hh := make([]int32, hhW*hhH)
+		for y := 0; y < curH; y++ {
+			row := cur[y*curW:]
+			hy := y >> 1
+			if y&1 == 0 {
+				for x := 0; x < curW; x++ {
+					if x&1 == 0 {
+						ll[hy*llW+(x>>1)] = row[x]
+					} else {
+						hl[hy*hlW+(x>>1)] = row[x]
+					}
+				}
+			} else {
+				for x := 0; x < curW; x++ {
+					if x&1 == 0 {
+						lh[hy*lhW+(x>>1)] = row[x]
+					} else {
+						hh[hy*hhW+(x>>1)] = row[x]
+					}
+				}
+			}
+		}
+		details[lv] = [3]jpxEncSubband{
+			{orient: 1, w: hlW, h: hlH, ints: hl},
+			{orient: 2, w: lhW, h: lhH, ints: lh},
+			{orient: 3, w: hhW, h: hhH, ints: hh},
+		}
+		cur, curW, curH = ll, llW, llH
 	}
 
+	bands := make([]jpxEncSubband, 0, 1+3*levels)
+	bands = append(bands, jpxEncSubband{orient: 0, w: curW, h: curH, ints: cur})
+	for lv := 0; lv < levels; lv++ {
+		bands = append(bands, details[lv][0], details[lv][1], details[lv][2])
+	}
+	return bands
+}
+
+func jpxAnal53(a []int32) {
+	n := len(a)
+	if n <= 1 {
+		return
+	}
+	at := func(i int) int32 { return a[jpxMirror(i, n)] }
+	for i := 1; i < n; i += 2 {
+		a[i] -= (at(i-1) + at(i+1)) >> 1
+	}
+	for i := 0; i < n; i += 2 {
+		a[i] += (at(i-1) + at(i+1) + 2) >> 2
+	}
+}
+
+func jpxForward97(plane []float32, w, h, levels int) []jpxEncSubband {
+	cur := append([]float32(nil), plane...)
+	curW, curH := w, h
+	details := make([][3]jpxEncSubband, levels)
+	var col []float32
+
+	for lv := levels - 1; lv >= 0; lv-- {
+		if cap(col) < curH {
+			col = make([]float32, curH)
+		}
+		cBuf := col[:curH]
+		for x := 0; x < curW; x++ {
+			for y := 0; y < curH; y++ {
+				cBuf[y] = cur[y*curW+x]
+			}
+			jpxAnal97(cBuf)
+			for y := 0; y < curH; y++ {
+				cur[y*curW+x] = cBuf[y]
+			}
+		}
+		for y := 0; y < curH; y++ {
+			jpxAnal97(cur[y*curW : (y+1)*curW])
+		}
+		llW, llH := (curW+1)/2, (curH+1)/2
+		hlW, hlH := curW/2, llH
+		lhW, lhH := llW, curH/2
+		hhW, hhH := curW/2, curH/2
+		ll := make([]float32, llW*llH)
+		hl := make([]float32, hlW*hlH)
+		lh := make([]float32, lhW*lhH)
+		hh := make([]float32, hhW*hhH)
+		for y := 0; y < curH; y++ {
+			row := cur[y*curW:]
+			hy := y >> 1
+			if y&1 == 0 {
+				for x := 0; x < curW; x++ {
+					if x&1 == 0 {
+						ll[hy*llW+(x>>1)] = row[x]
+					} else {
+						hl[hy*hlW+(x>>1)] = row[x]
+					}
+				}
+			} else {
+				for x := 0; x < curW; x++ {
+					if x&1 == 0 {
+						lh[hy*lhW+(x>>1)] = row[x]
+					} else {
+						hh[hy*hhW+(x>>1)] = row[x]
+					}
+				}
+			}
+		}
+		details[lv] = [3]jpxEncSubband{
+			{orient: 1, w: hlW, h: hlH, floats: hl},
+			{orient: 2, w: lhW, h: lhH, floats: lh},
+			{orient: 3, w: hhW, h: hhH, floats: hh},
+		}
+		cur, curW, curH = ll, llW, llH
+	}
+
+	bands := make([]jpxEncSubband, 0, 1+3*levels)
+	bands = append(bands, jpxEncSubband{orient: 0, w: curW, h: curH, floats: cur})
+	for lv := 0; lv < levels; lv++ {
+		bands = append(bands, details[lv][0], details[lv][1], details[lv][2])
+	}
+	return bands
+}
+
+func jpxAnal97(a []float32) {
+	n := len(a)
+	if n <= 1 {
+		return
+	}
+	at := func(i int) float32 { return a[jpxMirror(i, n)] }
+	for _, step := range [4]struct {
+		even bool
+		c    float32
+	}{{false, jpxAlpha}, {true, jpxBeta}, {false, jpxGamma}, {true, jpxDelta}} {
+		start := 1
+		if step.even {
+			start = 0
+		}
+		for i := start; i < n; i += 2 {
+			a[i] += step.c * (at(i-1) + at(i+1))
+		}
+	}
+	for i := 0; i < n; i += 2 {
+		a[i] *= 1 / jpxK
+	}
+	for i := 1; i < n; i += 2 {
+		a[i] *= jpxK
+	}
+}
+
+// --- J2K Codestream Writers (ISO/IEC 15444-1 Annex A) ---
+
+func encodeJP2CodestreamLossless(w, h int, planes [][]int32, levels int) []byte {
+	nc := len(planes)
+	mct := 0
+	work := make([][]int32, nc)
+	for i := range planes {
+		work[i] = append([]int32(nil), planes[i]...)
+	}
+	if nc >= 3 {
+		mct = 1
+		// Forward Reversible Colour Transform (RCT, ISO/IEC 15444-1 Annex G.2).
+		r, g, b := work[0], work[1], work[2]
+		for i := range r {
+			rv, gv, bv := r[i], g[i], b[i]
+			r[i] = (rv + 2*gv + bv) >> 2 // Y
+			g[i] = bv - gv               // U (Cb)
+			b[i] = rv - gv               // V (Cr)
+		}
+	}
+
+	compBands := make([][]jpxEncSubband, nc)
+	numBands := 1 + 3*levels
+	maxMagPerBand := make([]uint32, numBands)
+	for ci := 0; ci < nc; ci++ {
+		compBands[ci] = jpxForward53(work[ci], w, h, levels)
+		for bi, sb := range compBands[ci] {
+			for _, v := range sb.ints {
+				if v < 0 {
+					v = -v
+				}
+				if u := uint32(v); u > maxMagPerBand[bi] {
+					maxMagPerBand[bi] = u
+				}
+			}
+		}
+	}
+
+	const (
+		cbExp     = 6 // 64x64 code-blocks
+		cbSize    = 1 << cbExp
+		guardBits = 2
+	)
+	exps := make([]int, numBands)
+	for bi := 0; bi < numBands; bi++ {
+		gain := 0
+		if bi > 0 {
+			o := (bi-1)%3 + 1
+			if o == 3 {
+				gain = 2
+			} else {
+				gain = 1
+			}
+		}
+		exp := 8 + gain + mct
+		need := bits.Len32(maxMagPerBand[bi]) - (guardBits - 1)
+		if need > exp {
+			exp = need
+		}
+		if exp > 31 {
+			exp = 31
+		}
+		exps[bi] = exp
+	}
+
+	var tileData bytes.Buffer
+	// LRCP: layer=0, r=0..levels, c=0..nc-1, precinct=0.
+	for r := 0; r <= levels; r++ {
+		for ci := 0; ci < nc; ci++ {
+			var resBands []jpxEncSubband
+			var bandBps []int
+			if r == 0 {
+				resBands = compBands[ci][:1]
+				bandBps = []int{exps[0] + guardBits - 1}
+			} else {
+				base := 1 + 3*(r-1)
+				resBands = compBands[ci][base : base+3]
+				bandBps = []int{
+					exps[base] + guardBits - 1,
+					exps[base+1] + guardBits - 1,
+					exps[base+2] + guardBits - 1,
+				}
+			}
+			writeJPXResPacket(&tileData, cbSize, resBands, bandBps)
+		}
+	}
+
+	// Build QCD (reversible no-quantization).
+	var qcd bytes.Buffer
+	writeU16(&qcd, uint16(jpxQCD))
+	writeU16(&qcd, uint16(3+numBands))
+	qcd.WriteByte(guardBits << 5)
+	for _, e := range exps {
+		qcd.WriteByte(byte(e << 3))
+	}
+
+	return assembleJP2Codestream(w, h, nc, mct, levels, cbExp, 1, qcd.Bytes(), tileData.Bytes())
+}
+
+func encodeJP2CodestreamLossy(w, h int, planes [][]int32, levels int, quality float64) []byte {
+	nc := len(planes)
+	mct := 0
+	fPlanes := make([][]float32, nc)
+	for ci := 0; ci < nc; ci++ {
+		fp := make([]float32, len(planes[ci]))
+		for i, v := range planes[ci] {
+			fp[i] = float32(v)
+		}
+		fPlanes[ci] = fp
+	}
+	if nc >= 3 {
+		mct = 1
+		// Forward Irreversible Colour Transform (ICT, ISO/IEC 15444-1 Annex G.3).
+		r, g, b := fPlanes[0], fPlanes[1], fPlanes[2]
+		for i := range r {
+			rv, gv, bv := r[i], g[i], b[i]
+			r[i] = 0.299*rv + 0.587*gv + 0.114*bv
+			g[i] = -0.16875*rv - 0.33126*gv + 0.5*bv
+			b[i] = 0.5*rv - 0.41869*gv - 0.08131*bv
+		}
+	}
+
+	compBands := make([][]jpxEncSubband, nc)
+	for ci := 0; ci < nc; ci++ {
+		compBands[ci] = jpxForward97(fPlanes[ci], w, h, levels)
+	}
+
+	// Base quantization step from quality in (0, 100]:
+	// quality=100 -> ~0.25, quality=80 -> ~1.5, quality=50 -> ~6.0, quality=10 -> ~24.
+	baseStep := 0.25 + math.Pow((100.0-quality)/100.0, 2.0)*28.0
+	numBands := 1 + 3*levels
+	exps := make([]int, numBands)
+	mants := make([]int, numBands)
+	steps := make([]float32, numBands)
+
+	for bi := 0; bi < numBands; bi++ {
+		orient := 0
+		resIdx := 0
+		if bi > 0 {
+			orient = (bi-1)%3 + 1
+			resIdx = (bi-1)/3 + 1
+		}
+		// Coarser quantization on higher-frequency detail sub-bands.
+		mult := 1.0
+		if orient == 1 || orient == 2 {
+			mult = 1.25 * math.Pow(1.2, float64(resIdx-1))
+		} else if orient == 3 {
+			mult = 1.6 * math.Pow(1.25, float64(resIdx-1))
+		}
+		exp, mant, actual := jpxEncodeQuantStep(baseStep*mult, 8, orient)
+		exps[bi], mants[bi], steps[bi] = exp, mant, float32(actual)
+	}
+
+	// Quantize all sub-bands and verify guardBits headroom.
+	guardBits := 2
+	for bi := 0; bi < numBands; bi++ {
+		invStep := float32(1.0) / steps[bi]
+		var maxMag uint32
+		for ci := 0; ci < nc; ci++ {
+			sb := &compBands[ci][bi]
+			q := make([]int32, len(sb.floats))
+			for i, fv := range sb.floats {
+				iv := int32(fv * invStep)
+				q[i] = iv
+				if iv < 0 {
+					iv = -iv
+				}
+				if u := uint32(iv); u > maxMag {
+					maxMag = u
+				}
+			}
+			sb.ints = q
+		}
+		needGuard := bits.Len32(maxMag) - exps[bi] + 1
+		if needGuard > guardBits {
+			guardBits = needGuard
+		}
+	}
+	if guardBits > 7 {
+		guardBits = 7
+	}
+
+	const (
+		cbExp  = 6 // 64x64 code-blocks
+		cbSize = 1 << cbExp
+	)
+	var tileData bytes.Buffer
+	for r := 0; r <= levels; r++ {
+		for ci := 0; ci < nc; ci++ {
+			var resBands []jpxEncSubband
+			var bandBps []int
+			if r == 0 {
+				resBands = compBands[ci][:1]
+				bandBps = []int{exps[0] + guardBits - 1}
+			} else {
+				base := 1 + 3*(r-1)
+				resBands = compBands[ci][base : base+3]
+				bandBps = []int{
+					exps[base] + guardBits - 1,
+					exps[base+1] + guardBits - 1,
+					exps[base+2] + guardBits - 1,
+				}
+			}
+			writeJPXResPacket(&tileData, cbSize, resBands, bandBps)
+		}
+	}
+
+	// Build QCD (expounded scalar quantization, style=2).
+	var qcd bytes.Buffer
+	writeU16(&qcd, uint16(jpxQCD))
+	writeU16(&qcd, uint16(3+2*numBands))
+	qcd.WriteByte(byte(guardBits<<5) | 2)
+	for bi := 0; bi < numBands; bi++ {
+		val := uint16(exps[bi]<<11) | uint16(mants[bi]&0x7FF)
+		writeU16(&qcd, val)
+	}
+
+	return assembleJP2Codestream(w, h, nc, mct, levels, cbExp, 0, qcd.Bytes(), tileData.Bytes())
+}
+
+func jpxEncodeQuantStep(step float64, depth, orient int) (exp, mant int, actual float64) {
+	if step < 1e-4 {
+		step = 1e-4
+	}
+	gain := 0
+	if orient == 1 || orient == 2 {
+		gain = 1
+	} else if orient == 3 {
+		gain = 2
+	}
+	e := int(math.Floor(math.Log2(step)))
+	exp = depth + gain - e
+	if exp < 0 {
+		exp = 0
+	}
+	if exp > 31 {
+		exp = 31
+	}
+	base := math.Exp2(float64(depth + gain - exp))
+	mant = int(math.Round((step/base - 1.0) * 2048.0))
+	if mant < 0 {
+		mant = 0
+	}
+	if mant >= 2048 {
+		if exp > 0 {
+			exp--
+			mant = 0
+		} else {
+			mant = 2047
+		}
+	}
+	actual = math.Exp2(float64(depth+gain-exp)) * (1.0 + float64(mant)/2048.0)
+	return exp, mant, actual
+}
+
+func assembleJP2Codestream(w, h, nc, mct, levels, cbExp, transform int, qcdBytes, tileData []byte) []byte {
 	var cs bytes.Buffer
 	// SOC
 	cs.Write([]byte{0xFF, 0x4F})
@@ -176,12 +723,12 @@ func encodeJP2Codestream(w, h int, planes [][]int32) []byte {
 	var siz bytes.Buffer
 	writeU16(&siz, uint16(jpxSIZ))
 	writeU16(&siz, uint16(sizLen))
-	writeU16(&siz, 0)         // Rsiz = 0 (Profile 0 / baseline)
+	writeU16(&siz, 0)         // Rsiz = 0
 	writeU32(&siz, uint32(w)) // Xsiz
 	writeU32(&siz, uint32(h)) // Ysiz
 	writeU32(&siz, 0)         // XOsiz
 	writeU32(&siz, 0)         // YOsiz
-	writeU32(&siz, uint32(w)) // XTsiz (single tile)
+	writeU32(&siz, uint32(w)) // XTsiz
 	writeU32(&siz, uint32(h)) // YTsiz
 	writeU32(&siz, 0)         // XTOsiz
 	writeU32(&siz, 0)         // YTOsiz
@@ -191,40 +738,34 @@ func encodeJP2Codestream(w, h int, planes [][]int32) []byte {
 	}
 	cs.Write(siz.Bytes())
 
-	// COD (Table A.12): 0 decomposition levels, 64x64 code-blocks, 5/3 reversible, LRCP, 1 layer, no MCT.
+	// COD (Table A.12)
 	cs.Write([]byte{
 		0xFF, 0x52, // COD
 		0x00, 0x0C, // Lcod = 12
-		0x00,       // Scod: default precincts (2^15), no SOP/EPH
+		0x00,       // Scod: default precincts, no SOP/EPH
 		0x00,       // Progression order = 0 (LRCP)
 		0x00, 0x01, // Number of layers = 1
-		0x00,      // MCT = 0 (no multiple component transform)
-		0x00,      // Number of decomposition levels = 0
-		cbExp - 2, // Code-block width exponent offset (6-2 = 4 -> 64)
-		cbExp - 2, // Code-block height exponent offset (6-2 = 4 -> 64)
-		0x00,      // Code-block style = 0 (standard)
-		0x01,      // Transformation = 1 (5/3 reversible)
+		byte(mct),       // MCT
+		byte(levels),    // Number of decomposition levels
+		byte(cbExp - 2), // Code-block width exponent offset
+		byte(cbExp - 2), // Code-block height exponent offset
+		0x00,            // Code-block style = 0
+		byte(transform), // 1 = 5/3 reversible, 0 = 9/7 irreversible
 	})
 
-	// QCD (Table A.28): reversible no-quantization, 1 sub-band (LL0), guard=2, exp=8.
-	cs.Write([]byte{
-		0xFF, 0x5C, // QCD
-		0x00, 0x04, // Lqcd = 4
-		guardBits << 5, // Sqcd: style=0 (no quantization), guard=2
-		expBits << 3,   // SPqcd[0]: exp=8
-	})
+	// QCD
+	cs.Write(qcdBytes)
 
-	// SOT (Table A.5) + SOD + tile packet data.
-	// Psot = SOT(12) + SOD(2) + len(tileData).
-	psot := uint32(12 + 2 + tileData.Len())
+	// SOT + SOD + tile packet data
+	psot := uint32(12 + 2 + len(tileData))
 	writeU16(&cs, uint16(jpxSOT))
-	writeU16(&cs, 10)   // Lsot = 10
-	writeU16(&cs, 0)    // Isot = tile 0
-	writeU32(&cs, psot) // Psot
-	cs.WriteByte(0)     // TPsot = 0
-	cs.WriteByte(1)     // TNsot = 1
+	writeU16(&cs, 10)
+	writeU16(&cs, 0)
+	writeU32(&cs, psot)
+	cs.WriteByte(0)
+	cs.WriteByte(1)
 	writeU16(&cs, uint16(jpxSOD))
-	cs.Write(tileData.Bytes())
+	cs.Write(tileData)
 
 	// EOC
 	cs.Write([]byte{0xFF, 0xD9})
@@ -248,32 +789,45 @@ type jpxEncodedCB struct {
 	data     []byte
 }
 
-func writeJPXPacket(dst *bytes.Buffer, w, h, cbSize, bandNumBps int, plane []int32) {
-	cw := (w + cbSize - 1) / cbSize
-	ch := (h + cbSize - 1) / cbSize
-	cbs := make([]jpxEncodedCB, cw*ch)
-	inclVals := make([]int32, cw*ch)
-	zeroVals := make([]int32, cw*ch)
+func writeJPXResPacket(dst *bytes.Buffer, cbSize int, bands []jpxEncSubband, bandBps []int) {
+	type bandBlocks struct {
+		cw, ch   int
+		cbs      []jpxEncodedCB
+		inclVals []int32
+		zeroVals []int32
+	}
+	bList := make([]bandBlocks, len(bands))
 	anyIncluded := false
 
-	for by := 0; by < ch; by++ {
-		y0 := by * cbSize
-		y1 := min(y0+cbSize, h)
-		for bx := 0; bx < cw; bx++ {
-			x0 := bx * cbSize
-			x1 := min(x0+cbSize, w)
-			idx := by*cw + bx
-			cb := jpxEncodeCodeBlock(plane, w, x0, y0, x1-x0, y1-y0, bandNumBps)
-			cbs[idx] = cb
-			if cb.included {
-				anyIncluded = true
-				inclVals[idx] = 0
-				zeroVals[idx] = cb.zeroBps
-			} else {
-				inclVals[idx] = 1
-				zeroVals[idx] = 1 << 20
+	for bi, sb := range bands {
+		if sb.w <= 0 || sb.h <= 0 {
+			continue
+		}
+		cw := (sb.w + cbSize - 1) / cbSize
+		ch := (sb.h + cbSize - 1) / cbSize
+		cbs := make([]jpxEncodedCB, cw*ch)
+		inclVals := make([]int32, cw*ch)
+		zeroVals := make([]int32, cw*ch)
+		for by := 0; by < ch; by++ {
+			y0 := by * cbSize
+			y1 := min(y0+cbSize, sb.h)
+			for bx := 0; bx < cw; bx++ {
+				x0 := bx * cbSize
+				x1 := min(x0+cbSize, sb.w)
+				idx := by*cw + bx
+				cb := jpxEncodeCodeBlock(sb.ints, sb.w, x0, y0, x1-x0, y1-y0, bandBps[bi], sb.orient)
+				cbs[idx] = cb
+				if cb.included {
+					anyIncluded = true
+					inclVals[idx] = 0
+					zeroVals[idx] = cb.zeroBps
+				} else {
+					inclVals[idx] = 1
+					zeroVals[idx] = 1 << 20
+				}
 			}
 		}
+		bList[bi] = bandBlocks{cw: cw, ch: ch, cbs: cbs, inclVals: inclVals, zeroVals: zeroVals}
 	}
 
 	var bw jpxBitWriter
@@ -286,35 +840,39 @@ func writeJPXPacket(dst *bytes.Buffer, w, h, cbSize, bandNumBps int, plane []int
 	}
 	bw.bit(1)
 
-	inclTree := newJPXTagTreeEnc(cw, ch, inclVals)
-	zeroTree := newJPXTagTreeEnc(cw, ch, zeroVals)
-
-	for by := 0; by < ch; by++ {
-		for bx := 0; bx < cw; bx++ {
-			cb := cbs[by*cw+bx]
-			inclTree.encodeBelow(&bw, bx, by, 1)
-			if !cb.included {
-				continue
+	for _, bb := range bList {
+		if bb.cw == 0 || bb.ch == 0 {
+			continue
+		}
+		inclTree := newJPXTagTreeEnc(bb.cw, bb.ch, bb.inclVals)
+		zeroTree := newJPXTagTreeEnc(bb.cw, bb.ch, bb.zeroVals)
+		for by := 0; by < bb.ch; by++ {
+			for bx := 0; bx < bb.cw; bx++ {
+				cb := bb.cbs[by*bb.cw+bx]
+				inclTree.encodeBelow(&bw, bx, by, 1)
+				if !cb.included {
+					continue
+				}
+				zeroTree.encodeBelow(&bw, bx, by, cb.zeroBps+1)
+				jpxWritePassCount(&bw, cb.passes)
+				lblock := 3
+				fl2 := jpxFloorLog2(cb.passes)
+				for (1 << uint(lblock+fl2)) <= len(cb.data) {
+					bw.bit(1)
+					lblock++
+				}
+				bw.bit(0)
+				bw.bits(len(cb.data), lblock+fl2)
 			}
-			zeroTree.encodeBelow(&bw, bx, by, cb.zeroBps+1)
-			jpxWritePassCount(&bw, cb.passes)
-			// Length coding: Lblock starts at 3; emit '1' bits to increase Lblock
-			// until lblock + floorLog2(passes) bits can encode len(cb.data).
-			lblock := 3
-			fl2 := jpxFloorLog2(cb.passes)
-			for (1 << uint(lblock+fl2)) <= len(cb.data) {
-				bw.bit(1)
-				lblock++
-			}
-			bw.bit(0)
-			bw.bits(len(cb.data), lblock+fl2)
 		}
 	}
 	bw.align()
 	dst.Write(bw.out)
-	for _, cb := range cbs {
-		if cb.included {
-			dst.Write(cb.data)
+	for _, bb := range bList {
+		for _, cb := range bb.cbs {
+			if cb.included {
+				dst.Write(cb.data)
+			}
 		}
 	}
 }
@@ -457,7 +1015,7 @@ func (t *jpxTagTreeEnc) encodeBelow(bw *jpxBitWriter, x, y int, threshold int32)
 
 // --- Tier-1 Bit-Plane MQ Encoder (ISO/IEC 15444-1 Annex D) ---
 
-func jpxEncodeCodeBlock(plane []int32, stride, x0, y0, bw, bh, bandNumBps int) jpxEncodedCB {
+func jpxEncodeCodeBlock(plane []int32, stride, x0, y0, bw, bh, bandNumBps, orient int) jpxEncodedCB {
 	fw := bw + 2
 	n := fw * (bh + 2)
 	mag := make([]uint32, n)
@@ -497,7 +1055,7 @@ func jpxEncodeCodeBlock(plane []int32, stride, x0, y0, bw, bh, bandNumBps int) j
 	cx[jpxCtxRun].index = 3
 	cx[jpxCtxUni].index = 46
 	mq := newMQEncoder()
-	zc := &jpxZC[0] // LL subband
+	zc := &jpxZC[orient&3]
 
 	become := func(i int) {
 		sign := func(j int) int {

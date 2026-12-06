@@ -21,6 +21,8 @@ type Font struct {
 	ttf          *ttfFont       // non-nil for embedded TrueType fonts
 	type3        *Type3Font     // non-nil for authored Type 3 fonts
 	vertical     bool           // Identity-V vertical writing mode for CID fonts
+	customCMap   string         // optional embedded /Type /CMap stream name (UTF-16BE -> GID)
+	predefCMap   string         // optional predefined CMap name (e.g. "UniJIS-UTF16-H")
 }
 
 // Name returns the PostScript name of the font.
@@ -35,6 +37,43 @@ func (f *Font) Vertical() *Font {
 	}
 	cp := *f
 	cp.vertical = true
+	return &cp
+}
+
+// WithCustomCMap returns a copy of an embedded TrueType/OpenType font that
+// writes a PDF /Type /CMap encoding stream mapping UTF-16BE character codes to
+// glyph CIDs (ISO 32000-1 §9.7.5.2). Set vertical to true for WMode 1.
+func (f *Font) WithCustomCMap(cmapName string, vertical bool) *Font {
+	if f == nil || f.ttf == nil {
+		return f
+	}
+	if cmapName == "" {
+		cmapName = "GOPDF-UTF16-H"
+		if vertical {
+			cmapName = "GOPDF-UTF16-V"
+		}
+	}
+	cp := *f
+	cp.customCMap = sanitizeName(cmapName)
+	cp.predefCMap = ""
+	cp.vertical = vertical
+	return &cp
+}
+
+// WithPredefinedCMap returns a copy of an embedded CID font declaring a
+// predefined ISO 32000-1 Table 118 CMap name (such as "Identity-H",
+// "Identity-V", "UniJIS-UTF16-H", "UniGB-UTF16-H", "UniCNS-UTF16-H", or
+// "UniKS-UTF16-H") together with its matching /CIDSystemInfo ROS.
+func (f *Font) WithPredefinedCMap(cmapName string) *Font {
+	if f == nil || f.ttf == nil || cmapName == "" {
+		return f
+	}
+	cp := *f
+	cp.predefCMap = cmapName
+	cp.customCMap = ""
+	if spec, ok := lookupPredefinedCMap(Name(cmapName)); ok {
+		cp.vertical = spec.vertical
+	}
 	return &cp
 }
 

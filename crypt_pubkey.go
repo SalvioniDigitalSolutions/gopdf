@@ -6,16 +6,21 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/des"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 )
 
@@ -52,23 +57,64 @@ func (d *Document) EncryptPublicKey(recipients []Recipient, method EncryptionMet
 	}
 }
 
+// EncryptPublicKeyOAEP protects the document with public-key encryption using
+// RSAES-OAEP (SHA-256) key wrapping instead of RSA PKCS#1 v1.5.
+func (d *Document) EncryptPublicKeyOAEP(recipients []Recipient, method EncryptionMethod) {
+	cp := append([]Recipient(nil), recipients...)
+	d.encryptSetup = &encryptSetup{
+		pubKey:     true,
+		pubKeyOAEP: true,
+		recipients: cp,
+		method:     method,
+	}
+}
+
+// EncryptPublicKeyEmbeddedFilesOnly protects only embedded file streams (/EFF
+// with /AuthEvent /EFOpen) using public-key encryption, leaving page content
+// and strings unencrypted.
+func (d *Document) EncryptPublicKeyEmbeddedFilesOnly(recipients []Recipient, method EncryptionMethod) {
+	cp := append([]Recipient(nil), recipients...)
+	d.encryptSetup = &encryptSetup{
+		pubKey:     true,
+		recipients: cp,
+		method:     method,
+		effOnly:    true,
+		plainMeta:  true,
+	}
+}
+
 // OpenPublicKey opens a public-key encrypted PDF from disk using the
-// recipient's certificate (may be nil to try all recipients) and private
-// key (such as *rsa.PrivateKey).
+// recipient's certificate (may be nil to try all recipients) and RSA private
+// key. For elliptic-curve (ECDH) keys, use OpenPublicKeyWithKey.
 func OpenPublicKey(path string, cert *x509.Certificate, key crypto.Decrypter) (*Reader, error) {
+	return OpenPublicKeyWithKey(path, cert, key)
+}
+
+// OpenPublicKeyWithKey opens a public-key encrypted PDF from disk using any
+// supported recipient private key (RSA crypto.Decrypter, *ecdsa.PrivateKey, or
+// *ecdh.PrivateKey for ISO 32000-2 §7.6.5 ECDH KeyAgreeRecipientInfo).
+func OpenPublicKeyWithKey(path string, cert *x509.Certificate, key crypto.PrivateKey) (*Reader, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	r, err := NewReaderPublicKey(data, cert, key)
+	r, err := NewReaderPublicKeyWithKey(data, cert, key)
 	if err != nil {
 		return nil, fmt.Errorf("%w (%s)", err, path)
 	}
 	return r, nil
 }
 
-// NewReaderPublicKey parses a public-key encrypted PDF held in memory.
+// NewReaderPublicKey parses a public-key encrypted PDF held in memory using an
+// RSA crypto.Decrypter key. For ECDH keys, use NewReaderPublicKeyWithKey.
 func NewReaderPublicKey(data []byte, cert *x509.Certificate, key crypto.Decrypter) (*Reader, error) {
+	return NewReaderPublicKeyWithKey(data, cert, key)
+}
+
+// NewReaderPublicKeyWithKey parses a public-key encrypted PDF held in memory
+// using an RSA (crypto.Decrypter) or elliptic-curve (*ecdsa.PrivateKey /
+// *ecdh.PrivateKey) recipient private key.
+func NewReaderPublicKeyWithKey(data []byte, cert *x509.Certificate, key crypto.PrivateKey) (*Reader, error) {
 	if !bytes.Contains(head(data, 1024), []byte("%PDF-")) {
 		return nil, errors.New("gopdf: not a PDF file")
 	}
@@ -88,15 +134,25 @@ func NewReaderPublicKey(data []byte, cert *x509.Certificate, key crypto.Decrypte
 	return r, nil
 }
 
-// --- CMS EnvelopedData ASN.1 structures (RFC 5652 §6) ---
+// --- CMS EnvelopedData ASN.1 structures (RFC 5652 §6, RFC 5753) ---
 
 var (
-	oidEnvelopedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 3}
-	oidRSAESOAEP     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 7}
-	oidAES128CBC     = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 2}
-	oidAES192CBC     = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 22}
-	oidAES256CBC     = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 42}
-	oidDESEDE3CBC    = asn1.ObjectIdentifier{1, 2, 840, 113549, 3, 7}
+	oidEnvelopedData    = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 3}
+	oidRSAESOAEP        = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 7}
+	oidAES128CBC        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 2}
+	oidAES192CBC        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 22}
+	oidAES256CBC        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 42}
+	oidAES128Wrap       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 5}
+	oidAES256Wrap       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 1, 45}
+	oidDESEDE3CBC       = asn1.ObjectIdentifier{1, 2, 840, 113549, 3, 7}
+	oidECPublicKey      = asn1.ObjectIdentifier{1, 2, 840, 10045, 2, 1}
+	oidNamedCurveP256   = asn1.ObjectIdentifier{1, 2, 840, 10045, 3, 1, 7}
+	oidNamedCurveP384   = asn1.ObjectIdentifier{1, 3, 132, 0, 34}
+	oidNamedCurveP521   = asn1.ObjectIdentifier{1, 3, 132, 0, 35}
+	oidECDHStdSHA256KDF = asn1.ObjectIdentifier{1, 3, 132, 1, 11, 1}
+	oidECDHStdSHA384KDF = asn1.ObjectIdentifier{1, 3, 132, 1, 11, 2}
+	oidECDHStdSHA512KDF = asn1.ObjectIdentifier{1, 3, 132, 1, 11, 3}
+	oidECDHStdSHA1KDF   = asn1.ObjectIdentifier{1, 3, 133, 16, 840, 63, 0, 2}
 )
 
 type cmsEnvelopedData struct {
@@ -125,6 +181,10 @@ type rsaesOAEPParams struct {
 // buildPubKeyCrypt constructs the /Encrypt dictionary and file key for
 // /Filter /Adobe.PubSec (/SubFilter /adbe.pkcs7.s5).
 func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCrypt, error) {
+	return buildPubKeyCryptEx(recipients, method, false, false)
+}
+
+func buildPubKeyCryptEx(recipients []Recipient, method EncryptionMethod, useOAEP, effOnly bool) (*stdCrypt, error) {
 	if len(recipients) == 0 {
 		return nil, errors.New("gopdf: public-key encryption requires at least one recipient")
 	}
@@ -132,7 +192,7 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 	if _, err := rand.Read(seed); err != nil {
 		return nil, err
 	}
-	aes256 := method == AES256
+	aes256 := method == AES256 || method == AES256GCM
 	envelopes := make([][]byte, 0, len(recipients))
 	recipArr := make(Array, 0, len(recipients))
 	for i, rec := range recipients {
@@ -142,7 +202,7 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 		payload := make([]byte, 24)
 		copy(payload[:20], seed)
 		binary.BigEndian.PutUint32(payload[20:24], uint32(permissionBits(rec.Permissions)))
-		env, err := buildCMSEnvelopedData(rec.Certificate, payload, aes256)
+		env, err := buildCMSEnvelopedDataEx(rec.Certificate, payload, aes256, useOAEP)
 		if err != nil {
 			return nil, fmt.Errorf("gopdf: recipient %d: %w", i, err)
 		}
@@ -150,6 +210,7 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 		recipArr = append(recipArr, String(env))
 	}
 
+	encryptMeta := !effOnly
 	var (
 		fileKey []byte
 		v, r    int64
@@ -163,42 +224,64 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 		for _, env := range envelopes {
 			h.Write(env)
 		}
+		if !encryptMeta {
+			h.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+		}
 		fileKey = h.Sum(nil)[:32]
-		v, r, cfm, keyLen, cm = 5, 6, "AESV3", 32, cryptAESV3
+		if method == AES256GCM {
+			v, r, cfm, keyLen, cm = 5, 6, "AESGCM", 32, cryptAESGCM
+		} else {
+			v, r, cfm, keyLen, cm = 5, 6, "AESV3", 32, cryptAESV3
+		}
 	} else {
 		h := sha1.New()
 		h.Write(seed)
 		for _, env := range envelopes {
 			h.Write(env)
 		}
+		if !encryptMeta {
+			h.Write([]byte{0xFF, 0xFF, 0xFF, 0xFF})
+		}
 		fileKey = h.Sum(nil)[:16]
 		v, r, cfm, keyLen, cm = 4, 4, "AESV2", 16, cryptAESV2
 	}
 
+	authEvent := Name("DocOpen")
+	stmF, strF := Name("DefaultCryptFilter"), Name("DefaultCryptFilter")
+	stmMethod, strMethod := cm, cm
+	if effOnly {
+		authEvent = Name("EFOpen")
+		stmF, strF = Name("Identity"), Name("Identity")
+		stmMethod, strMethod = cryptNone, cryptNone
+	}
 	encDict := Dict{
 		"Filter":    Name("Adobe.PubSec"),
 		"SubFilter": Name("adbe.pkcs7.s5"),
 		"V":         v,
-		"StmF":      Name("DefaultCryptFilter"),
-		"StrF":      Name("DefaultCryptFilter"),
+		"StmF":      stmF,
+		"StrF":      strF,
 		"CF": Dict{
 			"DefaultCryptFilter": Dict{
 				"Type":            Name("CryptFilter"),
 				"CFM":             cfm,
-				"AuthEvent":       Name("DocOpen"),
+				"AuthEvent":       authEvent,
 				"Length":          keyLen,
-				"EncryptMetadata": true,
+				"EncryptMetadata": encryptMeta,
 				"Recipients":      recipArr,
 			},
 		},
 	}
+	if effOnly {
+		encDict["EFF"] = Name("DefaultCryptFilter")
+		encDict["EncryptMetadata"] = false
+	}
 	return &stdCrypt{
 		key:             fileKey,
 		r:               int(r),
-		stmF:            cm,
-		strF:            cm,
+		stmF:            stmMethod,
+		strF:            strMethod,
 		eff:             cm,
-		encryptMetadata: true,
+		encryptMetadata: encryptMeta,
 		filters:         map[Name]cryptMethod{"Identity": cryptNone, "DefaultCryptFilter": cm},
 		encDict:         encDict,
 	}, nil
@@ -207,10 +290,10 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 // buildCMSEnvelopedData creates a DER-encoded CMS ContentInfo wrapping an
 // EnvelopedData encrypted for cert using RSA PKCS#1 v1.5 and AES-CBC.
 func buildCMSEnvelopedData(cert *x509.Certificate, plaintext []byte, aes256 bool) ([]byte, error) {
-	rsaPub, ok := cert.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		return nil, errors.New("public-key encryption requires an RSA certificate")
-	}
+	return buildCMSEnvelopedDataEx(cert, plaintext, aes256, false)
+}
+
+func buildCMSEnvelopedDataEx(cert *x509.Certificate, plaintext []byte, aes256, useOAEP bool) ([]byte, error) {
 	cekLen := 16
 	algOID := oidAES128CBC
 	if aes256 {
@@ -225,10 +308,76 @@ func buildCMSEnvelopedData(cert *x509.Certificate, plaintext []byte, aes256 bool
 	if _, err := rand.Read(iv); err != nil {
 		return nil, err
 	}
-	encKey, err := rsa.EncryptPKCS1v15(rand.Reader, rsaPub, cek)
-	if err != nil {
-		return nil, err
+
+	var (
+		riRaw asn1.RawValue
+		edVer int
+		err   error
+	)
+	switch pub := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		var (
+			encKey []byte
+			keyAlg pkix.AlgorithmIdentifier
+		)
+		if useOAEP {
+			encKey, err = rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, cek, nil)
+			if err != nil {
+				return nil, err
+			}
+			sha256Alg := pkix.AlgorithmIdentifier{Algorithm: oidSHA256, Parameters: asn1.NullRawValue}
+			mgf1Param, err := asn1.Marshal(sha256Alg)
+			if err != nil {
+				return nil, err
+			}
+			oaepParam, err := asn1.Marshal(struct {
+				HashAlgorithm    pkix.AlgorithmIdentifier `asn1:"explicit,tag:0"`
+				MaskGenAlgorithm pkix.AlgorithmIdentifier `asn1:"explicit,tag:1"`
+			}{
+				HashAlgorithm:    sha256Alg,
+				MaskGenAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidMGF1, Parameters: asn1.RawValue{FullBytes: mgf1Param}},
+			})
+			if err != nil {
+				return nil, err
+			}
+			keyAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSAESOAEP, Parameters: asn1.RawValue{FullBytes: oaepParam}}
+		} else {
+			encKey, err = rsa.EncryptPKCS1v15(rand.Reader, pub, cek)
+			if err != nil {
+				return nil, err
+			}
+			keyAlg = pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue}
+		}
+		sidBytes, err := asn1.Marshal(issuerAndSerial{
+			Issuer:       asn1.RawValue{FullBytes: cert.RawIssuer},
+			SerialNumber: cert.SerialNumber,
+		})
+		if err != nil {
+			return nil, err
+		}
+		ktriBytes, err := asn1.Marshal(cmsKeyTransRecipientInfo{
+			Version:                0,
+			RID:                    asn1.RawValue{FullBytes: sidBytes},
+			KeyEncryptionAlgorithm: keyAlg,
+			EncryptedKey:           encKey,
+		})
+		if err != nil {
+			return nil, err
+		}
+		riRaw = asn1.RawValue{FullBytes: ktriBytes}
+
+	case *ecdsa.PublicKey:
+		kariBytes, err := buildECDHKeyAgreeRecipientInfo(cert, pub, cek, aes256)
+		if err != nil {
+			return nil, err
+		}
+		riRaw = asn1.RawValue{FullBytes: kariBytes}
+		edVer = 2 // RFC 5652 §6.1: version 2 for KeyAgreeRecipientInfo
+
+	default:
+		return nil, errors.New("public-key encryption requires an RSA or ECDSA (ECDH) certificate")
 	}
+
 	block, err := aes.NewCipher(cek)
 	if err != nil {
 		return nil, err
@@ -237,29 +386,13 @@ func buildCMSEnvelopedData(cert *x509.Certificate, plaintext []byte, aes256 bool
 	ciphertext := make([]byte, len(padded))
 	cipher.NewCBCEncrypter(block, iv).CryptBlocks(ciphertext, padded)
 
-	sidBytes, err := asn1.Marshal(issuerAndSerial{
-		Issuer:       asn1.RawValue{FullBytes: cert.RawIssuer},
-		SerialNumber: cert.SerialNumber,
-	})
-	if err != nil {
-		return nil, err
-	}
-	ktriBytes, err := asn1.Marshal(cmsKeyTransRecipientInfo{
-		Version:                0,
-		RID:                    asn1.RawValue{FullBytes: sidBytes},
-		KeyEncryptionAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue},
-		EncryptedKey:           encKey,
-	})
-	if err != nil {
-		return nil, err
-	}
 	ivBytes, err := asn1.Marshal(iv)
 	if err != nil {
 		return nil, err
 	}
 	ed := cmsEnvelopedData{
-		Version:        0,
-		RecipientInfos: []asn1.RawValue{{FullBytes: ktriBytes}},
+		Version:        edVer,
+		RecipientInfos: []asn1.RawValue{riRaw},
 		EncryptedContentInfo: cmsEncryptedContentInfo{
 			ContentType: oidData,
 			ContentEncryptionAlgorithm: pkix.AlgorithmIdentifier{
@@ -306,22 +439,58 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 	case 4, 5:
 		cf, _ := r.resolve(enc["CF"]).(Dict)
 		stmName, _ := r.resolve(enc["StmF"]).(Name)
+		strName, _ := r.resolve(enc["StrF"]).(Name)
+		effName, _ := r.resolve(enc["EFF"]).(Name)
 		if stmName == "" {
 			stmName = "DefaultCryptFilter"
 		}
-		dcf, _ := r.resolve(cf[stmName]).(Dict)
+		if strName == "" {
+			strName = stmName
+		}
+		parsePubCF := func(d Dict) (cryptMethod, int, int) {
+			switch cfm, _ := r.resolve(d["CFM"]).(Name); cfm {
+			case "AESV3":
+				return cryptAESV3, 6, 32
+			case "AESGCM":
+				return cryptAESGCM, 6, 32
+			case "AESV2":
+				return cryptAESV2, 4, 16
+			case "V2":
+				return cryptRC4, 4, 16
+			default:
+				return cryptNone, 4, 16
+			}
+		}
+		c.filters = map[Name]cryptMethod{"Identity": cryptNone}
+		for name, raw := range cf {
+			if fd, ok := r.resolve(raw).(Dict); ok {
+				m, _, _ := parsePubCF(fd)
+				c.filters[name] = m
+			}
+		}
+		// Locate the active crypt filter holding /Recipients (StmF, or EFF for /EFOpen).
+		primaryName := stmName
+		if (primaryName == "Identity" || primaryName == "") && effName != "" && effName != "Identity" {
+			primaryName = effName
+		}
+		dcf, _ := r.resolve(cf[primaryName]).(Dict)
 		if dcf != nil {
 			if b, ok := r.resolve(dcf["EncryptMetadata"]).(bool); ok {
 				encryptMetadata = b
 			}
 			recipArr, _ = r.resolve(dcf["Recipients"]).(Array)
-			switch cfm, _ := r.resolve(dcf["CFM"]).(Name); cfm {
-			case "AESV3":
-				c.stmF, c.strF, c.r, keyBytes = cryptAESV3, cryptAESV3, 6, 32
-			case "AESV2":
-				c.stmF, c.strF, c.r, keyBytes = cryptAESV2, cryptAESV2, 4, 16
-			case "V2":
-				c.stmF, c.strF, c.r, keyBytes = cryptRC4, cryptRC4, 4, 16
+			var m cryptMethod
+			m, c.r, keyBytes = parsePubCF(dcf)
+			if stmName != "Identity" {
+				c.stmF = m
+			}
+			if strName != "Identity" {
+				c.strF = m
+			}
+			if effName != "" {
+				c.eff = c.filters[effName]
+			} else {
+				c.eff = c.stmF
 			}
 		}
 		if len(recipArr) == 0 {
@@ -333,9 +502,11 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 	default:
 		return nil, fmt.Errorf("gopdf: unsupported public-key encryption version V=%d", v)
 	}
-	c.eff = c.stmF
+	if c.filters == nil {
+		c.eff = c.stmF
+		c.filters = map[Name]cryptMethod{"Identity": cryptNone, "DefaultCryptFilter": c.stmF}
+	}
 	c.encryptMetadata = encryptMetadata
-	c.filters = map[Name]cryptMethod{"Identity": cryptNone, "DefaultCryptFilter": c.stmF}
 
 	if len(recipArr) == 0 {
 		return nil, errors.New("gopdf: public-key /Encrypt dictionary has no /Recipients")
@@ -360,7 +531,7 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 		return nil, ErrCertificateRequired
 	}
 
-	if c.stmF == cryptAESV3 || v == 5 {
+	if c.stmF == cryptAESV3 || c.stmF == cryptAESGCM || v == 5 {
 		h := sha256.New()
 		h.Write(seed)
 		for _, rec := range rawRecips {
@@ -389,8 +560,9 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 }
 
 // decryptCMSEnvelopedData decrypts a DER-encoded CMS EnvelopedData using
-// cert (optional filter) and key.
-func decryptCMSEnvelopedData(blob []byte, cert *x509.Certificate, key crypto.Decrypter) ([]byte, error) {
+// cert (optional filter) and key (RSA crypto.Decrypter or ECDH
+// *ecdsa.PrivateKey / *ecdh.PrivateKey).
+func decryptCMSEnvelopedData(blob []byte, cert *x509.Certificate, key crypto.PrivateKey) ([]byte, error) {
 	var ci contentInfo
 	if _, err := asn1.Unmarshal(blob, &ci); err != nil {
 		return nil, err
@@ -402,9 +574,21 @@ func decryptCMSEnvelopedData(blob []byte, cert *x509.Certificate, key crypto.Dec
 	if _, err := asn1.Unmarshal(ci.Content.Bytes, &ed); err != nil {
 		return nil, err
 	}
+	decKey, _ := key.(crypto.Decrypter)
+	ecdhPriv := toECDHPrivateKey(key)
+
 	var cek []byte
 	for _, riRaw := range ed.RecipientInfos {
-		if riRaw.Class != asn1.ClassUniversal || riRaw.Tag != asn1.TagSequence {
+		// KeyAgreeRecipientInfo: [1] IMPLICIT SEQUENCE (RFC 5652 §6.2.2, ISO 32000-2 §7.6.5).
+		if riRaw.Class == asn1.ClassContextSpecific && riRaw.Tag == 1 && ecdhPriv != nil {
+			if k, err := decryptECDHKeyAgreeRecipientInfo(riRaw.Bytes, cert, ecdhPriv); err == nil {
+				cek = k
+				break
+			}
+			continue
+		}
+		// KeyTransRecipientInfo: UNIVERSAL SEQUENCE (RFC 5652 §6.2.1).
+		if riRaw.Class != asn1.ClassUniversal || riRaw.Tag != asn1.TagSequence || decKey == nil {
 			continue
 		}
 		var ktri cmsKeyTransRecipientInfo
@@ -428,7 +612,7 @@ func decryptCMSEnvelopedData(blob []byte, cert *x509.Certificate, key crypto.Dec
 			}
 			decOpts = &rsa.OAEPOptions{Hash: oaepHash}
 		}
-		k, err := key.Decrypt(rand.Reader, ktri.EncryptedKey, decOpts)
+		k, err := decKey.Decrypt(rand.Reader, ktri.EncryptedKey, decOpts)
 		if err == nil {
 			cek = k
 			break
@@ -505,4 +689,311 @@ func pkcs7Unpad(data []byte, blockSize int) ([]byte, error) {
 		}
 	}
 	return data[:len(data)-pad], nil
+}
+
+// --- ECDH KeyAgreeRecipientInfo (RFC 5652 §6.2.2, RFC 5753, RFC 3394) ---
+
+type cmsOriginatorPublicKey struct {
+	Algorithm pkix.AlgorithmIdentifier
+	PublicKey asn1.BitString
+}
+
+type cmsRecipientEncryptedKey struct {
+	RID          asn1.RawValue
+	EncryptedKey []byte
+}
+
+type cmsKeyAgreeRecipientInfo struct {
+	Version                int
+	Originator             asn1.RawValue `asn1:"explicit,tag:0"`
+	UKM                    []byte        `asn1:"optional,explicit,tag:1"`
+	KeyEncryptionAlgorithm pkix.AlgorithmIdentifier
+	RecipientEncryptedKeys []cmsRecipientEncryptedKey
+}
+
+type eccCMSSharedInfo struct {
+	KeyInfo     pkix.AlgorithmIdentifier
+	EntityUInfo []byte `asn1:"optional,explicit,tag:0"`
+	SuppPubInfo []byte `asn1:"explicit,tag:2"`
+}
+
+func ecdhCurveAndOID(c elliptic.Curve) (ecdh.Curve, asn1.ObjectIdentifier, error) {
+	switch c {
+	case elliptic.P256():
+		return ecdh.P256(), oidNamedCurveP256, nil
+	case elliptic.P384():
+		return ecdh.P384(), oidNamedCurveP384, nil
+	case elliptic.P521():
+		return ecdh.P521(), oidNamedCurveP521, nil
+	default:
+		return nil, nil, errors.New("gopdf: unsupported elliptic curve for ECDH public-key encryption")
+	}
+}
+
+func toECDHPrivateKey(key crypto.PrivateKey) *ecdh.PrivateKey {
+	switch k := key.(type) {
+	case *ecdh.PrivateKey:
+		return k
+	case *ecdsa.PrivateKey:
+		if ek, err := k.ECDH(); err == nil {
+			return ek
+		}
+	}
+	return nil
+}
+
+func buildECDHKeyAgreeRecipientInfo(cert *x509.Certificate, pub *ecdsa.PublicKey, cek []byte, aes256 bool) ([]byte, error) {
+	curve, curveOID, err := ecdhCurveAndOID(pub.Curve)
+	if err != nil {
+		return nil, err
+	}
+	recipPub, err := pub.ECDH()
+	if err != nil {
+		return nil, err
+	}
+	ephPriv, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	sharedZ, err := ephPriv.ECDH(recipPub)
+	if err != nil {
+		return nil, err
+	}
+	wrapOID := oidAES128Wrap
+	kekLen := 16
+	if aes256 {
+		wrapOID = oidAES256Wrap
+		kekLen = 32
+	}
+	ukm := make([]byte, 16)
+	if _, err := rand.Read(ukm); err != nil {
+		return nil, err
+	}
+	kek, err := deriveECDHKEK(sharedZ, wrapOID, ukm, kekLen, sha256.New)
+	if err != nil {
+		return nil, err
+	}
+	wrappedKey, err := aesKeyWrap(kek, cek)
+	if err != nil {
+		return nil, err
+	}
+	curveParam, err := asn1.Marshal(curveOID)
+	if err != nil {
+		return nil, err
+	}
+	ephPubBytes := ephPriv.PublicKey().Bytes()
+	origPKBytes, err := asn1.Marshal(cmsOriginatorPublicKey{
+		Algorithm: pkix.AlgorithmIdentifier{
+			Algorithm:  oidECPublicKey,
+			Parameters: asn1.RawValue{FullBytes: curveParam},
+		},
+		PublicKey: asn1.BitString{Bytes: ephPubBytes, BitLength: len(ephPubBytes) * 8},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Replace outer SEQUENCE tag (0x30) with [1] IMPLICIT (0xA1) for OriginatorIdentifierOrKey.originatorKey,
+	// then wrap in [0] EXPLICIT (0xA0) because encoding/asn1 ignores tags on RawValue.FullBytes.
+	origPKBytes[0] = 0xA1
+	origWrapped := append(derHeader(0xA0, len(origPKBytes)), origPKBytes...)
+	wrapAlgBytes, err := asn1.Marshal(pkix.AlgorithmIdentifier{Algorithm: wrapOID})
+	if err != nil {
+		return nil, err
+	}
+	sidBytes, err := asn1.Marshal(issuerAndSerial{
+		Issuer:       asn1.RawValue{FullBytes: cert.RawIssuer},
+		SerialNumber: cert.SerialNumber,
+	})
+	if err != nil {
+		return nil, err
+	}
+	kari := cmsKeyAgreeRecipientInfo{
+		Version:    3,
+		Originator: asn1.RawValue{FullBytes: origWrapped},
+		UKM:        ukm,
+		KeyEncryptionAlgorithm: pkix.AlgorithmIdentifier{
+			Algorithm:  oidECDHStdSHA256KDF,
+			Parameters: asn1.RawValue{FullBytes: wrapAlgBytes},
+		},
+		RecipientEncryptedKeys: []cmsRecipientEncryptedKey{{
+			RID:          asn1.RawValue{FullBytes: sidBytes},
+			EncryptedKey: wrappedKey,
+		}},
+	}
+	der, err := asn1.Marshal(kari)
+	if err != nil {
+		return nil, err
+	}
+	// Tag KeyAgreeRecipientInfo as [1] IMPLICIT (0xA1) in RecipientInfo CHOICE.
+	der[0] = 0xA1
+	return der, nil
+}
+
+func decryptECDHKeyAgreeRecipientInfo(kariContent []byte, cert *x509.Certificate, priv *ecdh.PrivateKey) ([]byte, error) {
+	// Wrap IMPLICIT content back in UNIVERSAL SEQUENCE for asn1.Unmarshal.
+	seq := append(derHeader(0x30, len(kariContent)), kariContent...)
+	var kari cmsKeyAgreeRecipientInfo
+	if _, err := asn1.Unmarshal(seq, &kari); err != nil {
+		return nil, err
+	}
+	// Extract originator ephemeral public key ([1] IMPLICIT OriginatorPublicKey inside originator [0]).
+	var origKeyRaw asn1.RawValue
+	if _, err := asn1.Unmarshal(kari.Originator.Bytes, &origKeyRaw); err != nil {
+		return nil, err
+	}
+	if origKeyRaw.Class != asn1.ClassContextSpecific || origKeyRaw.Tag != 1 {
+		return nil, errors.New("gopdf: unsupported KeyAgree originator choice")
+	}
+	origSeq := append(derHeader(0x30, len(origKeyRaw.Bytes)), origKeyRaw.Bytes...)
+	var origPK cmsOriginatorPublicKey
+	if _, err := asn1.Unmarshal(origSeq, &origPK); err != nil {
+		return nil, err
+	}
+	ephPub, err := priv.Curve().NewPublicKey(origPK.PublicKey.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	sharedZ, err := priv.ECDH(ephPub)
+	if err != nil {
+		return nil, err
+	}
+	var newHash func() hash.Hash
+	switch {
+	case kari.KeyEncryptionAlgorithm.Algorithm.Equal(oidECDHStdSHA256KDF):
+		newHash = sha256.New
+	case kari.KeyEncryptionAlgorithm.Algorithm.Equal(oidECDHStdSHA384KDF):
+		newHash = sha512.New384
+	case kari.KeyEncryptionAlgorithm.Algorithm.Equal(oidECDHStdSHA512KDF):
+		newHash = sha512.New
+	case kari.KeyEncryptionAlgorithm.Algorithm.Equal(oidECDHStdSHA1KDF):
+		newHash = sha1.New
+	default:
+		return nil, fmt.Errorf("gopdf: unsupported ECDH key agreement algorithm %v", kari.KeyEncryptionAlgorithm.Algorithm)
+	}
+	var wrapAlg pkix.AlgorithmIdentifier
+	if _, err := asn1.Unmarshal(kari.KeyEncryptionAlgorithm.Parameters.FullBytes, &wrapAlg); err != nil {
+		return nil, err
+	}
+	kekLen := 16
+	switch {
+	case wrapAlg.Algorithm.Equal(oidAES128Wrap):
+		kekLen = 16
+	case wrapAlg.Algorithm.Equal(oidAES256Wrap):
+		kekLen = 32
+	default:
+		return nil, fmt.Errorf("gopdf: unsupported ECDH key wrap algorithm %v", wrapAlg.Algorithm)
+	}
+	kek, err := deriveECDHKEK(sharedZ, wrapAlg.Algorithm, kari.UKM, kekLen, newHash)
+	if err != nil {
+		return nil, err
+	}
+	for _, rek := range kari.RecipientEncryptedKeys {
+		if cert != nil && !matchesRecipientID(cert, rek.RID) {
+			continue
+		}
+		if cek, err := aesKeyUnwrap(kek, rek.EncryptedKey); err == nil {
+			return cek, nil
+		}
+	}
+	return nil, ErrCertificateRequired
+}
+
+func deriveECDHKEK(sharedZ []byte, wrapOID asn1.ObjectIdentifier, ukm []byte, kekLen int, newHash func() hash.Hash) ([]byte, error) {
+	var suppPub [4]byte
+	binary.BigEndian.PutUint32(suppPub[:], uint32(kekLen*8))
+	sharedInfo, err := asn1.Marshal(eccCMSSharedInfo{
+		KeyInfo:     pkix.AlgorithmIdentifier{Algorithm: wrapOID},
+		EntityUInfo: ukm,
+		SuppPubInfo: suppPub[:],
+	})
+	if err != nil {
+		return nil, err
+	}
+	// ANSI X9.63 KDF (RFC 5753 §7.2).
+	var out []byte
+	for counter := uint32(1); len(out) < kekLen; counter++ {
+		var ctr [4]byte
+		binary.BigEndian.PutUint32(ctr[:], counter)
+		h := newHash()
+		h.Write(sharedZ)
+		h.Write(ctr[:])
+		h.Write(sharedInfo)
+		out = append(out, h.Sum(nil)...)
+	}
+	return out[:kekLen], nil
+}
+
+// aesKeyWrap implements RFC 3394 §2.2.1 AES Key Wrap.
+func aesKeyWrap(kek, plaintext []byte) ([]byte, error) {
+	if len(plaintext) < 16 || len(plaintext)%8 != 0 {
+		return nil, errors.New("gopdf: AES key wrap input must be a multiple of 8 bytes (>=16)")
+	}
+	blk, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	n := len(plaintext) / 8
+	a := [8]byte{0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6}
+	r := make([][8]byte, n)
+	for i := 0; i < n; i++ {
+		copy(r[i][:], plaintext[i*8:(i+1)*8])
+	}
+	var buf [16]byte
+	for j := 0; j < 6; j++ {
+		for i := 0; i < n; i++ {
+			copy(buf[:8], a[:])
+			copy(buf[8:], r[i][:])
+			blk.Encrypt(buf[:], buf[:])
+			t := uint64(n*j + i + 1)
+			v := binary.BigEndian.Uint64(buf[:8]) ^ t
+			binary.BigEndian.PutUint64(a[:], v)
+			copy(r[i][:], buf[8:])
+		}
+	}
+	out := make([]byte, (n+1)*8)
+	copy(out[:8], a[:])
+	for i := 0; i < n; i++ {
+		copy(out[(i+1)*8:(i+2)*8], r[i][:])
+	}
+	return out, nil
+}
+
+// aesKeyUnwrap implements RFC 3394 §2.2.2 AES Key Unwrap.
+func aesKeyUnwrap(kek, ciphertext []byte) ([]byte, error) {
+	if len(ciphertext) < 24 || len(ciphertext)%8 != 0 {
+		return nil, errors.New("gopdf: invalid AES key wrap ciphertext length")
+	}
+	blk, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	n := len(ciphertext)/8 - 1
+	var a [8]byte
+	copy(a[:], ciphertext[:8])
+	r := make([][8]byte, n)
+	for i := 0; i < n; i++ {
+		copy(r[i][:], ciphertext[(i+1)*8:(i+2)*8])
+	}
+	var buf [16]byte
+	for j := 5; j >= 0; j-- {
+		for i := n - 1; i >= 0; i-- {
+			t := uint64(n*j + i + 1)
+			v := binary.BigEndian.Uint64(a[:]) ^ t
+			binary.BigEndian.PutUint64(buf[:8], v)
+			copy(buf[8:], r[i][:])
+			blk.Decrypt(buf[:], buf[:])
+			copy(a[:], buf[:8])
+			copy(r[i][:], buf[8:])
+		}
+	}
+	for _, b := range a {
+		if b != 0xA6 {
+			return nil, errors.New("gopdf: AES key unwrap integrity check failed")
+		}
+	}
+	out := make([]byte, n*8)
+	for i := 0; i < n; i++ {
+		copy(out[i*8:(i+1)*8], r[i][:])
+	}
+	return out, nil
 }

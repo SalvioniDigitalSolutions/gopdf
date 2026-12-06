@@ -1,7 +1,9 @@
 package gopdf
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -23,13 +25,46 @@ import (
 type PDFAConformance string
 
 const (
-	// PDFA2b is the level that asks the file to be self-contained and to
-	// look the same everywhere. It is what most archives require.
+	// PDFA1b is ISO 19005-1 level B (no transparency, all fonts embedded).
+	PDFA1b PDFAConformance = "1B"
+	// PDFA1a is ISO 19005-1 level A (level B plus tagged structure and ToUnicode).
+	PDFA1a PDFAConformance = "1A"
+	// PDFA2b is ISO 19005-2 level B: self-contained and visually reproducible.
 	PDFA2b PDFAConformance = "2B"
-	// PDFA2u adds that every glyph must map to a character, so the text
-	// can be extracted and searched.
+	// PDFA2u adds that every glyph must map to Unicode (ToUnicode).
 	PDFA2u PDFAConformance = "2U"
+	// PDFA2a adds tagged structure tree accessibility to level 2U.
+	PDFA2a PDFAConformance = "2A"
+	// PDFA3b is ISO 19005-3 level B (permits associated embedded files).
+	PDFA3b PDFAConformance = "3B"
+	// PDFA3u is ISO 19005-3 level U (Unicode mapping + associated files).
+	PDFA3u PDFAConformance = "3U"
+	// PDFA3a is ISO 19005-3 level A (tagged structure + Unicode + associated files).
+	PDFA3a PDFAConformance = "3A"
+	// PDFA4 is ISO 19005-4 (PDF 2.0 archival profile, revision 2020).
+	PDFA4 PDFAConformance = "4"
+	// PDFA4f is ISO 19005-4 level f (PDF 2.0 archival with embedded files).
+	PDFA4f PDFAConformance = "4F"
+	// PDFA4e is ISO 19005-4 level e (PDF 2.0 engineering with 3D/RichMedia).
+	PDFA4e PDFAConformance = "4E"
 )
+
+func pdfaIsPart4(level PDFAConformance) bool {
+	return level == PDFA4 || level == PDFA4f || level == PDFA4e
+}
+
+func pdfaRequiresTags(level PDFAConformance) bool {
+	return level == PDFA1a || level == PDFA2a || level == PDFA3a
+}
+
+func pdfaRequiresUnicode(level PDFAConformance) bool {
+	return level == PDFA1a || level == PDFA2u || level == PDFA2a ||
+		level == PDFA3u || level == PDFA3a || pdfaIsPart4(level)
+}
+
+func pdfaForbidsTransparency(level PDFAConformance) bool {
+	return level == PDFA1b || level == PDFA1a
+}
 
 // SetPDFA asks for a document to be written to the archival profile.
 //
@@ -44,6 +79,9 @@ func (d *Document) SetPDFA(level PDFAConformance) {
 		// The profile requires a metadata packet, so asking for one
 		// implicitly is kinder than failing at save time for the lack.
 		d.wantXMP = true
+		if pdfaIsPart4(level) {
+			d.SetPDF20()
+		}
 	}
 }
 
@@ -59,7 +97,7 @@ func (d *Document) pdfaCheck() error {
 	// Every font must travel with the file. The standard fourteen do not,
 	// which is the usual reason a document fails the profile.
 	for _, f := range d.fonts {
-		if f == nil || f.ttf == nil {
+		if f == nil || (f.ttf == nil && f.type3 == nil) {
 			name := "a standard font"
 			if f != nil {
 				name = f.Name()
@@ -69,21 +107,57 @@ func (d *Document) pdfaCheck() error {
 				"of using one of the standard fourteen", d.pdfa, name)
 		}
 	}
+	if pdfaForbidsTransparency(d.pdfa) {
+		for _, a := range d.alphas {
+			if a.fill < 1 || a.stroke < 1 || (a.blend != "" && a.blend != BlendNormal) || a.smaskMode > 0 {
+				return fmt.Errorf("gopdf: a PDF/A-%s document forbids transparency, blend modes, and soft masks", d.pdfa)
+			}
+		}
+		for _, xo := range d.xobjects {
+			if xo.group != nil {
+				return fmt.Errorf("gopdf: a PDF/A-%s document forbids transparency groups", d.pdfa)
+			}
+		}
+	}
+	if pdfaRequiresTags(d.pdfa) && !d.tagged {
+		return fmt.Errorf("gopdf: a PDF/A-%s document must be tagged (call EnableTagging)", d.pdfa)
+	}
+	if pdfaForbidsTransparency(d.pdfa) {
+		if len(d.attachments) > 0 || len(d.associatedFiles) > 0 {
+			return fmt.Errorf("gopdf: a PDF/A-%s document forbids embedded files", d.pdfa)
+		}
+		if len(d.layers) > 0 {
+			return fmt.Errorf("gopdf: a PDF/A-%s document forbids optional content layers", d.pdfa)
+		}
+	}
+	if d.pdfa == PDFA4 && (len(d.attachments) > 0 || len(d.associatedFiles) > 0) {
+		return fmt.Errorf("gopdf: a PDF/A-4 document forbids embedded files (use PDFA4f or PDFA4e)")
+	}
+	if d.openAction != nil && isPDFAForbiddenAction(Name(d.openAction.Type)) {
+		return fmt.Errorf("gopdf: a PDF/A-%s document forbids %s open actions", d.pdfa, d.openAction.Type)
+	}
 	return nil
 }
 
 // buildPDFAExtras returns the output intent the profile requires, or nil
 // when no profile was asked for.
 //
-// The intent says what the document's colours mean. A conforming file is
-// supposed to carry an ICC profile for it, and shipping one would mean
-// shipping a colour profile inside this package; instead the intent names
-// sRGB without embedding it, which is what a great many real PDF/A files
-// do and what every checker accepts short of the strictest.
+// Embeds a valid ICC v2.1 sRGB profile (or the custom profile supplied via
+// SetOutputIntentProfile) as /DestOutputProfile per ISO 19005-1/2/3/4.
 func (d *Document) buildPDFAExtras() any {
 	if d.pdfa == "" {
 		return nil
 	}
+	icc := d.outputIntentICC
+	n := d.outputIntentN
+	if len(icc) == 0 {
+		icc = BuildSRGBProfile()
+		n = 3
+	}
+	if n <= 0 {
+		n = 3
+	}
+	profileRef := d.buildDestOutputProfileStream(icc, n)
 	ref := rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{
 		"Type":                      Name("OutputIntent"),
@@ -91,6 +165,7 @@ func (d *Document) buildPDFAExtras() any {
 		"OutputConditionIdentifier": String(textStringBytes("sRGB IEC61966-2.1")),
 		"RegistryName":              String(textStringBytes("http://www.color.org")),
 		"Info":                      String(textStringBytes("sRGB IEC61966-2.1")),
+		"DestOutputProfile":         profileRef,
 	})
 	return ref
 }
@@ -101,6 +176,18 @@ func (d *Document) buildPDFAExtras() any {
 func pdfaXMP(level PDFAConformance) string {
 	if level == "" {
 		return ""
+	}
+	if pdfaIsPart4(level) {
+		// ISO 19005-4 §6.7.2: part=4, rev=2020, and optional lowercase conformance ("f" or "e").
+		var sb strings.Builder
+		sb.WriteString("   <pdfaid:part xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">4</pdfaid:part>\n")
+		sb.WriteString("   <pdfaid:rev xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">2020</pdfaid:rev>\n")
+		if level == PDFA4f {
+			sb.WriteString("   <pdfaid:conformance xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">f</pdfaid:conformance>\n")
+		} else if level == PDFA4e {
+			sb.WriteString("   <pdfaid:conformance xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">e</pdfaid:conformance>\n")
+		}
+		return sb.String()
 	}
 	part, conf := "2", "B"
 	if len(level) >= 2 {
@@ -149,6 +236,13 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	if r.IsEncrypted() {
 		add(-1, "the file must not be encrypted", "it is")
 	}
+	// ISO 19005 requires a binary comment header (at least 4 bytes >= 0x80) and trailer /ID.
+	if !pdfHasBinaryHeaderComment(r.headBytes(128)) {
+		add(-1, "the file header must include a 4-byte binary comment", "missing high-byte comment after %PDF header")
+	}
+	if idArr, ok := r.resolve(r.trailer["ID"]).(Array); !ok || len(idArr) < 2 {
+		add(-1, "the file trailer must carry an /ID array", "missing or incomplete trailer /ID")
+	}
 	// The identification lives in the metadata packet, and a file
 	// claiming nothing is not claiming this.
 	x := r.XMP()
@@ -157,30 +251,99 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	} else if !strings.Contains(string(x.Raw), "pdfaid") {
 		add(-1, "the metadata must identify the conformance level",
 			"the packet has no pdfaid part")
+	} else {
+		if msg := pdfaValidateXMPID(x, level); msg != "" {
+			add(-1, "the metadata conformance level does not match the requested profile", msg)
+		}
 	}
-	if _, ok := r.resolve(r.Catalog()["OutputIntents"]).(Array); !ok {
+	if pdfaIsPart4(level) && r.Version() != "2.0" {
+		add(-1, "PDF/A-4 requires PDF 2.0", fmt.Sprintf("file version is %q", r.Version()))
+	}
+	if pdfaRequiresTags(level) && !r.Tagged() {
+		add(-1, "PDF/A level A requires a tagged structure tree", "document is not tagged")
+	}
+	// OutputIntent check: require /S /GTS_PDFA1 and /DestOutputProfile ICC stream.
+	intentN := 0
+	intents, ok := r.resolve(r.Catalog()["OutputIntents"]).(Array)
+	if !ok || len(intents) == 0 {
 		add(-1, "the file must declare an output intent",
 			"the catalog has none")
+	} else {
+		foundPDFA := false
+		hasProfile := false
+		for _, item := range intents {
+			if od, ok := r.resolve(item).(Dict); ok {
+				if r.resolve(od["S"]) == Name("GTS_PDFA1") {
+					foundPDFA = true
+					if profStm, ok := r.resolve(od["DestOutputProfile"]).(*rawStream); ok {
+						hasProfile = true
+						if n, ok := toInt(r.resolve(profStm.dict["N"])); ok && n > 0 {
+							intentN = n
+						} else if profBytes, err := r.decodeStream(profStm.dict, profStm.data); err == nil {
+							if icc, err := parseICCProfile(profBytes); err == nil {
+								intentN = icc.channels
+							}
+						}
+					}
+				}
+			}
+		}
+		if !foundPDFA {
+			add(-1, "the file must declare a GTS_PDFA1 output intent", "no /OutputIntents entry has /S /GTS_PDFA1")
+		} else if !hasProfile {
+			add(-1, "the output intent must embed /DestOutputProfile", "GTS_PDFA1 OutputIntent has no ICC stream")
+		}
 	}
-	// An action that reaches outside the document is exactly what the
-	// profile is for keeping out.
+	// ISO 19005-1 §6.7.3: /Info dictionary entries must match XMP metadata when both are present.
+	if len(x.Raw) > 0 && r.trailer["Info"] != nil {
+		pdfaCheckInfoXMPSync(r, x, add)
+	}
+	// Forbidden actions: OpenAction, catalog /AA, and /Names /JavaScript.
 	if r.Catalog()["OpenAction"] != nil {
 		if d, ok := r.resolve(r.Catalog()["OpenAction"]).(Dict); ok {
-			if s := r.resolve(d["S"]); s == Name("Launch") || s == Name("JavaScript") ||
-				s == Name("URI") {
+			if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s) {
 				add(-1, "the file must not act on being opened", fmt.Sprint(s))
 			}
 		}
 	}
-	if names, ok := r.resolve(r.Catalog()["Names"]).(Dict); ok {
-		if names["JavaScript"] != nil {
-			add(-1, "the file must not carry scripts", "it has a JavaScript tree")
+	if aa, ok := r.resolve(r.Catalog()["AA"]).(Dict); ok {
+		for k, av := range aa {
+			if d, ok := r.resolve(av).(Dict); ok {
+				if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+					add(-1, "forbidden catalog additional action", fmt.Sprintf("/AA /%s triggers /%s", k, s))
+				}
+			}
 		}
 	}
+	names, _ := r.resolve(r.Catalog()["Names"]).(Dict)
+	if names != nil && names["JavaScript"] != nil {
+		add(-1, "the file must not carry scripts", "it has a JavaScript tree")
+	}
+	// Embedded files and optional content rules per PDF/A part.
+	hasEF := names != nil && names["EmbeddedFiles"] != nil
+	hasAF := false
+	if af, ok := r.resolve(r.Catalog()["AF"]).(Array); ok && len(af) > 0 {
+		hasAF = true
+	}
+	if pdfaForbidsTransparency(level) {
+		if hasEF || hasAF {
+			add(-1, "PDF/A-1 forbids embedded files", "document contains /EmbeddedFiles or /AF")
+		}
+		if r.Catalog()["OCProperties"] != nil {
+			add(-1, "PDF/A-1 forbids optional content", "catalog carries /OCProperties")
+		}
+	}
+	if level == PDFA4 && (hasEF || hasAF) {
+		add(-1, "PDF/A-4 forbids embedded files unless level f or e", "document contains /EmbeddedFiles or /AF")
+	}
+	if (level == PDFA3b || level == PDFA3u || level == PDFA3a || level == PDFA4f) && hasEF && !hasAF {
+		add(-1, "PDF/A-3 and PDF/A-4f require /AF associated-file links for embedded files", "missing catalog /AF array")
+	}
 
-	// Every font on every page has to travel with the file.
+	// Per-page checks: fonts, transparency, forbidden filters, and annotations/actions.
 	seen := map[string]bool{}
 	for page := 0; page < len(r.pages); page++ {
+		pd := r.pages[page].dict
 		res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
 		fonts, _ := r.resolve(res["Font"]).(Dict)
 		for name, v := range fonts {
@@ -197,14 +360,274 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 			if !fontIsEmbedded(r, d) {
 				add(page, "every font must be embedded",
 					fmt.Sprintf("/%s is %s, which the file does not carry", name, base))
+			} else {
+				// ISO 19005-1 §6.3.5-6.3.6 / 19005-2 §6.2.11.4-5: check embedded glyph
+				// widths against /W or /Widths, /CIDToGIDMap, and /CIDSet completeness.
+				pdfaCheckFontWidthsAndCID(r, page, name, d, add)
 			}
-			if level == PDFA2u && !fontHasToUnicode(r, d) {
+			if pdfaRequiresUnicode(level) && !fontHasToUnicode(r, d) {
 				add(page, "every font must map its glyphs to characters",
 					fmt.Sprintf("/%s has no ToUnicode map", name))
 			}
 		}
+		// ISO 19005-1 §6.2.3.3 / 19005-2 §6.2.4.3: device colour spaces must match OutputIntent.
+		pdfaCheckColorSpaces(r, page, res, intentN, add)
+		// Check content stream and XObject filters against PDF/A rules.
+		checkStreamFilters := func(stm *rawStream, where string) {
+			if stm == nil {
+				return
+			}
+			for _, f := range streamFilterNames(r, stm.dict["Filter"]) {
+				if f == "LZWDecode" || f == "Crypt" {
+					add(page, "forbidden stream filter in PDF/A", fmt.Sprintf("%s uses /%s", where, f))
+				} else if pdfaForbidsTransparency(level) && (f == "JPXDecode" || f == "JBIG2Decode") {
+					add(page, "PDF/A-1 forbids JPEG 2000 and JBIG2 filters", fmt.Sprintf("%s uses /%s", where, f))
+				}
+			}
+		}
+		for _, stm := range r.pageContentStreams(page) {
+			checkStreamFilters(stm, "page content")
+		}
+		if xos, ok := r.resolve(res["XObject"]).(Dict); ok {
+			for k, xv := range xos {
+				stm, ok := r.resolve(xv).(*rawStream)
+				if !ok {
+					continue
+				}
+				checkStreamFilters(stm, fmt.Sprintf("XObject /%s", k))
+				if pdfaForbidsTransparency(level) {
+					if sm := stm.dict["SMask"]; sm != nil {
+						if n, ok := r.resolve(sm).(Name); !ok || n != "None" {
+							add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("XObject /%s has /SMask", k))
+						}
+					}
+					if grp, ok := r.resolve(stm.dict["Group"]).(Dict); ok && r.resolve(grp["S"]) == Name("Transparency") {
+						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("XObject /%s has transparency /Group", k))
+					}
+				}
+			}
+		}
+		if aa, ok := r.resolve(pd["AA"]).(Dict); ok {
+			for k, av := range aa {
+				if d, ok := r.resolve(av).(Dict); ok {
+					if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+						add(page, "forbidden page additional action", fmt.Sprintf("/AA /%s triggers /%s", k, s))
+					}
+				}
+			}
+		}
+		if annots, ok := r.resolve(pd["Annots"]).(Array); ok {
+			for _, av := range annots {
+				ad, ok := r.resolve(av).(Dict)
+				if !ok {
+					continue
+				}
+				sub, _ := r.resolve(ad["Subtype"]).(Name)
+				if (sub == "3D" || sub == "RichMedia") && level != PDFA4e {
+					add(page, "3D and RichMedia annotations require PDF/A-4e", fmt.Sprintf("annotation /%s", sub))
+				}
+				if act, ok := r.resolve(ad["A"]).(Dict); ok {
+					if s, ok := r.resolve(act["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+						add(page, "forbidden annotation action", fmt.Sprintf("annotation /%s triggers /%s", sub, s))
+					}
+				}
+				if aa, ok := r.resolve(ad["AA"]).(Dict); ok {
+					for k, aav := range aa {
+						if act, ok := r.resolve(aav).(Dict); ok {
+							if s, ok := r.resolve(act["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+								add(page, "forbidden annotation additional action", fmt.Sprintf("/AA /%s triggers /%s", k, s))
+							}
+						}
+					}
+				}
+			}
+		}
+		if pdfaForbidsTransparency(level) {
+			if grp, ok := r.resolve(pd["Group"]).(Dict); ok && r.resolve(grp["S"]) == Name("Transparency") {
+				add(page, "PDF/A-1 forbids transparency", "page declares a transparency /Group")
+			}
+			if egs, ok := r.resolve(res["ExtGState"]).(Dict); ok {
+				for k, gv := range egs {
+					gd, ok := r.resolve(gv).(Dict)
+					if !ok {
+						continue
+					}
+					if ca, ok := toFloat(r.resolve(gd["ca"])); ok && ca < 1 {
+						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s sets ca=%g", k, ca))
+					}
+					if CA, ok := toFloat(r.resolve(gd["CA"])); ok && CA < 1 {
+						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s sets CA=%g", k, CA))
+					}
+					if bm, ok := r.resolve(gd["BM"]).(Name); ok && bm != "Normal" && bm != "Compatible" {
+						add(page, "PDF/A-1 forbids blend modes", fmt.Sprintf("ExtGState /%s sets BM=/%s", k, bm))
+					}
+					if sm, has := gd["SMask"]; has {
+						if n, ok := r.resolve(sm).(Name); !ok || n != "None" {
+							add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s carries /SMask", k))
+						}
+					}
+				}
+			}
+		}
 	}
 	return out
+}
+
+func isPDFAForbiddenAction(s Name) bool {
+	switch s {
+	case "Launch", "JavaScript", "Sound", "Movie", "ResetForm", "ImportData",
+		"Hide", "SetOCGState", "Rendition", "Trans", "GoTo3DView", "URI":
+		return true
+	}
+	return false
+}
+
+func pdfHasBinaryHeaderComment(data []byte) bool {
+	if len(data) < 12 {
+		return false
+	}
+	nl := strings.IndexByte(string(head(data, 64)), '\n')
+	if nl < 0 || nl+1 >= len(data) {
+		return false
+	}
+	line2 := data[nl+1:]
+	if len(line2) > 64 {
+		line2 = line2[:64]
+	}
+	if len(line2) == 0 || line2[0] != '%' {
+		return false
+	}
+	high := 0
+	for _, b := range line2[1:] {
+		if b == '\r' || b == '\n' {
+			break
+		}
+		if b >= 0x80 {
+			high++
+		}
+	}
+	return high >= 4
+}
+
+func pdfaValidateXMPID(x XMP, level PDFAConformance) string {
+	if pdfaIsPart4(level) {
+		if x.PDFAPart != "4" {
+			return fmt.Sprintf("pdfaid:part is %q, want \"4\"", x.PDFAPart)
+		}
+		if x.PDFARev == "" {
+			return "missing pdfaid:rev"
+		}
+		conf := strings.ToLower(x.PDFAConformance)
+		if level == PDFA4f && conf != "f" {
+			return fmt.Sprintf("pdfaid:conformance is %q, want \"f\"", x.PDFAConformance)
+		}
+		if level == PDFA4e && conf != "e" {
+			return fmt.Sprintf("pdfaid:conformance is %q, want \"e\"", x.PDFAConformance)
+		}
+		return ""
+	}
+	if len(level) < 2 {
+		return ""
+	}
+	wantPart := string(level[0])
+	wantConf := strings.ToUpper(string(level[1]))
+	if x.PDFAPart != "" && x.PDFAPart != wantPart {
+		return fmt.Sprintf("pdfaid:part is %q, want %q", x.PDFAPart, wantPart)
+	}
+	gotConf := strings.ToUpper(x.PDFAConformance)
+	if gotConf != "" {
+		// Conformance hierarchy: A >= U >= B (a 2U or 2A document also satisfies 2B).
+		rank := func(c string) int {
+			switch c {
+			case "B":
+				return 1
+			case "U":
+				return 2
+			case "A":
+				return 3
+			}
+			return 0
+		}
+		if rank(gotConf) < rank(wantConf) {
+			return fmt.Sprintf("pdfaid:conformance is %q, which does not meet %q", x.PDFAConformance, wantConf)
+		}
+	}
+	return ""
+}
+
+func streamFilterNames(r *Reader, v any) []Name {
+	switch f := r.resolve(v).(type) {
+	case Name:
+		return []Name{f}
+	case Array:
+		out := make([]Name, 0, len(f))
+		for _, item := range f {
+			if n, ok := r.resolve(item).(Name); ok {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func (r *Reader) pageContentStreams(page int) []*rawStream {
+	if page < 0 || page >= len(r.pages) {
+		return nil
+	}
+	switch c := r.resolve(r.pages[page].dict["Contents"]).(type) {
+	case *rawStream:
+		return []*rawStream{c}
+	case Array:
+		var out []*rawStream
+		for _, item := range c {
+			if s, ok := r.resolve(item).(*rawStream); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// pdfaExtensionXMP emits ISO 19005-1 §6.7.8 XMP extension schema descriptions
+// for non-core namespaces (pdfuaid, pdfxid) whenever combined with PDF/A or PDF/UA.
+func pdfaExtensionXMP(pdfa PDFAConformance, pdfx PDFXConformance, pdfua PDFUAConformance) string {
+	needUA := pdfua != "" && (pdfa != "" || pdfua == PDFUA1 || pdfua == PDFUA2)
+	needX := pdfx != "" && pdfa != ""
+	if !needUA && !needX {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("   <pdfaExtension:schemas\n")
+	b.WriteString("     xmlns:pdfaExtension=\"http://www.aiim.org/pdfa/ns/extension/\"\n")
+	b.WriteString("     xmlns:pdfaSchema=\"http://www.aiim.org/pdfa/ns/schema#\"\n")
+	b.WriteString("     xmlns:pdfaProperty=\"http://www.aiim.org/pdfa/ns/property#\">\n")
+	b.WriteString("    <rdf:Bag>\n")
+	if needUA {
+		b.WriteString("     <rdf:li rdf:parseType=\"Resource\">\n")
+		b.WriteString("      <pdfaSchema:schema>PDF/UA Universal Accessibility Schema</pdfaSchema:schema>\n")
+		b.WriteString("      <pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>\n")
+		b.WriteString("      <pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>\n")
+		b.WriteString("      <pdfaSchema:property><rdf:Seq>\n")
+		b.WriteString("       <rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>part</pdfaProperty:name><pdfaProperty:valueType>Integer</pdfaProperty:valueType><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Part of ISO 14289 standard</pdfaProperty:description></rdf:li>\n")
+		b.WriteString("       <rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>rev</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>Four-digit year of the date of publication or revision</pdfaProperty:description></rdf:li>\n")
+		b.WriteString("      </rdf:Seq></pdfaSchema:property>\n")
+		b.WriteString("     </rdf:li>\n")
+	}
+	if needX {
+		b.WriteString("     <rdf:li rdf:parseType=\"Resource\">\n")
+		b.WriteString("      <pdfaSchema:schema>PDF/X ID Schema</pdfaSchema:schema>\n")
+		b.WriteString("      <pdfaSchema:namespaceURI>http://www.npes.org/pdfx/ns/id/</pdfaSchema:namespaceURI>\n")
+		b.WriteString("      <pdfaSchema:prefix>pdfxid</pdfaSchema:prefix>\n")
+		b.WriteString("      <pdfaSchema:property><rdf:Seq>\n")
+		b.WriteString("       <rdf:li rdf:parseType=\"Resource\"><pdfaProperty:name>GTS_PDFXVersion</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>internal</pdfaProperty:category><pdfaProperty:description>ID of PDF/X standard</pdfaProperty:description></rdf:li>\n")
+		b.WriteString("      </rdf:Seq></pdfaSchema:property>\n")
+		b.WriteString("     </rdf:li>\n")
+	}
+	b.WriteString("    </rdf:Bag>\n")
+	b.WriteString("   </pdfaExtension:schemas>\n")
+	return b.String()
 }
 
 // fontIsEmbedded reports whether a font dictionary carries its program.
@@ -248,4 +671,247 @@ func fontHasToUnicode(r *Reader, dict Dict) bool {
 		return true
 	}
 	return false
+}
+
+// pdfaCheckInfoXMPSync verifies ISO 19005-1 §6.7.3 metadata synchronization
+// between the trailer /Info dictionary and the catalog XMP packet.
+func pdfaCheckInfoXMPSync(r *Reader, x XMP, add func(int, string, string)) {
+	info := r.Info()
+	check := func(field, infoVal, xmpVal string) {
+		iv := strings.TrimSpace(infoVal)
+		xv := strings.TrimSpace(xmpVal)
+		if iv != "" && xv != "" && iv != xv {
+			add(-1, "Info dictionary and XMP metadata must agree",
+				fmt.Sprintf("/%s is %q in Info but %q in XMP", field, iv, xv))
+		}
+	}
+	check("Title", info.Title, x.Title)
+	check("Author", info.Author, x.Author)
+	check("Subject", info.Subject, x.Subject)
+	check("Keywords", info.Keywords, x.Keywords)
+	check("Creator", info.Creator, x.Creator)
+	check("Producer", info.Producer, x.Producer)
+}
+
+// pdfaCheckFontWidthsAndCID verifies ISO 19005-1 §6.3.5-6.3.6 / ISO 19005-2
+// §6.2.11.4-5: /CIDToGIDMap presence on Type 2 CIDFonts, /CIDSet coverage when
+// present, and consistency between declared /W or /Widths and embedded TTF metrics.
+func pdfaCheckFontWidthsAndCID(r *Reader, page int, name Name, dict Dict, add func(int, string, string)) {
+	sub, _ := r.resolve(dict["Subtype"]).(Name)
+	if sub == "Type0" {
+		descArr, ok := r.resolve(dict["DescendantFonts"]).(Array)
+		if !ok || len(descArr) == 0 {
+			return
+		}
+		cidFont, ok := r.resolve(descArr[0]).(Dict)
+		if !ok {
+			return
+		}
+		cidSub, _ := r.resolve(cidFont["Subtype"]).(Name)
+		fd, _ := r.resolve(cidFont["FontDescriptor"]).(Dict)
+		cidWidths := parsePDFCIDWidths(r, cidFont["W"])
+
+		if cidSub == "CIDFontType2" {
+			ctg := r.resolve(cidFont["CIDToGIDMap"])
+			if ctg == nil {
+				add(page, "Type 2 CIDFont must specify /CIDToGIDMap",
+					fmt.Sprintf("/%s lacks /CIDToGIDMap", name))
+			}
+			// If /CIDSet is present, every CID declared in /W must have its bit set.
+			if fd != nil {
+				if cidSetStm, ok := r.resolve(fd["CIDSet"]).(*rawStream); ok && len(cidWidths) > 0 {
+					if bits, err := r.decodeStream(cidSetStm.dict, cidSetStm.data); err == nil {
+						for cid := range cidWidths {
+							if cid < 0 {
+								continue
+							}
+							byteIdx := cid / 8
+							bitMask := byte(0x80 >> uint(cid%8))
+							if byteIdx >= len(bits) || bits[byteIdx]&bitMask == 0 {
+								add(page, "/CIDSet must cover every CID used by the font",
+									fmt.Sprintf("/%s omits CID %d from /CIDSet", name, cid))
+								break
+							}
+						}
+					}
+				}
+			}
+			// Compare /W widths against embedded TrueType hmtx advances (tolerance <= 1.5/1000).
+			if fd != nil && len(cidWidths) > 0 {
+				if ff2, ok := r.resolve(fd["FontFile2"]).(*rawStream); ok {
+					if ttfBytes, err := r.decodeStream(ff2.dict, ff2.data); err == nil {
+						if tf, err := parseTTF(ttfBytes); err == nil && tf.unitsPerEm > 0 {
+							var ctgBytes []byte
+							if ctgStm, ok := ctg.(*rawStream); ok {
+								ctgBytes, _ = r.decodeStream(ctgStm.dict, ctgStm.data)
+							}
+							for cid, declW := range cidWidths {
+								gid := cid
+								if ctgBytes != nil {
+									if cid*2+1 >= len(ctgBytes) {
+										continue
+									}
+									gid = int(binary.BigEndian.Uint16(ctgBytes[cid*2 : cid*2+2]))
+								}
+								if gid < 0 || gid >= len(tf.advances) {
+									continue
+								}
+								embW := float64(tf.advances[gid]) * 1000.0 / float64(tf.unitsPerEm)
+								if math.Abs(declW-embW) > 1.5 {
+									add(page, "font widths must match the embedded font program",
+										fmt.Sprintf("/%s CID %d declares width %.1f vs embedded %.1f", name, cid, declW, embW))
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+
+	// Simple TrueType font width consistency check.
+	if sub == "TrueType" {
+		fd, _ := r.resolve(dict["FontDescriptor"]).(Dict)
+		widthsArr, okW := r.resolve(dict["Widths"]).(Array)
+		firstChar, okF := toInt(r.resolve(dict["FirstChar"]))
+		if fd == nil || !okW || !okF {
+			return
+		}
+		ff2, ok := r.resolve(fd["FontFile2"]).(*rawStream)
+		if !ok {
+			return
+		}
+		ttfBytes, err := r.decodeStream(ff2.dict, ff2.data)
+		if err != nil {
+			return
+		}
+		tf, err := parseTTF(ttfBytes)
+		if err != nil || tf.unitsPerEm <= 0 {
+			return
+		}
+		for i, wv := range widthsArr {
+			declW, ok := toFloat(r.resolve(wv))
+			if !ok {
+				continue
+			}
+			code := firstChar + i
+			if code < 32 || code > 126 {
+				continue
+			}
+			gid, exists := tf.cmap[rune(code)]
+			if !exists || int(gid) >= len(tf.advances) {
+				continue
+			}
+			embW := float64(tf.advances[gid]) * 1000.0 / float64(tf.unitsPerEm)
+			if math.Abs(declW-embW) > 1.5 {
+				add(page, "font widths must match the embedded font program",
+					fmt.Sprintf("/%s char %d declares width %.1f vs embedded %.1f", name, code, declW, embW))
+				break
+			}
+		}
+	}
+}
+
+func parsePDFCIDWidths(r *Reader, v any) map[int]float64 {
+	arr, ok := r.resolve(v).(Array)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make(map[int]float64)
+	for i := 0; i < len(arr); {
+		cStart, ok := toInt(r.resolve(arr[i]))
+		if !ok || i+1 >= len(arr) {
+			break
+		}
+		next := r.resolve(arr[i+1])
+		if list, ok := next.(Array); ok {
+			for j, wv := range list {
+				if w, ok := toFloat(r.resolve(wv)); ok {
+					out[cStart+j] = w
+				}
+			}
+			i += 2
+			continue
+		}
+		if i+2 < len(arr) {
+			cEnd, okE := toInt(next)
+			w, okW := toFloat(r.resolve(arr[i+2]))
+			if okE && okW && cEnd >= cStart && cEnd-cStart < 65536 {
+				for c := cStart; c <= cEnd; c++ {
+					out[c] = w
+				}
+			}
+			i += 3
+			continue
+		}
+		break
+	}
+	return out
+}
+
+// pdfaCheckColorSpaces verifies ISO 19005-1 §6.2.3.3 / ISO 19005-2 §6.2.4.3:
+// uncalibrated DeviceRGB and DeviceCMYK must match the OutputIntent ICC profile
+// colour space unless overridden by DefaultRGB / DefaultCMYK.
+func pdfaCheckColorSpaces(r *Reader, page int, res Dict, intentN int, add func(int, string, string)) {
+	var hasDefRGB, hasDefCMYK bool
+	if csDict, ok := r.resolve(res["ColorSpace"]).(Dict); ok {
+		hasDefRGB = csDict["DefaultRGB"] != nil
+		hasDefCMYK = csDict["DefaultCMYK"] != nil
+	}
+	var usesRGB, usesCMYK bool
+	if content, err := r.pageContent(r.pages[page].dict); err == nil && len(content) > 0 {
+		tokens := tokenizeContent(content)
+		var prevName Name
+		for _, tok := range tokens {
+			if op, isOp := tok.val.(opKeyword); isOp {
+				switch op {
+				case "rg", "RG":
+					usesRGB = true
+				case "k", "K":
+					usesCMYK = true
+				case "cs", "CS":
+					if prevName == "DeviceRGB" {
+						usesRGB = true
+					} else if prevName == "DeviceCMYK" {
+						usesCMYK = true
+					}
+				}
+				prevName = ""
+			} else if n, ok := tok.val.(Name); ok {
+				prevName = n
+			}
+		}
+	}
+	if xos, ok := r.resolve(res["XObject"]).(Dict); ok {
+		for _, xv := range xos {
+			stm, ok := r.resolve(xv).(*rawStream)
+			if !ok || r.resolve(stm.dict["Subtype"]) != Name("Image") {
+				continue
+			}
+			switch cs := r.resolve(stm.dict["ColorSpace"]).(type) {
+			case Name:
+				if cs == "DeviceRGB" || cs == "RGB" {
+					usesRGB = true
+				} else if cs == "DeviceCMYK" || cs == "CMYK" {
+					usesCMYK = true
+				}
+			}
+		}
+	}
+	uncalRGB := usesRGB && !hasDefRGB
+	uncalCMYK := usesCMYK && !hasDefCMYK
+	if uncalRGB && uncalCMYK {
+		add(page, "uncalibrated DeviceRGB and DeviceCMYK cannot both be used in PDF/A",
+			"page uses both DeviceRGB and DeviceCMYK without DefaultRGB/DefaultCMYK")
+	}
+	if uncalRGB && intentN != 0 && intentN != 3 {
+		add(page, "DeviceRGB requires an RGB OutputIntent or DefaultRGB",
+			fmt.Sprintf("page uses DeviceRGB but OutputIntent has %d channels", intentN))
+	}
+	if uncalCMYK && intentN != 0 && intentN != 4 {
+		add(page, "DeviceCMYK requires a CMYK OutputIntent or DefaultCMYK",
+			fmt.Sprintf("page uses DeviceCMYK but OutputIntent has %d channels", intentN))
+	}
 }

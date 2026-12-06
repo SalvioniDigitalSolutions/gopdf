@@ -44,6 +44,59 @@ type cffOutlines struct {
 	encoding      [256]uint16
 	encodingNames [256]string
 	hasEncoding   bool
+
+	// CFF2 variable outlines (OpenType CFF2 + ItemVariationStore).
+	isCFF2    bool
+	vstore    *cff2VarStore
+	varCoords []float64
+	fdVSIndex []int
+}
+
+// cff2VarStore holds an OpenType ItemVariationStore parsed from a CFF2 vstore.
+type cff2VarStore struct {
+	axisCount int
+	regions   [][]cff2AxisRegion // [regionIdx][axisIdx]
+	dataRegs  [][]int            // [vsindex] -> region indices
+}
+
+type cff2AxisRegion struct {
+	start, peak, end float64
+}
+
+func (vs *cff2VarStore) scalarsFor(vsIdx int, coords []float64) []float64 {
+	if vs == nil || vsIdx < 0 || vsIdx >= len(vs.dataRegs) {
+		return nil
+	}
+	regIdxs := vs.dataRegs[vsIdx]
+	out := make([]float64, len(regIdxs))
+	if len(coords) == 0 {
+		return out
+	}
+	for i, rIdx := range regIdxs {
+		if rIdx < 0 || rIdx >= len(vs.regions) {
+			continue
+		}
+		reg := vs.regions[rIdx]
+		s := 1.0
+		for a := 0; a < len(reg) && a < len(coords); a++ {
+			c := coords[a]
+			r := reg[a]
+			if r.peak == 0 || c == r.peak {
+				continue
+			}
+			if c == 0 || c < r.start || c > r.end {
+				s = 0
+				break
+			}
+			if c < r.peak && r.peak > r.start {
+				s *= (c - r.start) / (r.peak - r.start)
+			} else if c > r.peak && r.end > r.peak {
+				s *= (r.end - c) / (r.end - r.peak)
+			}
+		}
+		out[i] = s
+	}
+	return out
 }
 
 // numGlyphs is how many glyphs the font defines.
@@ -62,10 +115,13 @@ func (c *cffOutlines) gidForCID(cid uint16) (uint16, bool) {
 	return 0, false
 }
 
-// parseCFFOutlines reads a bare CFF font program.
+// parseCFFOutlines reads a bare CFF or CFF2 font program.
 func parseCFFOutlines(data []byte) (*cffOutlines, error) {
 	if len(data) < 4 {
 		return nil, errTTF
+	}
+	if data[0] == 2 {
+		return parseCFF2Outlines(data, nil)
 	}
 	hdrSize := int(data[2])
 	names, err := parseCFFIndex(data, hdrSize)
@@ -389,12 +445,16 @@ func (c *cffOutlines) outlineWithSeac(gid uint16, allowSeac bool) *glyphOutline 
 		return nil
 	}
 	local := c.lsubrs
+	vsIdx := 0
 	if c.fdSelect != nil && int(gid) < len(c.fdSelect) {
 		if fd := int(c.fdSelect[gid]); fd < len(c.fdSubrs) {
 			local = c.fdSubrs[fd]
+			if fd < len(c.fdVSIndex) {
+				vsIdx = c.fdVSIndex[fd]
+			}
 		}
 	}
-	r := &type2Run{font: c, local: local, inSeac: !allowSeac}
+	r := &type2Run{font: c, local: local, inSeac: !allowSeac, haveW: c.isCFF2, vsIndex: vsIdx}
 	r.exec(c.charstrings[gid], 0)
 	r.closeContour()
 	if len(r.out.contours) == 0 {
@@ -418,6 +478,7 @@ type type2Run struct {
 	ops     int
 	trans   []float64 // the transient array used by put/get
 	started bool
+	vsIndex int // active CFF2 ItemVariationStore index
 }
 
 const (
@@ -514,7 +575,11 @@ func (r *type2Run) exec(cs []byte, depth int) {
 				v = float64(int32(be32(cs, i+1))) / 65536
 				i += 5
 			}
-			if len(r.stack) < 48 {
+			maxStack := 48
+			if r.font.isCFF2 {
+				maxStack = 513
+			}
+			if len(r.stack) < maxStack {
 				r.stack = append(r.stack, v)
 			}
 			continue
@@ -741,6 +806,33 @@ func (r *type2Run) exec(cs []byte, depth int) {
 			}
 			r.stack = r.stack[:0]
 
+		case 15: // CFF2 vsindex
+			if r.font.isCFF2 && len(r.stack) >= 1 {
+				r.vsIndex = int(r.stack[len(r.stack)-1])
+				r.stack = r.stack[:len(r.stack)-1]
+			}
+
+		case 16: // CFF2 blend
+			if r.font.isCFF2 && len(r.stack) >= 1 {
+				k := int(r.stack[len(r.stack)-1])
+				r.stack = r.stack[:len(r.stack)-1]
+				scalars := r.font.vstore.scalarsFor(r.vsIndex, r.font.varCoords)
+				nReg := len(scalars)
+				need := k * (1 + nReg)
+				if k > 0 && need <= len(r.stack) {
+					baseOff := len(r.stack) - need
+					deltaOff := baseOff + k
+					for j := 0; j < k; j++ {
+						sum := r.stack[baseOff+j]
+						for reg := 0; reg < nReg; reg++ {
+							sum += r.stack[deltaOff+j*nReg+reg] * scalars[reg]
+						}
+						r.stack[baseOff+j] = sum
+					}
+					r.stack = r.stack[:baseOff+k]
+				}
+			}
+
 		default:
 			// Arithmetic and storage operators appear in almost no real
 			// font; clearing the stack keeps a charstring that uses one
@@ -912,4 +1004,355 @@ var cffExpertSubsetCharset = [...]uint16{
 	301, 302, 305, 314, 315, 158, 155, 163, 320, 321, 322, 323, 324, 325, 326, 150,
 	164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
 	341, 342, 343, 344, 345, 346,
+}
+
+// --- OpenType CFF2 variable outlines ---
+
+// parseCFF2Index reads a CFF2 INDEX (32-bit count followed by 1-byte offSize).
+func parseCFF2Index(data []byte, off int) (*cffIndex, error) {
+	if off < 0 || off+4 > len(data) {
+		return nil, errCFF
+	}
+	count := int(be32(data, off))
+	if count == 0 {
+		return &cffIndex{end: off + 4}, nil
+	}
+	if count < 0 || count > 65536 || off+5 > len(data) {
+		return nil, errCFF
+	}
+	offSize := int(data[off+4])
+	if offSize < 1 || offSize > 4 {
+		return nil, errCFF
+	}
+	base := off + 5
+	if base+(count+1)*offSize > len(data) {
+		return nil, errCFF
+	}
+	readOff := func(i int) int {
+		v := 0
+		for k := 0; k < offSize; k++ {
+			v = v<<8 | int(data[base+i*offSize+k])
+		}
+		return v
+	}
+	dataStart := base + (count+1)*offSize - 1
+	idx := &cffIndex{items: make([][]byte, count)}
+	for i := 0; i < count; i++ {
+		lo, hi := readOff(i), readOff(i+1)
+		if lo < 1 || hi < lo || dataStart+hi > len(data) {
+			return nil, errCFF
+		}
+		idx.items[i] = data[dataStart+lo : dataStart+hi]
+	}
+	idx.end = dataStart + readOff(count)
+	if idx.end > len(data) {
+		return nil, errCFF
+	}
+	return idx, nil
+}
+
+// parseCFF2Outlines parses an OpenType CFF2 table (header major=2, Top DICT,
+// Global Subrs INDEX, CharStrings INDEX, FDArray/FDSelect, and ItemVariationStore).
+func parseCFF2Outlines(data []byte, varCoords []float64) (*cffOutlines, error) {
+	if len(data) < 5 || data[0] != 2 {
+		return nil, errCFF
+	}
+	hdrSize := int(data[2])
+	topDictLen := int(be16(data, 3))
+	if hdrSize < 5 || hdrSize+topDictLen > len(data) {
+		return nil, errCFF
+	}
+	top, err := parseCFFDict(data[hdrSize : hdrSize+topDictLen])
+	if err != nil {
+		return nil, err
+	}
+	gsubrIdx, err := parseCFF2Index(data, hdrSize+topDictLen)
+	if err != nil {
+		return nil, err
+	}
+	out := &cffOutlines{
+		gsubrs:     gsubrIdx.items,
+		fontMatrix: matrix{0.001, 0, 0, 0.001, 0, 0},
+		isCFF2:     true,
+		varCoords:  varCoords,
+	}
+	if e := dictEntry(top, 1207); e != nil {
+		if o := cffReals(e.operands); len(o) == 6 {
+			out.fontMatrix = matrix{o[0], o[1], o[2], o[3], o[4], o[5]}
+		}
+	}
+	cs := dictEntry(top, 17)
+	if cs == nil || len(cs.values) != 1 {
+		return nil, errCFF
+	}
+	csIdx, err := parseCFF2Index(data, cs.values[0])
+	if err != nil {
+		return nil, err
+	}
+	out.charstrings = csIdx.items
+
+	// Optional vstore (operator 24): uint16 length followed by ItemVariationStore.
+	if vs := dictEntry(top, 24); vs != nil && len(vs.values) == 1 {
+		out.vstore = parseCFF2VarStore(data, vs.values[0])
+	}
+
+	// FDArray (12 36): CFF2 INDEX of Font DICTs, each carrying Private (18).
+	if e := dictEntry(top, 1236); e != nil && len(e.values) == 1 {
+		if fdIdx, err := parseCFF2Index(data, e.values[0]); err == nil {
+			for _, item := range fdIdx.items {
+				fd, err := parseCFFDict(item)
+				if err != nil {
+					out.fdSubrs = append(out.fdSubrs, nil)
+					out.fdVSIndex = append(out.fdVSIndex, 0)
+					continue
+				}
+				subrs, vsIdx := readCFF2Private(data, fd)
+				out.fdSubrs = append(out.fdSubrs, subrs)
+				out.fdVSIndex = append(out.fdVSIndex, vsIdx)
+			}
+			if len(out.fdSubrs) == 1 {
+				out.lsubrs = out.fdSubrs[0]
+			}
+		}
+	}
+	// FDSelect (12 37): format 0, 3, or CFF2 format 4.
+	if e := dictEntry(top, 1237); e != nil && len(e.values) == 1 {
+		out.fdSelect = parseCFF2FDSelect(data, e.values[0], len(out.charstrings))
+	}
+	return out, nil
+}
+
+func readCFF2Private(data []byte, parent []cffDictEntry) (subrs [][]byte, vsIndex int) {
+	priv := dictEntry(parent, 18)
+	if priv == nil || len(priv.values) < 2 {
+		return nil, 0
+	}
+	pSize, pOff := priv.values[0], priv.values[1]
+	if pOff < 0 || pSize <= 0 || pOff+pSize > len(data) {
+		return nil, 0
+	}
+	pd, err := parseCFFDict(data[pOff : pOff+pSize])
+	if err != nil {
+		return nil, 0
+	}
+	if e := dictEntry(pd, 22); e != nil && len(e.values) >= 1 {
+		vsIndex = e.values[0]
+	}
+	if e := dictEntry(pd, 19); e != nil && len(e.values) >= 1 {
+		if idx, err := parseCFF2Index(data, pOff+e.values[0]); err == nil {
+			subrs = idx.items
+		}
+	}
+	return subrs, vsIndex
+}
+
+func parseCFF2FDSelect(data []byte, off, nGlyphs int) []uint8 {
+	if off < 0 || off >= len(data) || nGlyphs <= 0 {
+		return nil
+	}
+	if data[off] == 4 { // CFF2 Format 4 (32-bit range boundaries)
+		if off+5 > len(data) {
+			return nil
+		}
+		nRanges := int(be32(data, off+1))
+		if nRanges <= 0 || off+5+nRanges*6+4 > len(data) {
+			return nil
+		}
+		out := make([]uint8, nGlyphs)
+		p := off + 5
+		for i := 0; i < nRanges; i++ {
+			first := int(be32(data, p))
+			fd := uint8(be16(data, p+4))
+			p += 6
+			next := int(be32(data, p))
+			for g := first; g < next && g < nGlyphs; g++ {
+				if g >= 0 {
+					out[g] = fd
+				}
+			}
+		}
+		return out
+	}
+	return parseFDSelect(data, off, nGlyphs)
+}
+
+func parseCFF2VarStore(data []byte, off int) *cff2VarStore {
+	if off < 0 || off+2+8 > len(data) {
+		return nil
+	}
+	vsLen := int(be16(data, off))
+	base := off + 2
+	end := base + vsLen
+	if vsLen == 0 || end > len(data) {
+		end = len(data)
+	}
+	if base+8 > end || be16(data, base) != 1 { // format 1
+		return nil
+	}
+	regListOff := base + int(be32(data, base+2))
+	dataCount := int(be16(data, base+6))
+	if regListOff+4 > end || base+8+dataCount*4 > end {
+		return nil
+	}
+	axisCount := int(be16(data, regListOff))
+	regCount := int(be16(data, regListOff+2))
+	if axisCount <= 0 || regCount < 0 || regListOff+4+regCount*axisCount*6 > end {
+		return nil
+	}
+	regions := make([][]cff2AxisRegion, regCount)
+	rp := regListOff + 4
+	for r := 0; r < regCount; r++ {
+		axes := make([]cff2AxisRegion, axisCount)
+		for a := 0; a < axisCount; a++ {
+			axes[a] = cff2AxisRegion{
+				start: f2dot14(data, rp),
+				peak:  f2dot14(data, rp+2),
+				end:   f2dot14(data, rp+4),
+			}
+			rp += 6
+		}
+		regions[r] = axes
+	}
+	dataRegs := make([][]int, dataCount)
+	for i := 0; i < dataCount; i++ {
+		dOff := base + int(be32(data, base+8+i*4))
+		if dOff == base || dOff+6 > end {
+			continue
+		}
+		regIdxCount := int(be16(data, dOff+4))
+		if dOff+6+regIdxCount*2 > end {
+			continue
+		}
+		idxs := make([]int, regIdxCount)
+		for k := 0; k < regIdxCount; k++ {
+			idxs[k] = int(be16(data, dOff+6+k*2))
+		}
+		dataRegs[i] = idxs
+	}
+	return &cff2VarStore{axisCount: axisCount, regions: regions, dataRegs: dataRegs}
+}
+
+// buildStaticCFF1FromOutlines bakes evaluated CFF2 variable outlines into a
+// valid static CFF1 font program (keeping glyph IDs identical for Identity-H
+// embedding so every external PDF viewer renders the exact variable instance).
+func buildStaticCFF1FromOutlines(src *cffOutlines, used map[uint16]bool, numGlyphs int, psName string) []byte {
+	if numGlyphs <= 0 {
+		numGlyphs = len(src.charstrings)
+	}
+	charstrings := make([][]byte, numGlyphs)
+	for gid := 0; gid < numGlyphs; gid++ {
+		if gid != 0 && !used[uint16(gid)] {
+			charstrings[gid] = []byte{14} // endchar
+			continue
+		}
+		ol := src.outline(uint16(gid))
+		charstrings[gid] = encodeType2Outline(ol)
+	}
+	header := []byte{1, 0, 4, 4}
+	nameIdx := buildCFFIndex([][]byte{[]byte(psName)})
+	strIdx := buildCFFIndex(nil)
+	gsubrIdx := buildCFFIndex(nil)
+	csIdx := buildCFFIndex(charstrings)
+	// Format 0 charset mapping every glyph after .notdef to SID 1 ("space") as
+	// placeholder names for Identity-H CID embedding.
+	charset := make([]byte, 1)
+	if numGlyphs > 1 {
+		charset = make([]byte, 1+(numGlyphs-1)*2)
+		for g := 1; g < numGlyphs; g++ {
+			charset[1+(g-1)*2] = 0
+			charset[1+(g-1)*2+1] = 1
+		}
+	}
+	privDict := []byte{139, 20, 139, 21} // defaultWidthX=0, nominalWidthX=0
+
+	encInt32 := func(v int) []byte {
+		return []byte{29, byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}
+	}
+	buildTop := func(charsetOff, csOff, privOff int) []byte {
+		var d []byte
+		d = append(d, encInt32(charsetOff)...)
+		d = append(d, 15) // charset
+		d = append(d, encInt32(csOff)...)
+		d = append(d, 17) // CharStrings
+		d = append(d, encInt32(len(privDict))...)
+		d = append(d, encInt32(privOff)...)
+		d = append(d, 18) // Private
+		return buildCFFIndex([][]byte{d})
+	}
+	// Fixed 5-byte int32 operands keep topIdx length constant across passes.
+	topIdx := buildTop(0, 0, 0)
+	base := len(header) + len(nameIdx) + len(topIdx) + len(strIdx) + len(gsubrIdx)
+	charsetOff := base
+	csOff := charsetOff + len(charset)
+	privOff := csOff + len(csIdx)
+	topIdx = buildTop(charsetOff, csOff, privOff)
+
+	var out []byte
+	out = append(out, header...)
+	out = append(out, nameIdx...)
+	out = append(out, topIdx...)
+	out = append(out, strIdx...)
+	out = append(out, gsubrIdx...)
+	out = append(out, charset...)
+	out = append(out, csIdx...)
+	out = append(out, privDict...)
+	return out
+}
+
+func encodeType2Num(out []byte, v int) []byte {
+	switch {
+	case v >= -107 && v <= 107:
+		return append(out, byte(v+139))
+	case v >= 108 && v <= 1131:
+		v -= 108
+		return append(out, byte(v/256+247), byte(v%256))
+	case v >= -1131 && v <= -108:
+		v = -v - 108
+		return append(out, byte(v/256+251), byte(v%256))
+	default:
+		return append(out, 28, byte(v>>8), byte(v))
+	}
+}
+
+func encodeType2Outline(ol *glyphOutline) []byte {
+	if ol == nil || len(ol.contours) == 0 {
+		return []byte{14} // endchar
+	}
+	var out []byte
+	curX, curY := 0, 0
+	for _, c := range ol.contours {
+		if len(c.pts) == 0 {
+			continue
+		}
+		x0, y0 := int(c.pts[0].x+0.5), int(c.pts[0].y+0.5)
+		if c.pts[0].x < 0 {
+			x0 = int(c.pts[0].x - 0.5)
+		}
+		if c.pts[0].y < 0 {
+			y0 = int(c.pts[0].y - 0.5)
+		}
+		out = encodeType2Num(out, x0-curX)
+		out = encodeType2Num(out, y0-curY)
+		out = append(out, 21) // rmoveto
+		curX, curY = x0, y0
+		for _, pt := range c.pts[1:] {
+			px, py := int(pt.x+0.5), int(pt.y+0.5)
+			if pt.x < 0 {
+				px = int(pt.x - 0.5)
+			}
+			if pt.y < 0 {
+				py = int(pt.y - 0.5)
+			}
+			dx, dy := px-curX, py-curY
+			if dx == 0 && dy == 0 {
+				continue
+			}
+			out = encodeType2Num(out, dx)
+			out = encodeType2Num(out, dy)
+			out = append(out, 5) // rlineto
+			curX, curY = px, py
+		}
+	}
+	out = append(out, 14) // endchar
+	return out
 }

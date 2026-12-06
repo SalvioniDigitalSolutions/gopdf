@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"strconv"
+	"strings"
 )
 
 // Type 1 font outlines.
@@ -23,13 +24,15 @@ var errType1 = errors.New("gopdf: malformed Type 1 font program")
 // type1Outlines draws glyphs from an embedded Type 1 (or Multiple Master Type 1)
 // font program.
 type type1Outlines struct {
-	fontMatrix   matrix
-	encoding     [256]string
-	hasEncoding  bool
-	weightVector []float64 // Multiple Master Type 1 /WeightVector (§9.6.2.3)
-	subrs        [][]byte
-	charstrings  [][]byte
-	nameToGID    map[string]uint16
+	fontMatrix           matrix
+	encoding             [256]string
+	hasEncoding          bool
+	weightVector         []float64      // Multiple Master Type 1 /WeightVector (§9.6.2.3)
+	blendDesignPositions [][]float64    // /BlendDesignPositions [ [p0...] ... ]
+	blendDesignMap       [][][2]float64 // /BlendDesignMap [ [ [u0 n0] ... ] ... ]
+	subrs                [][]byte
+	charstrings          [][]byte
+	nameToGID            map[string]uint16
 }
 
 func (t *type1Outlines) numGlyphs() int { return len(t.charstrings) }
@@ -309,6 +312,16 @@ func parseType1Header(header []byte, out *type1Outlines) {
 				out.weightVector = wv
 			}
 
+		case "/BlendDesignPositions":
+			if pos := parseType1NestedFloatArrays(sc); len(pos) > 0 {
+				out.blendDesignPositions = pos
+			}
+
+		case "/BlendDesignMap":
+			if dm := parseType1DesignMap(sc); len(dm) > 0 {
+				out.blendDesignMap = dm
+			}
+
 		case "/Encoding":
 			next, ok := sc.nextToken()
 			if !ok {
@@ -360,6 +373,16 @@ func parseType1Private(plain []byte, out *type1Outlines) error {
 		case "/WeightVector":
 			if wv := parseType1FloatArray(sc); len(wv) > 0 {
 				out.weightVector = wv
+			}
+
+		case "/BlendDesignPositions":
+			if pos := parseType1NestedFloatArrays(sc); len(pos) > 0 {
+				out.blendDesignPositions = pos
+			}
+
+		case "/BlendDesignMap":
+			if dm := parseType1DesignMap(sc); len(dm) > 0 {
+				out.blendDesignMap = dm
 			}
 
 		case "/lenIV":
@@ -498,6 +521,143 @@ func parseType1FloatArray(sc *t1Scanner) []float64 {
 		out = append(out, v)
 	}
 	return out
+}
+
+func parseType1NestedFloatArrays(sc *t1Scanner) [][]float64 {
+	open, ok := sc.nextToken()
+	if !ok || (open != "[" && open != "{") {
+		return nil
+	}
+	closeTok := "]"
+	if open == "{" {
+		closeTok = "}"
+	}
+	var out [][]float64
+	for len(out) < 32 {
+		sc.skipWSAndComments()
+		if sc.pos >= len(sc.data) {
+			break
+		}
+		if string(sc.data[sc.pos]) == closeTok {
+			sc.pos++
+			break
+		}
+		inner := parseType1FloatArray(sc)
+		if len(inner) == 0 {
+			break
+		}
+		out = append(out, inner)
+	}
+	return out
+}
+
+func parseType1DesignMap(sc *t1Scanner) [][][2]float64 {
+	open, ok := sc.nextToken()
+	if !ok || (open != "[" && open != "{") {
+		return nil
+	}
+	closeTok := "]"
+	if open == "{" {
+		closeTok = "}"
+	}
+	var axes [][][2]float64
+	for len(axes) < 8 {
+		sc.skipWSAndComments()
+		if sc.pos >= len(sc.data) {
+			break
+		}
+		if string(sc.data[sc.pos]) == closeTok {
+			sc.pos++
+			break
+		}
+		pairs := parseType1NestedFloatArrays(sc)
+		if len(pairs) == 0 {
+			break
+		}
+		var axis [][2]float64
+		for _, p := range pairs {
+			if len(p) >= 2 {
+				axis = append(axis, [2]float64{p[0], p[1]})
+			}
+		}
+		if len(axis) > 0 {
+			axes = append(axes, axis)
+		}
+	}
+	return axes
+}
+
+// applyMMInstance derives WeightVector from a PDF /Subtype /MMType1 /BaseFont
+// instance name (e.g. "MyriadMM_400_600_") using /BlendDesignMap and
+// /BlendDesignPositions (ISO 32000-1 §9.6.2.3, Adobe TN #5015 §4.3).
+func (t *type1Outlines) applyMMInstance(baseFont string) {
+	if len(t.blendDesignPositions) < 2 || baseFont == "" {
+		return
+	}
+	nAxes := len(t.blendDesignPositions[0])
+	if nAxes == 0 {
+		return
+	}
+	// Strip subset tag if present ("ABCDEF+MyriadMM_400_600_").
+	if plus := strings.IndexByte(baseFont, '+'); plus >= 0 {
+		baseFont = baseFont[plus+1:]
+	}
+	// Extract trailing underscore-separated numeric coordinates.
+	trimmed := strings.TrimSuffix(baseFont, "_")
+	parts := strings.Split(trimmed, "_")
+	if len(parts) < nAxes+1 {
+		return
+	}
+	userCoords := make([]float64, nAxes)
+	for i := 0; i < nAxes; i++ {
+		v, err := strconv.ParseFloat(parts[len(parts)-nAxes+i], 64)
+		if err != nil {
+			return
+		}
+		userCoords[i] = v
+	}
+	// Map each user coordinate through BlendDesignMap into normalized [0, 1].
+	norm := make([]float64, nAxes)
+	for a := 0; a < nAxes; a++ {
+		u := userCoords[a]
+		if a < len(t.blendDesignMap) && len(t.blendDesignMap[a]) >= 2 {
+			dm := t.blendDesignMap[a]
+			switch {
+			case u <= dm[0][0]:
+				norm[a] = dm[0][1]
+			case u >= dm[len(dm)-1][0]:
+				norm[a] = dm[len(dm)-1][1]
+			default:
+				for k := 1; k < len(dm); k++ {
+					if u <= dm[k][0] {
+						span := dm[k][0] - dm[k-1][0]
+						frac := 0.0
+						if span != 0 {
+							frac = (u - dm[k-1][0]) / span
+						}
+						norm[a] = dm[k-1][1] + frac*(dm[k][1]-dm[k-1][1])
+						break
+					}
+				}
+			}
+		} else {
+			norm[a] = clamp01(u)
+		}
+	}
+	// Compute hypercube master weights: w_m = prod_a (pos==1 ? norm[a] : 1-norm[a]).
+	wv := make([]float64, len(t.blendDesignPositions))
+	for m, pos := range t.blendDesignPositions {
+		w := 1.0
+		for a := 0; a < nAxes && a < len(pos); a++ {
+			if pos[a] >= 0.5 {
+				w *= norm[a]
+			} else {
+				w *= (1 - norm[a])
+			}
+		}
+		wv[m] = w
+	}
+	t.weightVector = wv
 }
 
 // --- Type 1 Charstring Interpreter ---

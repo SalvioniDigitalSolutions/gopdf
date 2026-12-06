@@ -51,6 +51,24 @@ func (d *Document) writeAcroForm(ow *offsetWriter, ctx *writeCtx, fontNums []fon
 	}
 	ow.str(" /DA ")
 	ow.pdfString("/F1 0 Tf 0 g")
+	if len(d.calcOrder) > 0 {
+		var refs []int
+		for _, name := range d.calcOrder {
+			if f := d.findField(name); f != nil && f.num > 0 {
+				refs = append(refs, f.num)
+			}
+		}
+		if len(refs) > 0 {
+			ow.str(" /CO [")
+			for i, num := range refs {
+				if i > 0 {
+					ow.str(" ")
+				}
+				ow.printf("%d 0 R", num)
+			}
+			ow.str("]")
+		}
+	}
 	// The appearances written below are complete, so viewers need not
 	// regenerate them.
 	ow.str(" /NeedAppearances false >>")
@@ -73,15 +91,32 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	if f.flags != 0 {
 		ow.printf(" /Ff %d", f.flags)
 	}
-	if f.ftype == "Btn" {
+	if f.ftype == "Btn" && f.flags&(1<<16) == 0 {
 		ow.printf(" /V /%s /DV /%s", escapeName(f.value), escapeName(f.value))
-	} else if f.ftype != "Sig" {
+	} else if f.ftype != "Sig" && f.ftype != "Btn" {
 		ow.str(" /V ")
 		ow.pdfString(f.value)
+	}
+	if f.richText != "" {
+		ow.str(" /RV ")
+		ow.pdfString(f.richText)
+	}
+	if f.caption != "" {
+		ow.str(" /MK << /CA ")
+		ow.pdfString(f.caption)
+		ow.str(" >>")
+	}
+	if f.action != nil {
+		ow.str(" /A ")
+		writeValue(ow, f.action.toDict(nil), ctx)
 	}
 	if f.seedValue != nil {
 		ow.str(" /SV ")
 		writeValue(ow, f.seedValue.toDict(), ctx)
+	}
+	if f.sigLock != nil {
+		ow.str(" /Lock ")
+		writeValue(ow, f.sigLock.toSigFieldLockDict(), ctx)
 	}
 	if f.da != "" {
 		ow.str(" /DA ")

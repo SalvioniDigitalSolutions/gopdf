@@ -24,12 +24,8 @@ func (r *Reader) Extensions() []DeveloperExtension {
 		return nil
 	}
 	var out []DeveloperExtension
-	for _, key := range sortedKeys(extDict) {
-		entry, ok := r.resolve(extDict[key]).(Dict)
-		if !ok {
-			continue
-		}
-		ext := DeveloperExtension{Prefix: string(key)}
+	parseEntry := func(prefix string, entry Dict) {
+		ext := DeveloperExtension{Prefix: prefix}
 		if bv, ok := r.resolve(entry["BaseVersion"]).(Name); ok {
 			ext.BaseVersion = string(bv)
 		}
@@ -38,7 +34,24 @@ func (r *Reader) Extensions() []DeveloperExtension {
 		}
 		out = append(out, ext)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Prefix < out[j].Prefix })
+	for _, key := range sortedKeys(extDict) {
+		switch v := r.resolve(extDict[key]).(type) {
+		case Dict:
+			parseEntry(string(key), v)
+		case Array:
+			for _, item := range v {
+				if entry, ok := r.resolve(item).(Dict); ok {
+					parseEntry(string(key), entry)
+				}
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Prefix != out[j].Prefix {
+			return out[i].Prefix < out[j].Prefix
+		}
+		return out[i].ExtensionLevel < out[j].ExtensionLevel
+	})
 	return out
 }
 

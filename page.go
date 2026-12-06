@@ -100,6 +100,8 @@ type Page struct {
 	userUnit        float64
 	thumb           *rawStream
 	transition      *PageTransition
+	presSteps       []PresStep
+	boxColorInfo    *BoxColorInfo
 	pageActions     *PageActions
 	viewports       []Viewport
 	pieceInfo       map[string]PieceData
@@ -112,6 +114,8 @@ type Page struct {
 	mcidTags      []*StructTag
 	tagStack      []*StructTag
 	artifactDepth int
+	mcAFDepth     int
+	mcAFProps     []mcAFProp
 
 	// Authored transparency groups (BeginGroup / EndGroup).
 	groupStack []pendingGroup
@@ -237,6 +241,8 @@ func (p *Page) showText(s string) string {
 	}
 	t := p.font.ttf
 	usage := p.doc.glyphUsage(p.fontIdx)
+	useUTF16Codes := p.font.customCMap != "" || (p.font.predefCMap != "" &&
+		p.font.predefCMap != "Identity-H" && p.font.predefCMap != "Identity-V")
 	var b strings.Builder
 	b.WriteString("[<")
 	prev, first := uint16(0), true
@@ -248,7 +254,11 @@ func (p *Page) showText(s string) string {
 				fmt.Fprintf(&b, "> %d <", -k)
 			}
 		}
-		fmt.Fprintf(&b, "%04X", gid)
+		if useUTF16Codes {
+			fmt.Fprintf(&b, "%04X", uint16(r))
+		} else {
+			fmt.Fprintf(&b, "%04X", gid)
+		}
 		if _, ok := usage[gid]; !ok {
 			usage[gid] = r
 		}

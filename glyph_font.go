@@ -97,7 +97,7 @@ func loadGlyphFont(r *Reader, dict Dict, substitute func(FontRequest) []byte) *g
 	switch {
 	case g.loadProgram(r, fd, "FontFile2"):
 	case g.loadProgram(r, fd, "FontFile3"):
-	case g.loadType1Program(r, fd):
+	case g.loadType1Program(r, fd, dict):
 	}
 	if composite {
 		g.cmap = loadEncodingCMap(r, dict["Encoding"])
@@ -229,8 +229,8 @@ func (g *glyphFont) namedGlyph(name string) (uint16, bool) {
 	return 0, false
 }
 
-// loadType1Program reads an embedded Type 1 font program from /FontFile.
-func (g *glyphFont) loadType1Program(r *Reader, fd Dict) bool {
+// loadType1Program reads an embedded Type 1 (or MMType1) font program from /FontFile.
+func (g *glyphFont) loadType1Program(r *Reader, fd Dict, fontDict Dict) bool {
 	stm, ok := r.resolve(fd["FontFile"]).(*rawStream)
 	if !ok {
 		return false
@@ -244,6 +244,11 @@ func (g *glyphFont) loadType1Program(r *Reader, fd Dict) bool {
 	t1, err := parseType1Outlines(data, len1, len2)
 	if err != nil {
 		return false
+	}
+	if r.resolve(fontDict["Subtype"]) == Name("MMType1") {
+		if bf, ok := r.resolve(fontDict["BaseFont"]).(Name); ok {
+			t1.applyMMInstance(string(bf))
+		}
 	}
 	g.t1 = t1
 	g.unitScale = t1.fontMatrix
@@ -296,8 +301,17 @@ func (g *glyphFont) loadProgram(r *Reader, fd Dict, key Name) bool {
 	}
 	if f.cff {
 		// An OpenType font with PostScript outlines keeps them in a table
-		// of its own, and its character map still applies.
-		cff, err := parseCFFOutlines(f.tables["CFF "])
+		// of its own (CFF or CFF2), and its character map still applies.
+		var cff *cffOutlines
+		if f.cff2 {
+			var coords []float64
+			if f.varData != nil {
+				coords = f.varData.varCoords
+			}
+			cff, err = parseCFF2Outlines(f.tables["CFF2"], coords)
+		} else {
+			cff, err = parseCFFOutlines(f.tables["CFF "])
+		}
 		if err != nil {
 			return false
 		}
@@ -334,7 +348,16 @@ func (g *glyphFont) loadSubstitute(r *Reader, dict, fd Dict,
 		return false
 	}
 	if f.cff {
-		cff, err := parseCFFOutlines(f.tables["CFF "])
+		var cff *cffOutlines
+		if f.cff2 {
+			var coords []float64
+			if f.varData != nil {
+				coords = f.varData.varCoords
+			}
+			cff, err = parseCFF2Outlines(f.tables["CFF2"], coords)
+		} else {
+			cff, err = parseCFFOutlines(f.tables["CFF "])
+		}
 		if err != nil {
 			return false
 		}

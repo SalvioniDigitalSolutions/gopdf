@@ -20,10 +20,7 @@ import (
 // IsLinearized reports whether the document carries a valid Annex F
 // linearization parameter dictionary near the beginning of the file.
 func (r *Reader) IsLinearized() bool {
-	head := r.data
-	if len(head) > 1024 {
-		head = head[:1024]
-	}
+	head := r.headBytes(1024)
 	if !bytes.Contains(head, []byte("/Linearized")) {
 		return false
 	}
@@ -51,14 +48,11 @@ func (r *Reader) IsLinearized() bool {
 	return false
 }
 
-// Linearize rewrites an existing non-encrypted PDF from r into w as a
-// linearized (Fast Web View) PDF conforming to ISO 32000-1 Annex F.
+// Linearize rewrites an existing PDF (unencrypted or encrypted) from r into w
+// as a linearized (Fast Web View) PDF conforming to ISO 32000-1 Annex F.
 func Linearize(r *Reader, w io.Writer) error {
 	if r == nil {
 		return errors.New("gopdf: nil reader")
-	}
-	if r.IsEncrypted() {
-		return errors.New("gopdf: cannot linearize an encrypted document")
 	}
 	nPages := r.NumPages()
 	if nPages <= 0 {
@@ -340,6 +334,13 @@ func Linearize(r *Reader, w io.Writer) error {
 	nextObj++
 	pagesObj := nextObj
 	nextObj++
+	encObj := 0
+	if r.crypt != nil {
+		// ISO 32000-1 Annex F.3.6: place /Encrypt in Part 4 (first-page section)
+		// unencrypted so viewers authenticate before reading page 1.
+		encObj = nextObj
+		nextObj++
+	}
 	oldToNew[rootRef.Num] = catalogObj
 	if origPagesNum != 0 {
 		oldToNew[origPagesNum] = pagesObj
@@ -459,9 +460,84 @@ func Linearize(r *Reader, w io.Writer) error {
 		pageSharedRefs[p] = refs
 	}
 
+	// Pre-encrypt objects once before fixed-point layout passes so AES random
+	// IVs stay byte-identical across passes (ISO 32000-1 §7.6.1, Annex F).
+	var encryptVal func(v any, num int) (any, error)
+	if r.crypt != nil {
+		encryptVal = func(v any, num int) (any, error) {
+			switch t := v.(type) {
+			case String:
+				enc, err := r.crypt.encrypt(num, 0, []byte(t), r.crypt.strF)
+				if err != nil {
+					return nil, err
+				}
+				return String(enc), nil
+			case Array:
+				na := make(Array, len(t))
+				for i, e := range t {
+					ev, err := encryptVal(e, num)
+					if err != nil {
+						return nil, err
+					}
+					na[i] = ev
+				}
+				return na, nil
+			case Dict:
+				nd := make(Dict, len(t))
+				for k, val := range t {
+					ev, err := encryptVal(val, num)
+					if err != nil {
+						return nil, err
+					}
+					nd[k] = ev
+				}
+				return nd, nil
+			case *rawStream:
+				nd, err := encryptVal(t.dict, num)
+				if err != nil {
+					return nil, err
+				}
+				method, err := r.streamCryptMethod(t.dict)
+				if err != nil {
+					return nil, err
+				}
+				encData, err := r.crypt.encrypt(num, 0, t.data, method)
+				if err != nil {
+					return nil, err
+				}
+				return &rawStream{dict: nd.(Dict), data: encData}, nil
+			default:
+				return v, nil
+			}
+		}
+		for num, obj := range objs {
+			if num == encObj {
+				continue
+			}
+			ev, err := encryptVal(obj, num)
+			if err != nil {
+				return err
+			}
+			objs[num] = ev
+		}
+		if encObj != 0 {
+			objs[encObj] = r.crypt.encDict
+		}
+	}
+
+	// Preserve trailer /ID when present (required for encrypted PDFs).
+	var idTrailer string
+	if idArr, ok := r.resolve(r.trailer["ID"]).(Array); ok && len(idArr) >= 2 {
+		if s0, ok0 := r.resolve(idArr[0]).(String); ok0 {
+			if s1, ok1 := r.resolve(idArr[1]).(String); ok1 {
+				idTrailer = fmt.Sprintf(" /ID [<%x> <%x>]", []byte(s0), []byte(s1))
+			}
+		}
+	}
+
 	// Determine the PDF version header to preserve.
 	version := "1.7"
-	if bytes.HasPrefix(r.data, []byte("%PDF-2.0")) {
+	if bytes.HasPrefix(r.headBytes(16), []byte("%PDF-2.0")) {
 		version = "2.0"
 	}
 	header := fmt.Sprintf("%%PDF-%s\n%%\xe2\xe3\xcf\xd3\n", version)
@@ -540,11 +616,20 @@ func Linearize(r *Reader, w io.Writer) error {
 		if infoNewNum != 0 {
 			fmt.Fprintf(&buf, " /Info %d 0 R", infoNewNum)
 		}
+		if encObj != 0 {
+			fmt.Fprintf(&buf, " /Encrypt %d 0 R", encObj)
+		}
+		if idTrailer != "" {
+			buf.WriteString(idTrailer)
+		}
 		fmt.Fprintf(&buf, " /Prev %010d >>\nstartxref\n0\n%%%%EOF\n", prevMainXrefStart)
 
-		// Part 4: Document-level catalog & /Pages root.
+		// Part 4: Document-level catalog, /Pages root, and (if encrypted) /Encrypt dict.
 		offsets[catalogObj], ends[catalogObj] = writeIndirect(&buf, catalogObj, objs[catalogObj])
 		offsets[pagesObj], ends[pagesObj] = writeIndirect(&buf, pagesObj, objs[pagesObj])
+		if encObj != 0 {
+			offsets[encObj], ends[encObj] = writeIndirect(&buf, encObj, objs[encObj])
+		}
 
 		// Part 6: First-page section (page 0 + all page 0 objects).
 		pageStart := make([]int64, nPages)
@@ -630,16 +715,28 @@ func Linearize(r *Reader, w io.Writer) error {
 		)
 
 		// Part 10: Primary Hint Stream (right before Part 11 main xref).
+		// ISO 32000-1 §7.6.1 / Annex F.3.10: encrypt hint stream when the document
+		// is encrypted using stmF. Use deterministic zero IV derived from hintData
+		// length/content only via caching if needed; AES-CBC preserves fixed length
+		// across passes, and fixed-point checks exact byte offsets & lengths.
+		hintStreamBytes := hintData
+		if r.crypt != nil && r.crypt.stmF != cryptNone {
+			encHint, err := r.crypt.encrypt(hintObj, 0, hintData, r.crypt.stmF)
+			if err != nil {
+				return err
+			}
+			hintStreamBytes = encHint
+		}
 		hintOff := int64(buf.Len())
 		offsets[hintObj] = hintOff
 		if outlineOffset >= 0 {
 			fmt.Fprintf(&buf, "%d 0 obj\n<< /S %d /O %d /Length %d >>\nstream\n",
-				hintObj, sharedOffset, outlineOffset, len(hintData))
+				hintObj, sharedOffset, outlineOffset, len(hintStreamBytes))
 		} else {
 			fmt.Fprintf(&buf, "%d 0 obj\n<< /S %d /Length %d >>\nstream\n",
-				hintObj, sharedOffset, len(hintData))
+				hintObj, sharedOffset, len(hintStreamBytes))
 		}
-		buf.Write(hintData)
+		buf.Write(hintStreamBytes)
 		buf.WriteString("\nendstream\nendobj\n")
 		hintEnd := int64(buf.Len())
 		ends[hintObj] = hintEnd
@@ -902,11 +999,8 @@ func buildLinearizeHintStream(
 }
 
 // writeLinearized serializes d into an in-memory standard PDF first and then
-// linearizes it into w.
+// linearizes it into w (supporting both unencrypted and encrypted documents).
 func (d *Document) writeLinearized(w io.Writer) (int64, error) {
-	if d.encryptSetup != nil {
-		return 0, errors.New("gopdf: Document.Linearize cannot be combined with encryption")
-	}
 	var raw bytes.Buffer
 	origLin := d.Linearize
 	origObjStm := d.CompressObjects
@@ -918,7 +1012,14 @@ func (d *Document) writeLinearized(w io.Writer) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	r, err := NewReader(raw.Bytes())
+	var r *Reader
+	if d.encryptSetup == nil {
+		r, err = NewReader(raw.Bytes())
+	} else if d.lastCrypt != nil {
+		r, err = newReaderWithCrypt(raw.Bytes(), d.lastCrypt)
+	} else {
+		return 0, errors.New("gopdf: encryption context unavailable for linearization")
+	}
 	if err != nil {
 		return 0, err
 	}
