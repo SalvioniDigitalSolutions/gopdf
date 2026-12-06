@@ -36,14 +36,17 @@ func TestCoveragePredictorsAndFunctions(t *testing.T) {
 	if _, err := applyPredictor([]byte{9, 1, 2, 3, 4}, Dict{"Predictor": int64(12), "Columns": int64(4)}, r); err == nil {
 		t.Error("expected error on invalid PNG filter byte 9")
 	}
-	// TIFF predictor 2 (8-bit and unsupported 4-bit)
+	// TIFF predictor 2 (8-bit, 4-bit, and unsupported 12-bit)
 	tiffData := []byte{10, 5, 5, 5}
 	tiffOut, err := applyPredictor(tiffData, Dict{"Predictor": int64(2), "Colors": int64(1), "BitsPerComponent": int64(8), "Columns": int64(4)}, r)
 	if err != nil || tiffOut[3] != 25 {
 		t.Fatalf("TIFF predictor: %v err=%v", tiffOut, err)
 	}
-	if _, err := applyPredictor([]byte{1, 2}, Dict{"Predictor": int64(2), "BitsPerComponent": int64(4), "Columns": int64(2)}, r); err == nil {
-		t.Error("expected error on 4-bit TIFF predictor")
+	if got4, err := applyPredictor([]byte{0x12}, Dict{"Predictor": int64(2), "BitsPerComponent": int64(4), "Columns": int64(2)}, r); err != nil || got4[0] != 0x13 {
+		t.Errorf("4-bit TIFF predictor = %x err=%v, want 13", got4, err)
+	}
+	if _, err := applyPredictor([]byte{1, 2}, Dict{"Predictor": int64(2), "BitsPerComponent": int64(12), "Columns": int64(2)}, r); err == nil {
+		t.Error("expected error on unsupported 12-bit TIFF predictor")
 	}
 
 	// Functions: array (sideBySide), evalN, evalScalarFunction, stitching, sampled 16-bit & 4-bit.

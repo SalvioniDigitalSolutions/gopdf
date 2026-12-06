@@ -51,11 +51,12 @@ type AssociatedFile struct {
 }
 
 type pendingAssociated struct {
-	name         string
-	data         []byte
-	mimeType     string
-	relationship AFRelationship
-	description  string
+	name             string
+	data             []byte
+	mimeType         string
+	relationship     AFRelationship
+	description      string
+	encryptedPayload *EncryptedPayloadInfo
 }
 
 // AttachAssociated embeds a file and registers it in the catalog's /AF array
@@ -114,6 +115,16 @@ func (d *Document) buildAFSpecs(list []pendingAssociated) []rawRef {
 		if af.description != "" {
 			spec["Desc"] = String(textStringBytes(af.description))
 		}
+		if af.encryptedPayload != nil {
+			ep := Dict{
+				"Type":    Name("EncryptedPayload"),
+				"Subtype": Name(af.encryptedPayload.Subtype),
+			}
+			if af.encryptedPayload.Version != "" {
+				ep["Version"] = String(textStringBytes(af.encryptedPayload.Version))
+			}
+			spec["EP"] = ep
+		}
 		specRef := rawRef(len(d.raw))
 		d.raw = append(d.raw, spec)
 		refs = append(refs, specRef)
@@ -171,7 +182,8 @@ type OutputIntent struct {
 	RegistryName              string
 	Info                      string
 	ICCProfile                []byte
-	ICCComponents             int // 1, 3, or 4 when ICCProfile is set
+	ICCComponents             int    // 1, 3, or 4 when ICCProfile is set
+	SpectralData              []byte // optional PDF 2.0 /SpectralData CxF/X-4 XML stream
 }
 
 // SetOutputIntent attaches a PDF 2.0 page-level /OutputIntents entry to p.
@@ -218,6 +230,16 @@ func (r *Reader) readOutputIntents(v any) []OutputIntent {
 			}
 			oi.ICCComponents, _ = toInt(r.resolve(stm.dict["N"]))
 		}
+		if sd := r.resolve(d["SpectralData"]); sd != nil {
+			switch st := sd.(type) {
+			case *rawStream:
+				oi.SpectralData, _ = r.decodeStream(st.dict, st.data)
+			case Dict:
+				if att, ok := r.attachment(d["SpectralData"], -1); ok {
+					oi.SpectralData, _ = att.Data()
+				}
+			}
+		}
 		out = append(out, oi)
 	}
 	return out
@@ -258,6 +280,18 @@ func (d *Document) buildOutputIntentRefs(list []OutputIntent) []rawRef {
 				data: append([]byte(nil), oi.ICCProfile...),
 			})
 			od["DestOutputProfile"] = iccRef
+		}
+		if len(oi.SpectralData) > 0 {
+			sdRef := rawRef(len(d.raw))
+			d.raw = append(d.raw, &rawStream{
+				dict: Dict{
+					"Type":    Name("EmbeddedFile"),
+					"Subtype": Name("application/cxf+xml"),
+					"Params":  Dict{"Size": int64(len(oi.SpectralData))},
+				},
+				data: append([]byte(nil), oi.SpectralData...),
+			})
+			od["SpectralData"] = sdRef
 		}
 		ref := rawRef(len(d.raw))
 		d.raw = append(d.raw, od)

@@ -23,6 +23,39 @@ import (
 // the catalog, and a file attachment annotation puts one on a page — the
 // paperclip a reader clicks. Both are read here.
 
+// RelatedFile is a secondary stream paired with an embedded file through its
+// file specification's /RF (related files) dictionary (ISO 32000-1 §7.11.4.2).
+type RelatedFile struct {
+	Name string
+
+	r      *Reader
+	stream *rawStream
+}
+
+// Data returns the related file's decoded and decrypted bytes.
+func (rf RelatedFile) Data() ([]byte, error) {
+	if rf.stream == nil {
+		return nil, errors.New("gopdf: related file carries no data")
+	}
+	return rf.r.decodeStream(rf.stream.dict, rf.stream.data)
+}
+
+// RelatedFileInput describes a related file to embed alongside an attachment.
+type RelatedFileInput struct {
+	Name     string
+	MIMEType string
+	Data     []byte
+}
+
+// AttachmentOptions configures metadata, related files (/RF), and portfolio
+// collection item fields (/CI, ISO 32000-1 §12.3.5.3) for an attachment.
+type AttachmentOptions struct {
+	Description    string
+	MIMEType       string
+	RelatedFiles   []RelatedFileInput
+	CollectionItem map[string]any // values: string, int/int64, float64, or time.Time
+}
+
 // Attachment is a file carried inside a document.
 type Attachment struct {
 	// Name is what the document calls the file.
@@ -39,6 +72,12 @@ type Attachment struct {
 	// Page is the page a file attachment annotation sits on, or -1 for
 	// one listed in the document's own collection.
 	Page int
+	// RelatedFiles lists any files attached through the specification's /RF
+	// related-files dictionary (ISO 32000-1 §7.11.4.2).
+	RelatedFiles []RelatedFile
+	// CollectionItem holds typed metadata fields from the specification's /CI
+	// collection item dictionary (ISO 32000-1 §12.3.5.3).
+	CollectionItem map[string]any
 
 	r      *Reader
 	stream *rawStream
@@ -154,6 +193,58 @@ func (r *Reader) attachment(v any, page int) (Attachment, bool) {
 			a.Size = n
 		}
 	}
+	if rfDict, ok := r.resolve(spec["RF"]).(Dict); ok {
+		for _, key := range []Name{"UF", "F", "DOS", "Mac", "Unix"} {
+			arr, ok := r.resolve(rfDict[key]).(Array)
+			if !ok {
+				continue
+			}
+			for i := 0; i+1 < len(arr); i += 2 {
+				name, _ := r.resolve(arr[i]).(String)
+				rs, ok := r.resolve(arr[i+1]).(*rawStream)
+				if !ok {
+					continue
+				}
+				a.RelatedFiles = append(a.RelatedFiles, RelatedFile{
+					Name:   decodeTextString(name),
+					r:      r,
+					stream: rs,
+				})
+			}
+			break
+		}
+	}
+	if ciDict, ok := r.resolve(spec["CI"]).(Dict); ok && len(ciDict) > 0 {
+		ci := make(map[string]any)
+		for _, k := range sortedKeys(ciDict) {
+			if k == "Type" {
+				continue
+			}
+			v := r.resolve(ciDict[k])
+			// Subitem dictionary << /Type /CollectionSubitem /D ... /P ... >>
+			if sub, isDict := v.(Dict); isDict {
+				if dVal, hasD := sub["D"]; hasD {
+					v = r.resolve(dVal)
+				}
+			}
+			switch tv := v.(type) {
+			case String:
+				s := decodeTextString(tv)
+				if t := parsePDFDate(string(tv)); !t.IsZero() && len(tv) >= 6 && string(tv[:2]) == "D:" {
+					ci[string(k)] = t
+				} else {
+					ci[string(k)] = s
+				}
+			case int64:
+				ci[string(k)] = tv
+			case float64:
+				ci[string(k)] = tv
+			}
+		}
+		if len(ci) > 0 {
+			a.CollectionItem = ci
+		}
+	}
 	return a, true
 }
 
@@ -214,9 +305,12 @@ func (r *Reader) nameTree(v any, depth int) []nameTreeEntry {
 // pendingAttachment is a file waiting to be written into a document
 // being built.
 type pendingAttachment struct {
-	name        string
-	description string
-	data        []byte
+	name           string
+	description    string
+	mimeType       string
+	data           []byte
+	relatedFiles   []RelatedFileInput
+	collectionItem map[string]any
 }
 
 // Attach adds a file to a document being built. The name is what a
@@ -228,13 +322,65 @@ func (d *Document) Attach(name string, data []byte) error {
 // AttachWithDescription adds a file to a document being built, along
 // with the note that goes with it.
 func (d *Document) AttachWithDescription(name, description string, data []byte) error {
+	return d.AttachWithOptions(name, data, AttachmentOptions{Description: description})
+}
+
+// AttachWithOptions adds a file to a document being built with optional
+// MIME type, related files (/RF), and collection item metadata (/CI).
+func (d *Document) AttachWithOptions(name string, data []byte, opts AttachmentOptions) error {
 	if name == "" {
 		return errors.New("gopdf: an attachment needs a name")
 	}
-	d.attachments = append(d.attachments, pendingAttachment{
-		name: name, description: description, data: append([]byte(nil), data...),
-	})
+	pa := pendingAttachment{
+		name:        name,
+		description: opts.Description,
+		mimeType:    opts.MIMEType,
+		data:        append([]byte(nil), data...),
+	}
+	for _, rf := range opts.RelatedFiles {
+		if rf.Name != "" {
+			pa.relatedFiles = append(pa.relatedFiles, RelatedFileInput{
+				Name:     rf.Name,
+				MIMEType: rf.MIMEType,
+				Data:     append([]byte(nil), rf.Data...),
+			})
+		}
+	}
+	if len(opts.CollectionItem) > 0 {
+		pa.collectionItem = make(map[string]any, len(opts.CollectionItem))
+		for k, v := range opts.CollectionItem {
+			pa.collectionItem[k] = v
+		}
+	}
+	d.attachments = append(d.attachments, pa)
 	return nil
+}
+
+func collectionItemToDict(ci map[string]any) Dict {
+	if len(ci) == 0 {
+		return nil
+	}
+	out := Dict{"Type": Name("CollectionItem")}
+	keys := make([]string, 0, len(ci))
+	for k := range ci {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		switch v := ci[k].(type) {
+		case string:
+			out[Name(k)] = String(textStringBytes(v))
+		case int:
+			out[Name(k)] = int64(v)
+		case int64:
+			out[Name(k)] = v
+		case float64:
+			out[Name(k)] = v
+		case time.Time:
+			out[Name(k)] = String(v.UTC().Format("D:20060102150405+00'00'"))
+		}
+	}
+	return out
 }
 
 // buildAttachments turns the pending files into objects and returns the
@@ -251,12 +397,16 @@ func (d *Document) buildAttachments() any {
 
 	flat := make(Array, 0, len(files)*2)
 	for _, f := range files {
+		stmDict := Dict{
+			"Type":   Name("EmbeddedFile"),
+			"Params": Dict{"Size": int64(len(f.data))},
+		}
+		if f.mimeType != "" {
+			stmDict["Subtype"] = Name(f.mimeType)
+		}
 		stream := rawRef(len(d.raw))
 		d.raw = append(d.raw, &rawStream{
-			dict: Dict{
-				"Type":   Name("EmbeddedFile"),
-				"Params": Dict{"Size": int64(len(f.data))},
-			},
+			dict: stmDict,
 			data: f.data,
 		})
 		spec := Dict{
@@ -267,6 +417,25 @@ func (d *Document) buildAttachments() any {
 		}
 		if f.description != "" {
 			spec["Desc"] = String(textStringBytes(f.description))
+		}
+		if len(f.relatedFiles) > 0 {
+			rfArr := make(Array, 0, len(f.relatedFiles)*2)
+			for _, rf := range f.relatedFiles {
+				rfDict := Dict{
+					"Type":   Name("EmbeddedFile"),
+					"Params": Dict{"Size": int64(len(rf.Data))},
+				}
+				if rf.MIMEType != "" {
+					rfDict["Subtype"] = Name(rf.MIMEType)
+				}
+				rfRef := rawRef(len(d.raw))
+				d.raw = append(d.raw, &rawStream{dict: rfDict, data: rf.Data})
+				rfArr = append(rfArr, String(textStringBytes(rf.Name)), rfRef)
+			}
+			spec["RF"] = Dict{"F": rfArr, "UF": rfArr}
+		}
+		if ci := collectionItemToDict(f.collectionItem); ci != nil {
+			spec["CI"] = ci
 		}
 		specRef := rawRef(len(d.raw))
 		d.raw = append(d.raw, spec)
@@ -284,10 +453,16 @@ func (u *Updater) Attach(name string, data []byte) error {
 
 // AttachWithDescription adds a file and its note to an existing document.
 func (u *Updater) AttachWithDescription(name, description string, data []byte) error {
+	return u.AttachWithOptions(name, data, AttachmentOptions{Description: description})
+}
+
+// AttachWithOptions adds a file with optional MIME type, related files (/RF),
+// and collection item metadata (/CI) to an existing document incrementally.
+func (u *Updater) AttachWithOptions(name string, data []byte, opts AttachmentOptions) error {
 	if name == "" {
 		return errors.New("gopdf: an attachment needs a name")
 	}
-	spec := u.buildFilespec(name, description, data)
+	spec := u.buildFilespecOpts(name, data, opts)
 
 	// The collection is a name tree, and its entries are sorted by name.
 	entries := u.currentAttachmentNames()
@@ -342,20 +517,46 @@ func (u *Updater) pendingValue(v any) any {
 	return v
 }
 
-// buildFilespec writes the stream and the specification that names it.
-func (u *Updater) buildFilespec(name, description string, data []byte) Ref {
+// buildFilespecOpts writes the stream, optional related files (/RF), optional
+// collection item (/CI), and the file specification dictionary.
+func (u *Updater) buildFilespecOpts(name string, data []byte, opts AttachmentOptions) Ref {
 	params := Dict{"Size": int64(len(data))}
-	stream := u.AddObject(NewStream(Dict{
-		"Type": Name("EmbeddedFile"), "Params": params,
-	}, data))
+	stmDict := Dict{"Type": Name("EmbeddedFile"), "Params": params}
+	if opts.MIMEType != "" {
+		stmDict["Subtype"] = Name(opts.MIMEType)
+	}
+	stream := u.AddObject(NewStream(stmDict, data))
 	spec := Dict{
 		"Type": Name("Filespec"),
 		"F":    String(textStringBytes(name)),
 		"UF":   String(textStringBytes(name)),
 		"EF":   Dict{"F": stream},
 	}
-	if description != "" {
-		spec["Desc"] = String(textStringBytes(description))
+	if opts.Description != "" {
+		spec["Desc"] = String(textStringBytes(opts.Description))
+	}
+	if len(opts.RelatedFiles) > 0 {
+		rfArr := make(Array, 0, len(opts.RelatedFiles)*2)
+		for _, rf := range opts.RelatedFiles {
+			if rf.Name == "" {
+				continue
+			}
+			rfDict := Dict{
+				"Type":   Name("EmbeddedFile"),
+				"Params": Dict{"Size": int64(len(rf.Data))},
+			}
+			if rf.MIMEType != "" {
+				rfDict["Subtype"] = Name(rf.MIMEType)
+			}
+			rfRef := u.AddObject(NewStream(rfDict, rf.Data))
+			rfArr = append(rfArr, String(textStringBytes(rf.Name)), rfRef)
+		}
+		if len(rfArr) > 0 {
+			spec["RF"] = Dict{"F": rfArr, "UF": rfArr}
+		}
+	}
+	if ci := collectionItemToDict(opts.CollectionItem); ci != nil {
+		spec["CI"] = ci
 	}
 	return u.AddObject(spec)
 }

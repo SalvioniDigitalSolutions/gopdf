@@ -54,23 +54,45 @@ go get github.com/SalvioniDigitalSolutions/gopdf
 - Vector graphics: lines, rectangles, rounded rectangles, circles,
   ellipses, polygons, Bézier paths, dash patterns, caps and joins,
   fill/stroke opacity, **blend modes**, **isolated and knockout
-  transparency groups**, **tiling patterns**, **CMYK** and **Separation
-  spot colours**, black point compensation, clipping, and scoped transforms
-- **Axial and radial gradients** with any number of colour stops, painted
-  into a rectangle, a circle or any path you clip to
-- Images: JPEG embedded byte-for-byte, PNG/GIF/`image.Image` with alpha
-  preserved as soft masks, grayscale, and Adobe CMYK handling
+  transparency groups**, **vector/group ExtGState soft masks**
+  (`SetSoftMask`/`ClearSoftMask`), **tiling and shading patterns** (filled
+  and stroked), **CalGray**, **CalRGB**, **Lab**, **Indexed**,
+  **ICCBased**, **CMYK**, **Separation spot**, and **DeviceN** colours,
+  rendering intents, overprint, transfer functions, BG/UCR, halftones
+  (Types 1/5/6/10/16), scan conversion (`FL`/`SM`/`SA`), black point
+  compensation, clipping, and scoped transforms
+- **Shadings & Functions**: all 7 PDF shading types — **function-based
+  (Type 1)**, **axial (Type 2)**, **radial (Type 3)**, **free-form Gouraud
+  triangle mesh (Type 4)**, **lattice mesh (Type 5)**, **Coons patch
+  (Type 6)**, and **tensor-product patch (Type 7)** — plus `/PatternType 2`
+  shading patterns and all 4 function types (including **Type 0 sampled
+  function streams** with `Order=1` linear and `Order=3` cubic spline)
+- Images: JPEG embedded byte-for-byte, **CCITT Group 4 fax**
+  (`AddCCITTFaxImage`), **JBIG2** (`AddJBIG2Image`, `EncodeJBIG2`/`EncodeJBIG2MMR`),
+  **lossless JPEG 2000 Part 1** (`AddJPEG2000Image`, `EncodeJPEG2000`),
+  PNG/GIF/`image.Image` with alpha preserved as soft masks, grayscale,
+  Adobe CMYK handling, **alternate images** (`/Alternates`), **OPI 1.3/2.0**,
+  and **Reference XObjects**
+- Stream filter encoding: Flate, LZW, ASCII85, ASCIIHex, RunLength,
+  CCITT Group 4, JBIG2, and lossless JPEG 2000 (`NewFilteredStream`, `Encode*`)
 - Word wrapping, **cross-page paragraph flow** (`FlowParagraphs`),
   alignment, links, named destinations, viewer preferences, page
   thumbnails, portfolios (`Collection`), article threads, page
-  transitions, and a nestable bookmark tree
-- **Encryption**: AES-128 or AES-256 with per-field permissions, plus
-  **public-key certificate encryption** (`/Adobe.PubSec`,
-  `/adbe.pkcs7.s5`, CMS EnvelopedData)
+  transitions, **measurements** (`/VP`, `/RL`, `/GEO`, `/3D`),
+  **document requirements** (`/Requirements`), `/Extensions`,
+  `/PieceInfo`, passive `/SpiderInfo`, **multimedia** (renditions,
+  sounds, movies, alternate presentations, 3D U3D/PRC, RichMedia),
+  **prepress** (printer's marks, `/SeparationInfo`, trapping), and a
+  nestable bookmark tree
+- **Encryption**: AES-128 or AES-256 with per-field permissions,
+  **per-stream `/Crypt` filters & embedded-files-only `/EFF` encryption**
+  (`EncryptEmbeddedFilesOnly`), plus **public-key certificate encryption**
+  (`/Adobe.PubSec`, `/adbe.pkcs7.s5`, CMS EnvelopedData)
 - **Page labels**: the numbering a reader sees — roman front matter,
   prefixed appendices — read, written and resolved a page at a time
-- **Layers**: declare optional content, draw on it, and switch it on or
-  off in a document that already has some
+- **Layers**: declare optional content groups, `/OCMD` membership
+  policies, and `/VE` boolean visibility expressions (`Not`/`And`/`Or`),
+  draw on them, and switch layers on or off incrementally
 - **XMP metadata**: read a packet in whichever shape its producer wrote,
   and write one generated from the information dictionary so the two
   cannot disagree
@@ -79,9 +101,12 @@ go get github.com/SalvioniDigitalSolutions/gopdf
   `/ParentTree`, `/Namespaces`) and validate documents with `CheckPDFUA`
 - **PDF/A, PDF/X & PDF 2.0**: write and check archival (**PDF/A-1b/2b/3b**)
   and prepress (**PDF/X-1a/X-4**) profiles — refusing rather than claiming
-  a conformance a file does not meet — and opt into **%PDF-2.0**
-  (`SetPDF20`) with UTF-8 strings, Associated Files (`/AF`), page-level
-  `/OutputIntents`, and Document Parts (`/DPartRoot`)
+  a conformance a file does not meet — and full **%PDF-2.0** support
+  (`SetPDF20`): UTF-8 strings, **unencrypted wrapper documents** (§7.6.7),
+  Associated Files (`/AF`), page-level `/OutputIntents`, Document Parts
+  (`/DPartRoot`), Geospatial/3D measurements, RichMedia, Halftone Origin
+  (`/HTO`), and **CxF/X-4 spectrally defined colours** (`BuildCxF`,
+  `ParseCxF`, CIE D65 `ToSRGB`)
 - **Linearized PDF (Fast Web View)**: write Annex F linearized documents
   (`Document.Linearize` and `Linearize(r, w)`) with Page Offset, Shared
   Object, and Outline hint tables, validated with `qpdf --check-linearization`
@@ -89,8 +114,10 @@ go get github.com/SalvioniDigitalSolutions/gopdf
 **Reading and manipulating**
 
 - A native parser: classic xref tables, PDF 1.5+ cross-reference streams,
-  object streams, hybrid files; Flate (with PNG/TIFF predictors), LZW,
-  ASCII85, ASCIIHex and RunLength filters
+  object streams, hybrid files; Flate (with PNG & 1/2/4/8/16-bpc TIFF
+  predictors), LZW, ASCII85, ASCIIHex, RunLength, CCITT Group 3 1D/2D &
+  Group 4, JBIG2 (including Amendment 2 `EXTTEMPLATE=1`), JPEG 2000 Part 1,
+  and per-stream `/Crypt` filters
 - Merge, split, rotate, stamp and watermark
 - **Styled text fragments**: `PageTextFragments` gives every show-text
   operation with its baseline, advance width, `/BaseFont`, effective size
@@ -115,33 +142,42 @@ go get github.com/SalvioniDigitalSolutions/gopdf
   styling, growing or shrinking the paragraph by whole lines and pushing
   what follows out of the way — including **cross-page reflow**
   (`ReplaceTextFlowAcrossPages`) when a paragraph overflows its page
-- **Interactive forms**: read fields, fill them (flattened or still
-  editable), and author new ones from scratch
+- **Interactive forms & FDF/XFDF**: read fields, fill them (flattened or
+  still editable), author new ones from scratch, and export/import field
+  values in pure-Go **FDF** (`%FDF-1.2`) and **XFDF** (ISO 19444)
 - **Images**: list what a page draws, with placement, draw matrix and
-  colour space, decode the pixels, and replace one in place
+  colour space, decode the pixels (including alternate images and OPI
+  metadata), and replace one in place
 - **Restyling**: change an existing run's typeface, size or colour, not
   just the characters it draws
-- **Annotations & navigation**: read, add and remove highlights,
-  underlines, squiggly, strike-outs, sticky notes, free text, lines,
-  polygons, polylines, stamps, carets, ink, redaction marks, watermarks,
-  file attachments, boxes and links — on new pages or in place — plus
-  named destinations, viewer preferences, actions (passive data, never
-  auto-executed), thumbnails, collections, articles and page transitions
+- **Annotations & navigation**: read, add and remove all ISO 32000-1/2
+  annotation subtypes (highlights, underlines, squiggly, strike-outs,
+  sticky notes, free text, lines, polygons, polylines, stamps, carets,
+  ink, redaction marks, watermarks, file attachments, printer's marks,
+  trap networks, screen, sound, movie, 3D, RichMedia, boxes and links) —
+  plus named destinations, viewer preferences, all 19 PDF action types and
+  **Additional Actions (`/AA`)** across catalog, pages, annotations and
+  form fields (passive data, never auto-executed), thumbnails, collections,
+  articles, measurements, requirements and page transitions
 - **Embedded files**: list what a document carries inside it, extract
-  it, attach more — to a document being built or an existing one — and
+  it (including `/RF` related-files arrays and `/CI` collection items),
+  attach more — to a document being built or an existing one — and
   take them out again, including the paperclip annotations on a page
 - **Page operations**: delete, reorder and move pages, in place
 - **Incremental update**: edit text, draw, annotate and reorder, appended
   so the original file survives byte for byte — including everything the
   library does not model
-- **Digital signatures & PAdES / LTV (100% offline)**: sign with an X.509
+- **Digital signatures & PAdES-LTA (100% offline)**: sign with an X.509
   certificate (RSA, ECDSA or Ed25519) as `adbe.pkcs7.detached` or PAdES
   `ETSI.CAdES.detached` (with RFC 5035 `signingCertificateV2`), certify
-  with `/DocMDP`, attach and verify offline RFC 3161 timestamps
+  with `/DocMDP`, lock form fields with `/FieldMDP`, author and read
+  signature field `/SV` seed values (`AddSignatureField`,
+  `SignatureSeedValues`), attach and verify offline RFC 3161 timestamps
   (`BuildTimestampToken`, `VerifyTimestamp`), embed and read `/DSS` +
-  `/VRI` validation material, verify cryptographic integrity and
-  certificate chains strictly offline against caller-supplied roots, and
-  tell whether a file was changed after signing
+  `/VRI` validation stores, seal archives with standalone PAdES-LTA
+  **`/Type /DocTimeStamp`** (`Updater.AddDocumentTimestamp`), verify
+  cryptographic integrity and certificate chains strictly offline against
+  caller-supplied roots, and tell whether a file was changed after signing
 - **Allowlist sanitization (`KeepOnly`)**: rebuild a document from a
   closed list of known PDF structures and drawing operators, stripping
   scripts, attachments, forms, hidden layers, unknown keys and image
@@ -165,26 +201,27 @@ go get github.com/SalvioniDigitalSolutions/gopdf
   routinely two different faces — drawn with each other's metrics, a
   heading comes out as one blot of ink
 - **Page rendering & colour management**: `RenderPage` draws a page to an
-  image — paths, fills, strokes with caps, joins and dashes, clips,
-  **pure-Go ICC v2/v4 profiles** (Matrix/TRC and `mft1`/`mft2`/`mAB`
-  CLUTs, including embedded JPEG 2000 ICC profiles), calibrated
-  `CalGray`/`CalRGB`/`Lab` spaces with Bradford white-point adaptation,
-  axial, radial and function-based shadings (with `/BBox` and
-  `/Background`), mesh shadings, tiling and shading patterns, spot colours
-  through PostScript calculator functions, soft masks (with `/TR` and
-  `/BC`), rendering intents, CMYK non-zero overprint mode (`OPM=1`),
-  transfer functions, BG/UCR, halftones, all fifteen blend modes, raster
-  images, annotation appearances (plus synthesized fallback appearances
-  when `/AP` is absent), and **text** (horizontal and vertical), set from
-  the outlines the document's own fonts carry. Layers the document
-  switches off are not painted. Each layer is a separate switch, so the
-  artwork behind live text is one call and a full-page picture is
-  another
+  image — paths, fills, strokes with caps, joins, dashes and **pattern
+  strokes**, clips, **pure-Go ICC v2/v4 profiles** (Matrix/TRC and
+  per-intent `A2B0`/`A2B1`/`A2B2` `mft1`/`mft2`/`mAB` CLUTs +
+  `AbsoluteColorimetric` media-white adaptation, including embedded
+  JPEG 2000 ICC profiles), calibrated `CalGray`/`CalRGB`/`Lab` spaces with
+  Bradford white-point adaptation, all 7 shading types (with `/BBox` and
+  `/Background`), tiling and shading patterns, spot/DeviceN colours through
+  PostScript calculator functions, soft masks (with `/TR` and `/BC`),
+  rendering intents, CMYK non-zero overprint mode (`OPM=1`), transfer
+  functions, BG/UCR, halftones, all fifteen blend modes, raster images,
+  annotation appearances (plus synthesized fallback appearances when `/AP`
+  is absent), and **text** (horizontal and vertical), set from the outlines
+  the document's own fonts carry. Layers the document switches off are not
+  painted. Each layer is a separate switch, so the artwork behind live text
+  is one call and a full-page picture is another
 - **Glyph outlines**: TrueType `glyf` contours including composites,
   CFF Type 2 charstrings (both OpenType and bare `/Type1C`), embedded
-  PostScript Type 1 font programs (`/FontFile` in PFA, PFB or raw PDF
-  form), and Type 3 glyph procedures — run properly rather than
-  approximated, the same shapes a viewer draws
+  PostScript Type 1 & **Multiple Master Type 1 (`MMType1` `Blend`)** font
+  programs (`/FontFile` in PFA, PFB or raw PDF form), and Type 3 glyph
+  procedures — run properly rather than approximated, the same shapes a
+  viewer draws
 - **Font substitution**: a document may name Arial without embedding it.
   `SubstituteFont` lets you supply the shapes and `SystemFonts` builds
   that from the machine's own fonts; advances still come from the
@@ -686,11 +723,13 @@ go run ./examples/redact -in case.pdf -list -text "Ada Lovelace"
 Coordinates are in points (1/72 inch) with the origin at the **top-left**
 of the page; `Mm`, `Cm` and `Inch` convert other units.
 
-- **795 tests** at **90.1% statement coverage**, covering the writer, the
-  parser, the font subsetter, the filters, password and public-key
-  encryption, ICC colour management, editing, reflow, multi-page flow,
-  forms, PAdES/LTV signatures, offline timestamps, linearization, PDF/A,
-  PDF/X, PDF/UA, PDF 2.0, redaction, rendering and attachments
+- **827 tests** at **90.4% statement coverage**, covering the writer, the
+  parser, the font subsetter, the filters (including JBIG2 and lossless
+  JPEG 2000 encoding), password, `/EFF` and public-key encryption, ICC
+  colour management, CxF spectral colours, editing, reflow, multi-page
+  flow, forms, FDF/XFDF, PAdES-LTA signatures, offline timestamps,
+  linearization, PDF/A, PDF/X, PDF/UA, PDF 2.0, multimedia, prepress,
+  redaction, rendering and attachments
 - **Text extraction measured against `pdftotext`** over 918 real
   documents: agreement rose from 0.773 to 0.849 when word breaks started
   being measured rather than guessed, improving 581 files and regressing
@@ -803,39 +842,38 @@ Stated plainly, because they matter when choosing a library:
 - `FillForm` flattens; `FillFormInteractive` keeps fields editable.
 - Permission flags on encrypted documents are advisory, as the PDF
   specification defines them — they are not a security boundary.
-- Signatures support `adbe.pkcs7.detached` and PAdES `ETSI.CAdES.detached`
-  (with RFC 5035 `signingCertificateV2`), certifying `/DocMDP` permissions,
-  `/DSS` + `/VRI` validation stores, and local offline RFC 3161 timestamp
-  creation and verification (`BuildTimestampToken`, `VerifyTimestamp`,
-  `VerifyTimestampWith`). `VerifyWith` and `VerifyTimestampWith` validate
-  chains strictly offline against an explicit `x509.NewCertPool()` — `nil`
-  roots and OS-backed system trust stores are refused so nothing reaches
-  out to the network for AIA, OCSP or CRL data. Because gopdf makes zero
-  network calls, contacting an external TSA or fetching remote OCSP/CRL
-  responses stays outside the library; pass any caller-supplied timestamp
-  or revocation material into `SignOptions` and `Updater.AddDSS`.
+- Signatures support `adbe.pkcs7.detached`, PAdES-B/T/LT/LTA
+  (`ETSI.CAdES.detached` with RFC 5035 `signingCertificateV2`, `/DSS` +
+  `/VRI` validation stores, standalone `/Type /DocTimeStamp` via
+  `Updater.AddDocumentTimestamp`), certifying `/DocMDP` and `/FieldMDP`
+  transforms, signature field `/SV` seed values, and local offline RFC 3161
+  timestamp creation and verification (`BuildTimestampToken`,
+  `VerifyTimestamp`, `VerifyTimestampWith`). `VerifyWith` and
+  `VerifyTimestampWith` validate chains strictly offline against an
+  explicit `x509.NewCertPool()` — `nil` roots and OS-backed system trust
+  stores are refused so nothing reaches out to the network for AIA, OCSP or
+  CRL data. Because gopdf makes zero network calls, contacting an external
+  TSA or fetching remote OCSP/CRL responses stays outside the library; pass
+  any caller-supplied timestamp or revocation material into `SignOptions`,
+  `DocumentTimestampOptions`, and `Updater.AddDSS`.
 - The archival and prepress profiles (`CheckPDFA`, `CheckPDFX`,
   `CheckPDFUA`) check the structural requirements that go wrong in
   practice — unembedded fonts, encryption, scripts, missing intents,
   untagged headings or missing `/Alt` text. They are not a substitute for
   a formal certification engine that validates every font program table
   and colour-management profile byte.
-- A JBIG2 image is decoded in every coding the format's first edition
-  defines: generic regions, arithmetic or MMR; symbol dictionaries and
-  text regions, arithmetic or Huffman, with the standard tables or the
-  file's own; refinement of a symbol, of a region and of the page;
-  halftone regions; and a region that does not say how long it is. The
-  extended generic-region template of the format's later amendment is
-  reported rather than guessed at, and a picture coded with it is
-  dropped whole by redaction rather than part-scrubbed.
-- A JPEG 2000 image is decoded in everything Part 1 of its standard
-  defines: the reversible and the irreversible wavelet, tiles and
-  tile-parts, precincts, quality layers, the five packet orders and
-  changes from one to another, every code-block style, regions of
-  interest, packet headers kept apart from their packets, components
-  sampled at different rates, and embedded ICC profiles from JP2 `colr`
-  boxes. The extensions of the standard's Part 2 are not, and JPEG 2000
-  is read, not written.
+- JBIG2 images are both decoded in every coding the standard defines
+  (generic regions arithmetic or MMR including Amendment 2 `EXTTEMPLATE=1`
+  with 12 AT pixels, symbol dictionaries and text regions, refinement,
+  halftone regions, unknown-length segments) and written cleanly
+  (`AddJBIG2Image`, `EncodeJBIG2`, `EncodeJBIG2MMR`).
+- JPEG 2000 Part 1 images are both decoded whole (reversible and
+  irreversible wavelets, tiles and tile-parts, precincts, quality layers,
+  all five packet orders and POC changes, all code-block styles, regions of
+  interest, packed packet headers, subsampled components, embedded `colr`
+  ICC profiles) and written losslessly (`AddJPEG2000Image`,
+  `EncodeJPEG2000`, verified bit-for-bit against OpenJPEG `opj_decompress`
+  and Poppler). JPEG 2000 Part 2 extensions are outside scope.
 - Rendering draws a glyph from the outlines the document carries
   (TrueType, OpenType/CFF, bare CFF, embedded Type 1, and Type 3 glyph
   procedures). A font the document names but does not embed has no
@@ -851,12 +889,12 @@ Stated plainly, because they matter when choosing a library:
 
 ## Roadmap
 
-**[docs/CONFORMANCE.md](docs/CONFORMANCE.md)** tables what of ISO 32000
-is read, written and drawn, clause by clause, and the order the rest is
-being added in. Next in that order: the JBIG2 Amendment 2 extended
-template, measurement dictionaries and document requirements, and typed
-reading/writing of multimedia and prepress dictionaries (sound, movie,
-3D/rich media, printer's marks, trapping, OPI).
+**[docs/CONFORMANCE.md](docs/CONFORMANCE.md)** tables what of ISO 32000-1
+and ISO 32000-2 is read, written and drawn, clause by clause. All six
+planned conformance phases — including every row of the ISO 32000-2
+(PDF 2.0) table — are complete. Intentionally outside library scope:
+viewer-side JavaScript/XFA execution, JPEG 2000 Part 2, legacy RC4
+encryption writing, and complex-script text shaping.
 
 ## License
 

@@ -379,18 +379,28 @@ func (u *Updater) SetPageMode(mode string) error {
 
 // --- Actions (§12.6) ---
 
+// OCGStateChange describes one state transition inside a SetOCGState action
+// (ISO 32000-1 §12.6.4.12): State is "ON", "OFF", or "Toggle".
+type OCGStateChange struct {
+	State  string
+	Layers []string
+}
+
 // Action represents a PDF action dictionary (ISO 32000-1 §12.6.4).
 type Action struct {
 	// Type is the /S action subtype: "GoTo", "GoToR", "GoToE", "Launch",
-	// "URI", "Named", "JavaScript", "ResetForm", "SubmitForm", "Hide", etc.
+	// "Thread", "URI", "Sound", "Movie", "Hide", "Named", "SubmitForm",
+	// "ResetForm", "ImportData", "JavaScript", "SetOCGState", "Rendition",
+	// "Trans", "GoTo3DView", or "RichMediaExecute".
 	Type string
 	// URI is the target URL for URI or SubmitForm actions.
 	URI string
-	// File is the target file specification string for GoToR, GoToE, or Launch.
+	// File is the target file specification string for GoToR, GoToE, Launch,
+	// Thread, or ImportData.
 	File string
 	// Named is the action name for Named actions (e.g., "NextPage", "PrevPage", "FirstPage", "LastPage").
 	Named string
-	// JavaScript is the script text for JavaScript actions.
+	// JavaScript is the script text for JavaScript or Rendition actions.
 	JavaScript string
 	// DestName is a named destination string for GoTo / GoToR / GoToE.
 	DestName string
@@ -404,6 +414,33 @@ type Action struct {
 	Hide bool
 	// NewWindow holds the optional /NewWindow boolean for GoToR/Launch.
 	NewWindow *bool
+	// ThreadTitle and ThreadIndex / BeadIndex describe Thread actions (§12.6.4.6).
+	ThreadTitle string
+	ThreadIndex int
+	BeadIndex   int
+	// Volume, Synchronous, Repeat, Mix describe Sound actions (§12.6.4.8).
+	Volume      float64
+	Synchronous bool
+	Repeat      bool
+	Mix         bool
+	// MovieTitle and Operation describe Movie actions (§12.6.4.9: "Play", "Stop", "Pause", "Resume").
+	MovieTitle string
+	Operation  string
+	// OCGStates and PreserveRB describe SetOCGState actions (§12.6.4.12).
+	OCGStates  []OCGStateChange
+	PreserveRB bool
+	// RenditionOp (0..4) and RenditionName describe Rendition actions (§12.6.4.13).
+	RenditionOp   int
+	RenditionName string
+	// Transition holds /Trans for Trans actions (§12.6.4.14).
+	Transition *PageTransition
+	// View3DName, View3DIndex, and TargetAnnot describe GoTo3DView actions (§12.6.4.15).
+	View3DName  string
+	View3DIndex int
+	TargetAnnot string
+	// Command and CommandArgs describe PDF 2.0 RichMediaExecute actions (§12.6.4.17).
+	Command     string
+	CommandArgs string
 	// Next holds chained follow-up actions from /Next.
 	Next []Action
 }
@@ -497,6 +534,94 @@ func parseActionDepth(r *Reader, v any, depth int) *Action {
 	}
 	if nw, ok := r.resolve(d["NewWindow"]).(bool); ok {
 		act.NewWindow = &nw
+	}
+	// Extended action subtypes (§12.6.4.6–12.6.4.17).
+	switch act.Type {
+	case "Thread":
+		switch td := r.resolve(d["D"]).(type) {
+		case String:
+			act.ThreadTitle = decodeTextString(td)
+		case int64:
+			act.ThreadIndex = int(td)
+		}
+		if b, ok := toInt(r.resolve(d["B"])); ok {
+			act.BeadIndex = b
+		}
+	case "Sound":
+		if v, ok := toFloat(r.resolve(d["Volume"])); ok {
+			act.Volume = v
+		}
+		act.Synchronous, _ = r.resolve(d["Synchronous"]).(bool)
+		act.Repeat, _ = r.resolve(d["Repeat"]).(bool)
+		act.Mix, _ = r.resolve(d["Mix"]).(bool)
+	case "Movie":
+		if t, ok := r.resolve(d["T"]).(String); ok {
+			act.MovieTitle = decodeTextString(t)
+		}
+		if op, ok := r.resolve(d["Operation"]).(Name); ok {
+			act.Operation = string(op)
+		}
+	case "SetOCGState":
+		if stArr, ok := r.resolve(d["State"]).(Array); ok {
+			var cur *OCGStateChange
+			for _, elem := range stArr {
+				switch et := r.resolve(elem).(type) {
+				case Name:
+					act.OCGStates = append(act.OCGStates, OCGStateChange{State: string(et)})
+					cur = &act.OCGStates[len(act.OCGStates)-1]
+				case Dict:
+					if cur != nil {
+						if n, ok := r.resolve(et["Name"]).(String); ok {
+							cur.Layers = append(cur.Layers, decodeTextString(n))
+						}
+					}
+				case String:
+					if cur != nil {
+						cur.Layers = append(cur.Layers, decodeTextString(et))
+					}
+				}
+			}
+		}
+		if prb, ok := r.resolve(d["PreserveRB"]).(bool); ok {
+			act.PreserveRB = prb
+		}
+	case "Rendition":
+		if op, ok := toInt(r.resolve(d["OP"])); ok {
+			act.RenditionOp = op
+		}
+		if rd, ok := r.resolve(d["R"]).(Dict); ok {
+			if n, ok := r.resolve(rd["N"]).(String); ok {
+				act.RenditionName = decodeTextString(n)
+			}
+		} else if rn, ok := r.resolve(d["R"]).(String); ok {
+			act.RenditionName = decodeTextString(rn)
+		}
+	case "Trans":
+		if td, ok := r.resolve(d["Trans"]).(Dict); ok {
+			tr := parseTransitionDict(r, td)
+			act.Transition = &tr
+		}
+	case "GoTo3DView":
+		switch vv := r.resolve(d["V"]).(type) {
+		case String:
+			act.View3DName = decodeTextString(vv)
+		case Name:
+			act.View3DName = string(vv)
+		case int64:
+			act.View3DIndex = int(vv)
+		}
+		if ta, ok := r.resolve(d["TA"]).(String); ok {
+			act.TargetAnnot = decodeTextString(ta)
+		}
+	case "RichMediaExecute":
+		if cmd, ok := r.resolve(d["Command"]).(Dict); ok {
+			if c, ok := r.resolve(cmd["C"]).(String); ok {
+				act.Command = decodeTextString(c)
+			}
+			if a, ok := r.resolve(cmd["A"]).(String); ok {
+				act.CommandArgs = decodeTextString(a)
+			}
+		}
 	}
 	if nxt := d["Next"]; nxt != nil {
 		switch nt := r.resolve(nxt).(type) {
@@ -598,6 +723,85 @@ func (a Action) toDict(pageRef func(pageIdx int) any) Dict {
 			d["T"] = arr
 		}
 		d["H"] = a.Hide
+	case "ImportData":
+		if a.File != "" {
+			d["F"] = String(textStringBytes(a.File))
+		}
+	case "Thread":
+		if a.File != "" {
+			d["F"] = String(textStringBytes(a.File))
+		}
+		if a.ThreadTitle != "" {
+			d["D"] = String(textStringBytes(a.ThreadTitle))
+		} else {
+			d["D"] = int64(a.ThreadIndex)
+		}
+		if a.BeadIndex != 0 {
+			d["B"] = int64(a.BeadIndex)
+		}
+	case "Sound":
+		if a.Volume != 0 {
+			d["Volume"] = a.Volume
+		}
+		if a.Synchronous {
+			d["Synchronous"] = true
+		}
+		if a.Repeat {
+			d["Repeat"] = true
+		}
+		if a.Mix {
+			d["Mix"] = true
+		}
+	case "Movie":
+		if a.MovieTitle != "" {
+			d["T"] = String(textStringBytes(a.MovieTitle))
+		}
+		if a.Operation != "" {
+			d["Operation"] = Name(a.Operation)
+		}
+	case "SetOCGState":
+		var st Array
+		for _, ch := range a.OCGStates {
+			if ch.State != "" {
+				st = append(st, Name(ch.State))
+			}
+			for _, ln := range ch.Layers {
+				st = append(st, String(textStringBytes(ln)))
+			}
+		}
+		if len(st) > 0 {
+			d["State"] = st
+		}
+		if a.PreserveRB {
+			d["PreserveRB"] = true
+		}
+	case "Rendition":
+		d["OP"] = int64(a.RenditionOp)
+		if a.RenditionName != "" {
+			d["R"] = Dict{"S": Name("MR"), "N": String(textStringBytes(a.RenditionName))}
+		}
+		if a.JavaScript != "" {
+			d["JS"] = String(textStringBytes(a.JavaScript))
+		}
+	case "Trans":
+		if a.Transition != nil {
+			d["Trans"] = a.Transition.toDict()
+		}
+	case "GoTo3DView":
+		if a.View3DName != "" {
+			d["V"] = String(textStringBytes(a.View3DName))
+		} else {
+			d["V"] = int64(a.View3DIndex)
+		}
+		if a.TargetAnnot != "" {
+			d["TA"] = String(textStringBytes(a.TargetAnnot))
+		}
+	case "RichMediaExecute":
+		cmd := Dict{"C": String(textStringBytes(a.Command))}
+		if a.CommandArgs != "" {
+			cmd["A"] = String(textStringBytes(a.CommandArgs))
+		}
+		d["Command"] = cmd
 	}
 	if len(a.Next) == 1 {
 		d["Next"] = a.Next[0].toDict(pageRef)
@@ -986,6 +1190,29 @@ func (tr PageTransition) toDict() Dict {
 // auto-advance duration (/Dur) for this page.
 func (p *Page) SetTransition(tr PageTransition) { p.transition = &tr }
 
+func parseTransitionDict(r *Reader, td Dict) PageTransition {
+	tr := PageTransition{Style: "R", Duration: 1}
+	if s, ok := r.resolve(td["S"]).(Name); ok {
+		tr.Style = string(s)
+	}
+	if d, ok := toFloat(r.resolve(td["D"])); ok {
+		tr.Duration = d
+	}
+	if dm, ok := r.resolve(td["Dm"]).(Name); ok {
+		tr.Dimension = string(dm)
+	}
+	if m, ok := r.resolve(td["M"]).(Name); ok {
+		tr.Motion = string(m)
+	}
+	if di, ok := toInt(r.resolve(td["Di"])); ok {
+		tr.Direction = di
+	}
+	if ss, ok := toFloat(r.resolve(td["SS"])); ok {
+		tr.Scale = ss
+	}
+	return tr
+}
+
 // PageTransition returns the presentation transition (/Trans) and duration
 // (/Dur) for the given 0-based page, or (nil, nil) if none is set.
 func (r *Reader) PageTransition(page int) (*PageTransition, error) {
@@ -1000,24 +1227,9 @@ func (r *Reader) PageTransition(page int) (*PageTransition, error) {
 	}
 	tr := &PageTransition{Style: "R", Duration: 1, PageDuration: dur}
 	if hasTrans {
-		if s, ok := r.resolve(td["S"]).(Name); ok {
-			tr.Style = string(s)
-		}
-		if d, ok := toFloat(r.resolve(td["D"])); ok {
-			tr.Duration = d
-		}
-		if dm, ok := r.resolve(td["Dm"]).(Name); ok {
-			tr.Dimension = string(dm)
-		}
-		if m, ok := r.resolve(td["M"]).(Name); ok {
-			tr.Motion = string(m)
-		}
-		if di, ok := toInt(r.resolve(td["Di"])); ok {
-			tr.Direction = di
-		}
-		if ss, ok := toFloat(r.resolve(td["SS"])); ok {
-			tr.Scale = ss
-		}
+		parsed := parseTransitionDict(r, td)
+		parsed.PageDuration = dur
+		tr = &parsed
 	}
 	return tr, nil
 }

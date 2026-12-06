@@ -539,6 +539,7 @@ func (rd *Redactor) buildPlan() error {
 	// report holds whatever the report said. There is no option to keep
 	// them.
 	rd.dropAttachments()
+	rd.hardenCatalog()
 	byImage := make(map[Ref][]rect)
 	for _, img := range rd.images {
 		byImage[img.ref] = nil // nil means the whole image
@@ -1199,6 +1200,22 @@ func encodeStencilStream(m image.Image, regions []rect) *rawStream {
 // of the document; the destinations stay, because a heading a link
 // points at is not metadata. Embedded files always go, with the
 // attachments (dropAttachments).
+func (rd *Redactor) hardenCatalog() {
+	rootRef, ok := rd.r.trailer["Root"].(Ref)
+	if !ok {
+		return
+	}
+	root, ok := rd.r.resolve(rootRef).(Dict)
+	if !ok {
+		return
+	}
+	newRoot := rd.pendingRoot(root)
+	if _, has := newRoot["PieceInfo"]; has {
+		delete(newRoot, "PieceInfo")
+		rd.rw.replace[rootRef.Num] = newRoot
+	}
+}
+
 func (rd *Redactor) stripDocumentMetadata() {
 	rootRef, ok := rd.r.trailer["Root"].(Ref)
 	if !ok {

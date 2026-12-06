@@ -9,8 +9,9 @@ import (
 // drawing can never collide with the source page's resource names.
 type formXObject struct {
 	bbox            [4]float64
-	resources       any // deep-copied parsed value
-	group           any // optional /Group (transparency group)
+	resources       any  // deep-copied parsed value
+	group           any  // optional /Group (transparency group)
+	refDict         Dict // optional /Ref (Reference XObject, §8.10.4)
 	content         []byte
 	useDocResources bool // true for authored transparency groups
 }

@@ -85,7 +85,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	// Attachments become objects before the numbers are handed out,
 	// since they go into the same pool as everything else copied in.
 	attachTree := d.buildAttachments()
+	renditionsTree := d.buildRenditionsTree()
+	altPresTree := d.buildAltPresentationsTree()
+	webCaptureRef := d.buildWebCapture()
 	catAFRefs := d.buildAFSpecs(d.associatedFiles)
+	catIntentRefs := d.buildOutputIntentRefs(d.outputIntents)
 	pageAFRefs := make([][]rawRef, len(d.pages))
 	pageIntentRefs := make([][]rawRef, len(d.pages))
 	for i, p := range d.pages {
@@ -337,6 +341,10 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /OpenAction ")
 		writeValue(ow, d.openAction.toDict(pageRefFn), &litCtx)
 	}
+	if !d.catalogActions.isEmpty() {
+		ow.str(" /AA ")
+		writeValue(ow, d.catalogActions.toDict(pageRefFn), &litCtx)
+	}
 	if d.collection != nil {
 		ow.str(" /Collection ")
 		writeValue(ow, d.collection.toDict(), ctx)
@@ -355,7 +363,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /AcroForm ")
 		d.writeAcroForm(ow, ctx, fontNums)
 	}
-	if attachTree != nil || destsTreeNum != 0 {
+	if attachTree != nil || destsTreeNum != 0 || renditionsTree != nil || altPresTree != nil {
 		ow.str(" /Names <<")
 		if attachTree != nil {
 			ow.str(" /EmbeddedFiles ")
@@ -363,6 +371,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		if destsTreeNum != 0 {
 			ow.printf(" /Dests %d 0 R", destsTreeNum)
+		}
+		if renditionsTree != nil {
+			ow.str(" /Renditions ")
+			writeValue(ow, renditionsTree, ctx)
+		}
+		if altPresTree != nil {
+			ow.str(" /AlternatePresentations ")
+			writeValue(ow, altPresTree, ctx)
 		}
 		ow.str(" >>")
 	}
@@ -390,6 +406,22 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		ow.str("]")
 	}
+	if extDict := d.buildExtensionsDict(); len(extDict) > 0 {
+		ow.str(" /Extensions ")
+		writeValue(ow, extDict, ctx)
+	}
+	if reqArr := d.buildRequirementsArray(); len(reqArr) > 0 {
+		ow.str(" /Requirements ")
+		writeValue(ow, reqArr, ctx)
+	}
+	if piDict := buildPieceInfoDict(d.pieceInfo); len(piDict) > 0 {
+		ow.str(" /PieceInfo ")
+		writeValue(ow, piDict, ctx)
+	}
+	if webCaptureRef != nil {
+		ow.str(" /SpiderInfo ")
+		writeValue(ow, webCaptureRef, ctx)
+	}
 	if d.lang != "" {
 		ow.str(" /Lang ")
 		ow.pdfString(d.lang)
@@ -398,7 +430,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /Metadata ")
 		writeValue(ow, xmpRef, ctx)
 	}
-	if intentRef != nil || pdfxIntentRef != nil {
+	if intentRef != nil || pdfxIntentRef != nil || len(catIntentRefs) > 0 {
 		ow.str(" /OutputIntents [")
 		sep := ""
 		if intentRef != nil {
@@ -408,6 +440,12 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if pdfxIntentRef != nil {
 			ow.str(sep)
 			writeValue(ow, pdfxIntentRef, ctx)
+			sep = " "
+		}
+		for _, ref := range catIntentRefs {
+			ow.str(sep)
+			writeValue(ow, ref, ctx)
+			sep = " "
 		}
 		ow.str("]")
 	}
@@ -446,7 +484,13 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			ow.str(" /GTS_PDFXConformance ")
 			ow.pdfString("PDF/X-1a:2001")
 		}
-		ow.str(" /Trapped /False")
+		if d.info.Trapped == "" {
+			ow.str(" /Trapped /False")
+		}
+	}
+	if d.info.Trapped != "" {
+		ow.str(" /Trapped ")
+		writeName(ow, Name(d.info.Trapped))
 	}
 	ow.str(" >>\n")
 	endObj()
@@ -467,9 +511,20 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.str(" ")
 				writeValue(ow, rs.dict[k], ctx)
 			}
-			// Imported streams keep their original encoding; only the
-			// length is recomputed (and encryption re-applied).
-			data := ow.encryptBytes(rs.data, ow.stmMethod())
+			// Imported/embedded streams keep their original encoding; only the
+			// length is recomputed (and encryption re-applied per /EFF / /EncryptMetadata).
+			method := ow.stmMethod()
+			if ow.crypt != nil {
+				switch rs.dict["Type"] {
+				case Name("EmbeddedFile"):
+					method = ow.crypt.eff
+				case Name("Metadata"):
+					if !ow.crypt.encryptMetadata {
+						method = cryptNone
+					}
+				}
+			}
+			data := ow.encryptBytes(rs.data, method)
 			ow.printf(" /Length %d >>\nstream\n", len(data))
 			ow.Write(data)
 			ow.str("\nendstream\n")
@@ -526,10 +581,10 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	if len(d.shadings) > 0 {
 		res.WriteString(" /Shading <<" + ownEntries("", "Shading") + " >>")
 	}
-	if len(d.patterns) > 0 {
+	if len(d.patterns)+len(d.shadingPatterns) > 0 {
 		res.WriteString(" /Pattern <<" + ownEntries("", "Pattern") + " >>")
 	}
-	if len(d.spotColors) > 0 {
+	if len(d.spotColors)+len(d.iccSpaces)+len(d.customCS) > 0 {
 		res.WriteString(" /ColorSpace <<" + ownEntries("", "ColorSpace") + " >>")
 	}
 	// A layer is named in the content stream and resolved through
@@ -628,6 +683,39 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			if p.transition.PageDuration > 0 {
 				ow.printf(" /Dur %s", fl(p.transition.PageDuration))
 			}
+		}
+		if !p.pageActions.isEmpty() {
+			ow.str(" /AA ")
+			writeValue(ow, p.pageActions.toDict(pageRefFn), &litCtx)
+		}
+		if vpArr := p.buildViewportsArray(); len(vpArr) > 0 {
+			ow.str(" /VP ")
+			writeValue(ow, vpArr, ctx)
+		}
+		if piDict := buildPieceInfoDict(p.pieceInfo); len(piDict) > 0 {
+			ow.str(" /PieceInfo ")
+			writeValue(ow, piDict, ctx)
+		}
+		if p.separationInfo != nil {
+			si := p.separationInfo
+			siDict := Dict{
+				"DeviceColorant": Name(si.DeviceColorant),
+			}
+			if si.ColorSpace != "" {
+				siDict["ColorSpace"] = Name(si.ColorSpace)
+			}
+			var pgRefs Array
+			for _, idx := range si.Pages {
+				if idx >= 0 && idx < len(pageNums) {
+					pgRefs = append(pgRefs, Ref{Num: pageNums[idx]})
+				}
+			}
+			if len(pgRefs) == 0 {
+				pgRefs = Array{Ref{Num: pageNums[i]}}
+			}
+			siDict["Pages"] = pgRefs
+			ow.str(" /SeparationInfo ")
+			writeValue(ow, siDict, &litCtx)
 		}
 		if structTree != nil {
 			ow.printf(" /StructParents %d /Tabs /S", i)

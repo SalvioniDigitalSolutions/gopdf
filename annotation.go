@@ -27,6 +27,13 @@ const (
 	AnnotRedact         AnnotType = "Redact"
 	AnnotWatermark      AnnotType = "Watermark"
 	AnnotFileAttachment AnnotType = "FileAttachment"
+	AnnotSound          AnnotType = "Sound"
+	AnnotMovie          AnnotType = "Movie"
+	AnnotScreen         AnnotType = "Screen"
+	AnnotPrinterMark    AnnotType = "PrinterMark"
+	AnnotTrapNet        AnnotType = "TrapNet"
+	Annot3D             AnnotType = "3D"
+	AnnotRichMedia      AnnotType = "RichMedia"
 	AnnotWidget         AnnotType = "Widget" // a form field control
 	AnnotPopup          AnnotType = "Popup"
 	AnnotOther          AnnotType = "Other"
@@ -50,6 +57,8 @@ type Annotation struct {
 	URL string
 	// Action is the annotation's /A action dictionary, if any.
 	Action *Action
+	// AdditionalActions holds the annotation's /AA trigger actions (§12.6.3), if any.
+	AdditionalActions *AnnotActions
 	// StampName is the /Name entry on Stamp, Text, or FileAttachment annotations.
 	StampName string
 	// Line holds [x1, y1, x2, y2] in top-left points for AnnotLine.
@@ -60,6 +69,8 @@ type Annotation struct {
 	InkList [][][2]float64
 	// OverlayText holds /OverlayText for AnnotRedact.
 	OverlayText string
+	// Measure holds the optional /Measure dictionary (§12.9) on measuring annotations.
+	Measure *MeasureDict
 	// Page is the 0-based index of the page it belongs to.
 	Page int
 
@@ -88,7 +99,9 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 				AnnotStrikeOut, AnnotSquiggly, AnnotSquare, AnnotCircle,
 				AnnotFreeText, AnnotLine, AnnotPolygon, AnnotPolyLine,
 				AnnotStamp, AnnotCaret, AnnotInk, AnnotRedact,
-				AnnotWatermark, AnnotFileAttachment, AnnotWidget, AnnotPopup:
+				AnnotWatermark, AnnotFileAttachment, AnnotSound, AnnotMovie,
+				AnnotScreen, AnnotPrinterMark, AnnotTrapNet, Annot3D,
+				AnnotRichMedia, AnnotWidget, AnnotPopup:
 				a.Type = AnnotType(sub)
 			}
 		}
@@ -110,6 +123,9 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 		}
 		if s, ok := r.resolve(d["OverlayText"]).(String); ok {
 			a.OverlayText = decodeTextString(s)
+		}
+		if m, has := d["Measure"]; has {
+			a.Measure = parseMeasureDict(r, m)
 		}
 		if l := floatArray(r, d["L"]); len(l) >= 4 {
 			a.Line = [4]float64{l[0] - pageLLX, pageH - l[1], l[2] - pageLLX, pageH - l[3]}
@@ -139,6 +155,9 @@ func (r *Reader) Annotations(page int) ([]Annotation, error) {
 			if act.Type == "URI" {
 				a.URL = act.URI
 			}
+		}
+		if aa := parseAnnotActions(r, d["AA"]); aa != nil {
+			a.AdditionalActions = aa
 		}
 		if ref, ok := entry.(Ref); ok {
 			a.ref = ref
@@ -194,6 +213,8 @@ type NoteOptions struct {
 	Opacity float64
 	// Open shows a sticky note's popup immediately.
 	Open bool
+	// AdditionalActions attaches optional passive /AA trigger actions (§12.6.3).
+	AdditionalActions *AnnotActions
 }
 
 // pendingAnnot is an annotation waiting to be written, with the optional
@@ -230,6 +251,9 @@ func annotBase(sub AnnotType, rect [4]float64, contents string, opts NoteOptions
 	}
 	if opts.Opacity > 0 && opts.Opacity < 1 {
 		d["CA"] = opts.Opacity
+	}
+	if !opts.AdditionalActions.isEmpty() {
+		d["AA"] = opts.AdditionalActions.toDict(nil)
 	}
 	return d
 }

@@ -37,6 +37,8 @@ type FieldOptions struct {
 	Tooltip string
 	// Selected marks a checkbox or radio button as initially chosen.
 	Selected bool
+	// AdditionalActions attaches optional passive /AA field trigger actions (§12.6.3).
+	AdditionalActions *FieldActions
 }
 
 func (o FieldOptions) font() *Font {
@@ -58,15 +60,17 @@ func (o FieldOptions) borderColor() (Color, bool) {
 
 // acroField is a form field this library authors.
 type acroField struct {
-	name    string
-	ftype   Name
-	da      string
-	flags   int
-	maxLen  int
-	options []string
-	value   string
-	tooltip string
-	widgets []*acroWidget
+	name      string
+	ftype     Name
+	da        string
+	flags     int
+	maxLen    int
+	options   []string
+	value     string
+	tooltip   string
+	aa        *FieldActions
+	seedValue *SignatureSeedValue
+	widgets   []*acroWidget
 
 	num int // object number, assigned at write time
 }
@@ -195,7 +199,7 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 	field := &acroField{
 		name: name, ftype: ftype, da: da, flags: flags,
 		maxLen: opts.MaxLen, options: options, value: opts.Value,
-		tooltip: opts.Tooltip,
+		tooltip: opts.Tooltip, aa: opts.AdditionalActions,
 	}
 	ap := textFieldAppearance(w, h, size, fontIdx, font, opts)
 	field.widgets = []*acroWidget{{
@@ -227,6 +231,7 @@ func (p *Page) AddCheckbox(name string, x, y, size float64, opts FieldOptions) e
 		da:      fmt.Sprintf("/F%d 0 Tf %s rg", dingbats+1, opts.Color.components()),
 		value:   value,
 		tooltip: opts.Tooltip,
+		aa:      opts.AdditionalActions,
 	}
 	off, on := checkboxAppearances(size, dingbats, opts)
 	field.widgets = []*acroWidget{{
@@ -264,6 +269,7 @@ func (p *Page) AddRadioButton(group, value string, x, y, size float64, opts Fiel
 			da:      fmt.Sprintf("0 Tf %s rg", opts.Color.components()),
 			value:   "Off",
 			tooltip: opts.Tooltip,
+			aa:      opts.AdditionalActions,
 		}
 		if err := p.doc.addField(field); err != nil {
 			return err

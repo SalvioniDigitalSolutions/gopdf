@@ -218,9 +218,10 @@ type renderState struct {
 	// replaces the mask rather than compounding with the last one.
 	baseClip *clipMask
 	softMask *clipMask
-	// fillPattern names the tiling or shading pattern a fill uses, when
-	// the fill colour space is /Pattern.
-	fillPattern Name
+	// fillPattern / strokePattern name the tiling or shading pattern used when
+	// the corresponding colour space is /Pattern.
+	fillPattern   Name
+	strokePattern Name
 	// mode is how a paint combines with what is under it.
 	mode blendMode
 	// Colour reproduction & overprint state (ISO 32000-1 §8.6.7, §10.3-10.5).
@@ -237,7 +238,12 @@ type renderState struct {
 	bgFunc          pdfFunction
 	ucrFunc         pdfFunction
 	halftone        *Halftone
+	halftoneOrigin  [2]float64
+	hasHalftoneOrig bool
 	blackPtComp     Name
+	flatness        float64
+	smoothness      float64
+	strokeAdjust    bool
 }
 
 func newRenderState() renderState {
@@ -246,6 +252,7 @@ func newRenderState() renderState {
 		strokeAlpha: 1,
 		line:        strokeStyle{width: 1, miterLimit: 10},
 		intent:      "RelativeColorimetric",
+		flatness:    1,
 	}
 }
 
@@ -587,20 +594,20 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			rn.fillArt(&path, &gs, string(op) == "f*", res)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "S":
-			rn.strokeArt(&path, &gs)
+			rn.strokeArt(&path, &gs, res)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "s":
 			path.close()
-			rn.strokeArt(&path, &gs)
+			rn.strokeArt(&path, &gs, res)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "B", "B*":
 			rn.fillArt(&path, &gs, string(op) == "B*", res)
-			rn.strokeArt(&path, &gs)
+			rn.strokeArt(&path, &gs, res)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "b", "b*":
 			path.close()
 			rn.fillArt(&path, &gs, string(op) == "b*", res)
-			rn.strokeArt(&path, &gs)
+			rn.strokeArt(&path, &gs, res)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "W":
 			pendingClip = 1
@@ -646,6 +653,12 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			}
 
 		// Colour.
+		case "i":
+			if len(operands) >= 1 {
+				if v := num(0); v >= 0 && v <= 100 {
+					gs.flatness = v
+				}
+			}
 		case "ri":
 			if len(operands) >= 1 {
 				if n, ok := operands[0].val.(Name); ok {
@@ -659,7 +672,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			}
 		case "G":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokeIsCMYK = nil, false
+				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = nil, "", false
 				gs.stroke = gs.applyTransferRGB(grayRGB(num(0)))
 			}
 		case "rg":
@@ -669,7 +682,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			}
 		case "RG":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokeIsCMYK = nil, false
+				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = nil, "", false
 				gs.stroke = gs.applyTransferRGB([3]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2))})
 			}
 		case "k":
@@ -680,7 +693,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			}
 		case "K":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokeIsCMYK = nil, true
+				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = nil, "", true
 				gs.strokeCMYK = [4]float64{clamp01(num(0)), clamp01(num(1)), clamp01(num(2)), clamp01(num(3))}
 				gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
 			}
@@ -691,7 +704,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			}
 		case "CS":
 			if !rn.ignoreColor {
-				gs.strokeSpace, gs.strokeIsCMYK = rn.lookupSpace(res, operands), false
+				gs.strokeSpace, gs.strokePattern, gs.strokeIsCMYK = rn.lookupSpace(res, operands), "", false
 				gs.stroke = gs.applyTransferRGB(gs.strokeSpace.initial())
 			}
 		case "sc", "scn":
@@ -710,20 +723,28 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 						gs.fill = gs.applyTransferCMYK(gs.fillCMYK[0], gs.fillCMYK[1], gs.fillCMYK[2], gs.fillCMYK[3])
 					} else {
 						gs.fillIsCMYK = false
-						gs.fill = gs.applyTransferRGB(gs.fillSpace.toRGB(vals, gs.fill))
+						gs.fill = gs.applyTransferRGB(gs.fillSpace.toRGBWithIntent(vals, gs.fill, gs.intent))
 					}
 				}
 			}
 		case "SC", "SCN":
 			if !rn.ignoreColor {
-				vals := nums()
-				if gs.strokeSpace != nil && gs.strokeSpace.family == "DeviceCMYK" && len(vals) >= 4 {
-					gs.strokeIsCMYK = true
-					gs.strokeCMYK = [4]float64{clamp01(vals[0]), clamp01(vals[1]), clamp01(vals[2]), clamp01(vals[3])}
-					gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
-				} else {
-					gs.strokeIsCMYK = false
-					gs.stroke = gs.applyTransferRGB(gs.strokeSpace.toRGB(vals, gs.stroke))
+				gs.strokePattern = ""
+				if len(operands) > 0 {
+					if n, ok := operands[len(operands)-1].val.(Name); ok {
+						gs.strokePattern = n
+					}
+				}
+				if gs.strokePattern == "" {
+					vals := nums()
+					if gs.strokeSpace != nil && gs.strokeSpace.family == "DeviceCMYK" && len(vals) >= 4 {
+						gs.strokeIsCMYK = true
+						gs.strokeCMYK = [4]float64{clamp01(vals[0]), clamp01(vals[1]), clamp01(vals[2]), clamp01(vals[3])}
+						gs.stroke = gs.applyTransferCMYK(gs.strokeCMYK[0], gs.strokeCMYK[1], gs.strokeCMYK[2], gs.strokeCMYK[3])
+					} else {
+						gs.strokeIsCMYK = false
+						gs.stroke = gs.applyTransferRGB(gs.strokeSpace.toRGBWithIntent(vals, gs.stroke, gs.intent))
+					}
 				}
 			}
 
@@ -893,9 +914,9 @@ func (rn *renderer) fillArt(path *rasterPath, gs *renderState, evenOdd bool, res
 	}
 }
 
-func (rn *renderer) strokeArt(path *rasterPath, gs *renderState) {
+func (rn *renderer) strokeArt(path *rasterPath, gs *renderState, res Dict) {
 	if rn.opts.IncludeVector {
-		rn.stroke(path, gs)
+		rn.stroke(path, gs, res)
 	}
 }
 
@@ -917,20 +938,23 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 	}
 	if gs.fillOverprint && gs.overprintMode == 1 && gs.fillIsCMYK &&
 		(gs.fillCMYK[0] == 0 || gs.fillCMYK[1] == 0 || gs.fillCMYK[2] == 0 || gs.fillCMYK[3] == 0) {
-		rn.paintOverprintCMYK(path, evenOdd, gs.fillCMYK, gs.fillAlpha, gs.clip, gs.mode)
+		rn.paintOverprintCMYK(path, evenOdd, gs.fillCMYK, gs, gs.fillAlpha)
 		return
 	}
 	rn.paint(path, evenOdd, gs.fill, gs.fillAlpha, gs.clip, gs.mode)
 }
 
 // stroke paints the current path's outline.
-func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
+func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 	if len(path.subs) == 0 {
 		return
 	}
 	st := gs.line
 	// A width is given in user space and drawn in device space.
 	st.width = gs.line.width * matrixScale(gs.ctm)
+	if gs.strokeAdjust && st.width > 0 && st.width < 1.0 {
+		st.width = 1.0
+	}
 	if len(st.dash) > 0 {
 		scaled := make([]float64, len(st.dash))
 		for i, d := range st.dash {
@@ -940,22 +964,52 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
 		st.dashPhase = gs.line.dashPhase * matrixScale(gs.ctm)
 	}
 	outline := strokeOutline(path, st)
+	if gs.strokePattern != "" {
+		patGS := *gs
+		patGS.fillAlpha = gs.strokeAlpha
+		if rn.fillWithPattern(outline, &patGS, false, res, gs.strokePattern) {
+			return
+		}
+		rn.paint(outline, false, [3]float64{0.6, 0.6, 0.6}, gs.strokeAlpha, gs.clip, gs.mode)
+		return
+	}
 	if gs.strokeOverprint && gs.overprintMode == 1 && gs.strokeIsCMYK &&
 		(gs.strokeCMYK[0] == 0 || gs.strokeCMYK[1] == 0 || gs.strokeCMYK[2] == 0 || gs.strokeCMYK[3] == 0) {
-		rn.paintOverprintCMYK(outline, false, gs.strokeCMYK, gs.strokeAlpha, gs.clip, gs.mode)
+		rn.paintOverprintCMYK(outline, false, gs.strokeCMYK, gs, gs.strokeAlpha)
 		return
 	}
 	rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, gs.mode)
+}
+
+// rgbToCMYKWithState converts a device RGB triple to CMYK applying any active
+// black-generation (/BG, /BG2) and undercolor-removal (/UCR, /UCR2) functions
+// per ISO 32000-1 §10.3.5.
+func (gs *renderState) rgbToCMYKWithState(r, g, b float64) (c, m, y, k float64) {
+	c0, m0, y0 := 1.0-clamp01(r), 1.0-clamp01(g), 1.0-clamp01(b)
+	k0 := math.Min(c0, math.Min(m0, y0))
+	if gs.bgFunc == nil && gs.ucrFunc == nil {
+		return c0, m0, y0, 0
+	}
+	ucr := 0.0
+	if gs.ucrFunc != nil {
+		ucr = evalScalarFunction(gs.ucrFunc, k0)
+	}
+	bg := 0.0
+	if gs.bgFunc != nil {
+		bg = clamp01(evalScalarFunction(gs.bgFunc, k0))
+	}
+	return clamp01(c0 - ucr), clamp01(m0 - ucr), clamp01(y0 - ucr), bg
 }
 
 // paintOverprintCMYK implements ISO 32000-1 §8.6.7.2 non-zero overprint mode
 // (OPM = 1): zero-valued CMYK source channels preserve the corresponding
 // backdrop channels rather than knocking them out.
 func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]float64,
-	alpha float64, clip *clipMask, mode blendMode) {
+	gs *renderState, alpha float64) {
 	if alpha <= 0 {
 		return
 	}
+	clip, mode := gs.clip, gs.mode
 	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
@@ -971,11 +1025,8 @@ func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]f
 			}
 			i := rn.dst.PixOffset(x, y)
 			p := rn.dst.Pix
-			// Recover backdrop CMY from current RGB pixel.
-			bc := 1.0 - float64(p[i])/255.0
-			bm := 1.0 - float64(p[i+1])/255.0
-			by := 1.0 - float64(p[i+2])/255.0
-			c, m, yy, k := bc, bm, by, 0.0
+			c, m, yy, k := gs.rgbToCMYKWithState(
+				float64(p[i])/255.0, float64(p[i+1])/255.0, float64(p[i+2])/255.0)
 			if cmyk[0] > 0 {
 				c = cmyk[0]
 			}
@@ -988,7 +1039,7 @@ func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]f
 			if cmyk[3] > 0 {
 				k = cmyk[3]
 			}
-			rgb := cmykRGB(c, m, yy, k)
+			rgb := gs.applyTransferCMYK(c, m, yy, k)
 			rn.blended(x, y,
 				uint8(clamp01(rgb[0])*255+0.5),
 				uint8(clamp01(rgb[1])*255+0.5),
@@ -1132,6 +1183,19 @@ func (rn *renderer) applyExtGState(gs *renderState, res Dict, name Name) {
 	}
 	if ht, has := d["HT"]; has {
 		gs.halftone = parseHalftone(rn.r, ht, 0)
+	}
+	if hto := floatArray(rn.r, d["HTO"]); len(hto) >= 2 {
+		gs.halftoneOrigin = [2]float64{hto[0], hto[1]}
+		gs.hasHalftoneOrig = true
+	}
+	if flv, ok := toFloat(rn.r.resolve(d["FL"])); ok && flv >= 0 && flv <= 100 {
+		gs.flatness = flv
+	}
+	if smv, ok := toFloat(rn.r.resolve(d["SM"])); ok {
+		gs.smoothness = clamp01(smv)
+	}
+	if sav, ok := rn.r.resolve(d["SA"]).(bool); ok {
+		gs.strokeAdjust = sav
 	}
 	if sm, has := d["SMask"]; has {
 		rn.applySoftMask(gs, sm)

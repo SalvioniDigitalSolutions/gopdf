@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -502,16 +501,86 @@ func TestJBIG2TPGDONContextOrderAgainstPoppler(t *testing.T) {
 	}
 }
 
-// TestJBIG2WhatIsStillRefused: the two things not decoded say so,
-// rather than coming out as a wrong picture.
-func TestJBIG2WhatIsStillRefused(t *testing.T) {
+// TestJBIG2ExtendedTemplate checks ITU-T T.88 Amendment 2 EXTTEMPLATE=1
+// (template 0 with 12 adaptive template pixels A1..A12), with and without
+// TPGDON, unknown length, and against Poppler.
+func TestJBIG2ExtendedTemplate(t *testing.T) {
 	pic := jbig2Fixture(jbW, jbH)
-	body := genericBody(jbig2Region{w: jbW, h: jbH}, pic, 0, false)
-	body[17] |= 0x10 // the extended template of the format's amendment
-	_, err := decodeJBIG2(joinSegs(jbig2PageInfo(jbW, jbH), segmentWrap(1, 38, body)), nil, jbW, jbH)
-	if err == nil || !strings.Contains(err.Error(), "extended template") {
-		t.Errorf("an extended-template region: %v", err)
+	// 12 non-default AT coordinates so every AT slot contributes uniquely.
+	at12 := [][2]int{
+		{3, -1}, {-3, -1}, {2, -2}, {-2, -2},
+		{-2, 0}, {-3, 0}, {-4, 0}, {2, -1},
+		{-2, -1}, {1, -2}, {0, -2}, {-1, -2},
 	}
+	atShifted := [][2]int{
+		{4, -1}, {-4, -1}, {3, -2}, {-3, -2},
+		{-2, 0}, {-5, 0}, {-6, 0}, {2, -1},
+		{-2, -1}, {1, -3}, {0, -3}, {-1, -3},
+	}
+	for _, tc := range []struct {
+		name    string
+		at      [][2]int
+		tpgdon  bool
+		unknown bool
+	}{
+		{"nominal_at", at12, false, false},
+		{"shifted_at_tpgdon", atShifted, true, false},
+		{"unknown_length", atShifted, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			enc := newMQEncoder()
+			encodeGenericBits(enc, make([]mqContext, 1<<16), pic, 0, tc.at, tc.tpgdon, nil)
+			var body bytes.Buffer
+			jbRegionInfo(&body, jbig2Region{w: jbW, h: jbH})
+			flags := byte(0x10) // EXTTEMPLATE=1, GBTEMPLATE=0
+			if tc.tpgdon {
+				flags |= 0x08
+			}
+			body.WriteByte(flags)
+			jbATBytes(&body, tc.at)
+			body.Write(enc.flush())
+			var seg []byte
+			if tc.unknown {
+				jbPut32(&body, jbH)
+				seg = segmentWrapUnknown(1, body.Bytes())
+			} else {
+				seg = segmentWrap(1, 38, body.Bytes())
+			}
+			stream := joinSegs(jbig2PageInfo(jbW, jbH), seg)
+			pix, err := decodeJBIG2(stream, nil, jbW, jbH)
+			if err != nil {
+				t.Fatalf("decodeJBIG2 extended template %s: %v", tc.name, err)
+			}
+			mine := &bitmap{w: jbW, h: jbH, pix: pix}
+			comparePixels(t, tc.name+" vs original", mine, pic)
+		})
+	}
+
+	// Cross-check nominal EXTTEMPLATE=1 bit layout directly against standard
+	// template 0: taking standard template 0's MQ bytes and declaring them as
+	// EXTTEMPLATE=1 with the 12 nominal AT positions must decode identically.
+	stdBody := genericBody(jbig2Region{w: jbW, h: jbH}, pic, 0, false)
+	var extFromStd bytes.Buffer
+	extFromStd.Write(stdBody[:17])
+	extFromStd.WriteByte(0x10) // EXTTEMPLATE=1, GBTEMPLATE=0
+	jbATBytes(&extFromStd, at12)
+	extFromStd.Write(stdBody[18+8:]) // MQ payload from standard template 0
+	pix, err := decodeJBIG2(joinSegs(jbig2PageInfo(jbW, jbH), segmentWrap(1, 38, extFromStd.Bytes())), nil, jbW, jbH)
+	if err != nil {
+		t.Fatalf("extended template from standard template 0 payload: %v", err)
+	}
+	comparePixels(t, "nominal EXTTEMPLATE=1 matches standard template 0", &bitmap{w: jbW, h: jbH, pix: pix}, pic)
+
+	// EXTTEMPLATE=1 is only valid for template 0; template 1 must be rejected.
+	badBody := genericBody(jbig2Region{w: jbW, h: jbH}, pic, 1, false)
+	badBody[17] |= 0x10
+	if _, err := decodeJBIG2(joinSegs(jbig2PageInfo(jbW, jbH), segmentWrap(1, 38, badBody)), nil, jbW, jbH); !errors.Is(err, errJBIG2) {
+		t.Errorf("extended template with template=1: got %v, want errJBIG2", err)
+	}
+}
+
+// TestJBIG2WhatIsStillRefused checks malformed/missing-table refusals.
+func TestJBIG2WhatIsStillRefused(t *testing.T) {
 	// A text region asking for a table the file did not bring.
 	syms := jbGlyphs()
 	dict, _ := encodeArithSymbolDict(1, syms, 0, 0, nil, false)
@@ -519,7 +588,7 @@ func TestJBIG2WhatIsStillRefused(t *testing.T) {
 	segs, _ := parseJBIG2Segments(seg)
 	raw := append([]byte(nil), segs[0].data...)
 	raw[19+1] |= 3 // the first-symbol table: "custom", with none given
-	_, err = decodeJBIG2(joinSegs(jbig2PageInfo(jbW, jbH), dict, segmentWrap(2, 6, raw, 1)), nil, jbW, jbH)
+	_, err := decodeJBIG2(joinSegs(jbig2PageInfo(jbW, jbH), dict, segmentWrap(2, 6, raw, 1)), nil, jbW, jbH)
 	if !errors.Is(err, errJBIG2) {
 		t.Errorf("a text region naming a missing table: %v", err)
 	}

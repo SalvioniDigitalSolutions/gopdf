@@ -212,6 +212,12 @@ func (c *colorSpace) isCalibrated() bool {
 // the previous colour rather than to an arbitrary one, since a wrong
 // colour is more visible than an unchanged one.
 func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
+	return c.toRGBWithIntent(v, prev, "RelativeColorimetric")
+}
+
+// toRGBWithIntent converts components in this space using the specified PDF
+// rendering intent for ICCBased transforms.
+func (c *colorSpace) toRGBWithIntent(v []float64, prev [3]float64, intent Name) [3]float64 {
 	if len(v) == 0 {
 		return prev
 	}
@@ -240,10 +246,10 @@ func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
 				comps[k] = t
 			}
 		}
-		return c.base.toRGB(comps, prev)
+		return c.base.toRGBWithIntent(comps, prev, intent)
 	}
 	if c.icc != nil && len(v) >= c.icc.channels {
-		return c.icc.toRGB(v)
+		return c.icc.toRGBWithIntent(v, intent)
 	}
 	if c.calGray != nil && len(v) >= 1 {
 		return c.calGray.toRGB(v[0])
@@ -255,7 +261,7 @@ func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
 		return c.lab.toRGB(v[0], v[1], v[2])
 	}
 	if c.tint != nil && c.alt != nil {
-		return c.alt.toRGB(evalFunction(c.tint, v), prev)
+		return c.alt.toRGBWithIntent(evalFunction(c.tint, v), prev, intent)
 	}
 	if c.tint == nil && c.alt != nil && len(v) == 1 {
 		// A separation with no usable function: the tint is how dark it is.

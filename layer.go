@@ -50,6 +50,141 @@ func (d *Document) AddLayer(name string, on bool) (*Layer, error) {
 	return l, nil
 }
 
+// VisibilityPolicy selects how an optional content membership dictionary
+// (/OCMD) combines its referenced layers (ISO 32000-1 Table 97).
+type VisibilityPolicy string
+
+const (
+	PolicyAnyOn  VisibilityPolicy = "AnyOn"
+	PolicyAllOn  VisibilityPolicy = "AllOn"
+	PolicyAnyOff VisibilityPolicy = "AnyOff"
+	PolicyAllOff VisibilityPolicy = "AllOff"
+)
+
+// VisibilityExpr is a boolean visibility expression (/VE, ISO 32000-1
+// §8.11.2.2.2) built with OCGExpr, OCNot, OCAnd, and OCOr.
+type VisibilityExpr struct {
+	op       string // "", "Not", "And", "Or"
+	layer    *Layer
+	operands []VisibilityExpr
+}
+
+// OCGExpr references a single optional content group inside a VisibilityExpr.
+func OCGExpr(l *Layer) VisibilityExpr { return VisibilityExpr{layer: l} }
+
+// OCNot negates a visibility expression.
+func OCNot(e VisibilityExpr) VisibilityExpr {
+	return VisibilityExpr{op: "Not", operands: []VisibilityExpr{e}}
+}
+
+// OCAnd requires every operand expression to be visible.
+func OCAnd(es ...VisibilityExpr) VisibilityExpr {
+	return VisibilityExpr{op: "And", operands: es}
+}
+
+// OCOr requires at least one operand expression to be visible.
+func OCOr(es ...VisibilityExpr) VisibilityExpr {
+	return VisibilityExpr{op: "Or", operands: es}
+}
+
+func (e VisibilityExpr) toPDF() (any, error) {
+	if e.op == "" {
+		if e.layer == nil || !e.layer.set {
+			return nil, errors.New("gopdf: visibility expression references an invalid layer")
+		}
+		return e.layer.ref, nil
+	}
+	if e.op == "Not" && len(e.operands) != 1 {
+		return nil, errors.New("gopdf: OCNot requires exactly one operand")
+	}
+	if (e.op == "And" || e.op == "Or") && len(e.operands) == 0 {
+		return nil, errors.New("gopdf: " + e.op + " visibility expression requires at least one operand")
+	}
+	arr := make(Array, 0, 1+len(e.operands))
+	arr = append(arr, Name(e.op))
+	for _, sub := range e.operands {
+		v, err := sub.toPDF()
+		if err != nil {
+			return nil, err
+		}
+		arr = append(arr, v)
+	}
+	return arr, nil
+}
+
+// LayerMembership is an optional content membership dictionary (/OCMD) that
+// controls visibility from multiple layers via a policy (/P) or boolean
+// visibility expression (/VE).
+type LayerMembership struct {
+	ref rawRef
+	set bool
+}
+
+// AddLayerMembership creates an /OCMD combining layers under policy.
+func (d *Document) AddLayerMembership(policy VisibilityPolicy, layers ...*Layer) (*LayerMembership, error) {
+	if len(layers) == 0 {
+		return nil, errors.New("gopdf: layer membership requires at least one layer")
+	}
+	if policy == "" {
+		policy = PolicyAnyOn
+	}
+	ocgs := make(Array, 0, len(layers))
+	for _, l := range layers {
+		if l == nil || !l.set {
+			return nil, errors.New("gopdf: layer membership contains an invalid layer")
+		}
+		ocgs = append(ocgs, l.ref)
+	}
+	m := &LayerMembership{set: true}
+	m.ref = rawRef(len(d.raw))
+	d.raw = append(d.raw, Dict{
+		"Type": Name("OCMD"),
+		"OCGs": ocgs,
+		"P":    Name(policy),
+	})
+	return m, nil
+}
+
+// AddLayerVisibilityExpr creates an /OCMD controlled by a boolean /VE
+// visibility expression (ISO 32000-1 §8.11.2.2.2).
+func (d *Document) AddLayerVisibilityExpr(expr VisibilityExpr) (*LayerMembership, error) {
+	if expr.op == "" {
+		return nil, errors.New("gopdf: visibility expression root must be OCNot, OCAnd, or OCOr")
+	}
+	ve, err := expr.toPDF()
+	if err != nil {
+		return nil, err
+	}
+	m := &LayerMembership{set: true}
+	m.ref = rawRef(len(d.raw))
+	d.raw = append(d.raw, Dict{
+		"Type": Name("OCMD"),
+		"VE":   ve,
+	})
+	return m, nil
+}
+
+// BeginLayerMembership starts a run of content controlled by an /OCMD. Close
+// it with EndLayer.
+func (p *Page) BeginLayerMembership(m *LayerMembership) {
+	if m == nil || !m.set {
+		return
+	}
+	name := p.doc.layerMembershipResName(m)
+	p.op("/OC /%s BDC", name)
+	p.layerDepth++
+}
+
+func (d *Document) layerMembershipResName(m *LayerMembership) string {
+	for i, seen := range d.layerMemUsed {
+		if seen == m {
+			return fmt.Sprintf("OCM%d", i)
+		}
+	}
+	d.layerMemUsed = append(d.layerMemUsed, m)
+	return fmt.Sprintf("OCM%d", len(d.layerMemUsed)-1)
+}
+
 // BeginLayer starts a run of content belonging to a layer. Every
 // BeginLayer needs an EndLayer, and they may not overlap: a viewer
 // reading a stream that closes them out of order draws the wrong things.
@@ -111,14 +246,17 @@ func (d *Document) buildLayers() any {
 }
 
 // layerProperties is the /Properties entry a page's resources need, or
-// nil when no layer was drawn on.
+// nil when no layer or membership dictionary was drawn on.
 func (d *Document) layerProperties() Dict {
-	if len(d.layerUsed) == 0 {
+	if len(d.layerUsed) == 0 && len(d.layerMemUsed) == 0 {
 		return nil
 	}
 	out := Dict{}
 	for i, l := range d.layerUsed {
 		out[Name(layerName(i))] = l.ref
+	}
+	for i, m := range d.layerMemUsed {
+		out[Name(fmt.Sprintf("OCM%d", i))] = m.ref
 	}
 	return out
 }

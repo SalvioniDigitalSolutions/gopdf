@@ -56,6 +56,28 @@ func (r *Reader) PageHalftones(page int) (map[string]*Halftone, error) {
 	return out, nil
 }
 
+// PageHalftoneOrigins returns PDF 2.0 halftone origin coordinates (/HTO [x y],
+// ISO 32000-2 §10.6.4) declared in ExtGState resources on the 0-based page,
+// keyed by ExtGState resource name.
+func (r *Reader) PageHalftoneOrigins(page int) (map[string][2]float64, error) {
+	if page < 0 || page >= len(r.pages) {
+		return nil, fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	res, _ := r.resolve(r.pages[page].resources).(Dict)
+	egs, _ := r.resolve(res["ExtGState"]).(Dict)
+	out := make(map[string][2]float64)
+	for name, val := range egs {
+		d, ok := r.resolve(val).(Dict)
+		if !ok {
+			continue
+		}
+		if hto := floatArray(r, d["HTO"]); len(hto) >= 2 {
+			out[string(name)] = [2]float64{hto[0], hto[1]}
+		}
+	}
+	return out, nil
+}
+
 func parseHalftone(r *Reader, v any, depth int) *Halftone {
 	if depth > 4 || r == nil {
 		return nil

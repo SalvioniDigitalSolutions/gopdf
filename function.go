@@ -222,6 +222,7 @@ type sampled struct {
 	samples []float64 // already scaled to 0..1, the first input varying fastest
 	nOut    int
 	sizes   []int
+	order   int       // 1 = multilinear (default), 3 = cubic spline (ISO 32000-1 Table 40)
 	domain  []float64 // a pair for each input
 	encode  []float64 // a pair for each input: where the domain lands in the table
 	decode  []float64 // a pair for each output
@@ -247,7 +248,11 @@ func loadSampled(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunctio
 		return nil
 	}
 	nOut := len(rng) / 2
-	f := &sampled{nOut: nOut, rng: rng[:2*nOut]}
+	order := 1
+	if ord, ok := toInt(r.resolve(d["Order"])); ok && ord == 3 {
+		order = 3
+	}
+	f := &sampled{nOut: nOut, order: order, rng: rng[:2*nOut]}
 	total := nOut
 	for _, s := range sizes {
 		n := int(s)
@@ -324,36 +329,95 @@ func (f *sampled) evalN(in []float64) []float64 {
 		}
 		frac[i] = pos - float64(lower[i])
 	}
-	// The corners of the cell around the point, each weighted by how near
-	// the point is to it.
-	for corner := 0; corner < 1<<uint(m); corner++ {
-		weight := 1.0
-		index, stride := 0, 1
-		for i := 0; i < m; i++ {
-			at := lower[i]
-			if corner>>uint(i)&1 == 1 {
-				weight *= frac[i]
-				if at < f.sizes[i]-1 {
-					at++
-				}
-			} else {
-				weight *= 1 - frac[i]
+	// Compute per-dimension interpolation stencils (2 points for linear, up to
+	// 4 points for cubic spline when Order == 3 and Size >= 4).
+	type dimStencil struct {
+		n   int
+		idx [4]int
+		wt  [4]float64
+	}
+	var stencils [sampledMaxInputs]dimStencil
+	useCubic := f.order == 3 && m <= 4
+	for i := 0; i < m; i++ {
+		n := f.sizes[i]
+		k := lower[i]
+		t := frac[i]
+		if n <= 1 {
+			stencils[i] = dimStencil{n: 1, idx: [4]int{0}, wt: [4]float64{1}}
+		} else if useCubic && n >= 4 {
+			stencils[i].n, stencils[i].idx, stencils[i].wt = cubicStencil(k, n, t)
+		} else {
+			stencils[i] = dimStencil{
+				n:   2,
+				idx: [4]int{k, k + 1},
+				wt:  [4]float64{1 - t, t},
 			}
-			index += at * stride
-			stride *= f.sizes[i]
-		}
-		if weight == 0 {
-			continue
-		}
-		for c := 0; c < f.nOut; c++ {
-			out[c] += weight * f.samples[index*f.nOut+c]
 		}
 	}
+	var strides [sampledMaxInputs]int
+	stride := 1
+	for i := 0; i < m; i++ {
+		strides[i] = stride
+		stride *= f.sizes[i]
+	}
+	var accum func(dim, idx int, weight float64)
+	accum = func(dim, idx int, weight float64) {
+		if weight == 0 {
+			return
+		}
+		if dim == m {
+			base := idx * f.nOut
+			for c := 0; c < f.nOut; c++ {
+				out[c] += weight * f.samples[base+c]
+			}
+			return
+		}
+		st := &stencils[dim]
+		for j := 0; j < st.n; j++ {
+			if st.wt[j] != 0 {
+				accum(dim+1, idx+st.idx[j]*strides[dim], weight*st.wt[j])
+			}
+		}
+	}
+	accum(0, 0, 1.0)
 	for c := 0; c < f.nOut; c++ {
 		v := f.decode[2*c] + out[c]*(f.decode[2*c+1]-f.decode[2*c])
 		out[c] = clampRange(v, f.rng[2*c], f.rng[2*c+1])
 	}
 	return out
+}
+
+// cubicStencil returns the Catmull-Rom cubic Hermite interpolation stencil
+// (indices and weights summing to 1) at position k+t inside [0, n-1] for n >= 4.
+// At boundary intervals (k == 0 or k == n-2), one-sided quadratic endpoint
+// tangents preserve exactness for linear and quadratic curves.
+func cubicStencil(k, n int, t float64) (int, [4]int, [4]float64) {
+	t2 := t * t
+	t3 := t2 * t
+	h00 := 2*t3 - 3*t2 + 1
+	h10 := t3 - 2*t2 + t
+	h01 := -2*t3 + 3*t2
+	h11 := t3 - t2
+	if k == 0 {
+		return 3, [4]int{0, 1, 2}, [4]float64{
+			h00 - 1.5*h10 - 0.5*h11,
+			h01 + 2.0*h10,
+			-0.5*h10 + 0.5*h11,
+		}
+	}
+	if k >= n-2 {
+		return 3, [4]int{n - 3, n - 2, n - 1}, [4]float64{
+			-0.5*h10 + 0.5*h11,
+			h00 - 2.0*h11,
+			h01 + 0.5*h10 + 1.5*h11,
+		}
+	}
+	return 4, [4]int{k - 1, k, k + 1, k + 2}, [4]float64{
+		-0.5 * h10,
+		h00 - 0.5*h11,
+		h01 + 0.5*h10,
+		0.5 * h11,
+	}
 }
 
 // normalize maps a value in a domain onto 0..1, clamped.

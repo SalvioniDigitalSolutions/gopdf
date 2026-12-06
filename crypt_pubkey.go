@@ -193,11 +193,14 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 		},
 	}
 	return &stdCrypt{
-		key:     fileKey,
-		r:       int(r),
-		stmF:    cm,
-		strF:    cm,
-		encDict: encDict,
+		key:             fileKey,
+		r:               int(r),
+		stmF:            cm,
+		strF:            cm,
+		eff:             cm,
+		encryptMetadata: true,
+		filters:         map[Name]cryptMethod{"Identity": cryptNone, "DefaultCryptFilter": cm},
+		encDict:         encDict,
 	}, nil
 }
 
@@ -330,6 +333,9 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 	default:
 		return nil, fmt.Errorf("gopdf: unsupported public-key encryption version V=%d", v)
 	}
+	c.eff = c.stmF
+	c.encryptMetadata = encryptMetadata
+	c.filters = map[Name]cryptMethod{"Identity": cryptNone, "DefaultCryptFilter": c.stmF}
 
 	if len(recipArr) == 0 {
 		return nil, errors.New("gopdf: public-key /Encrypt dictionary has no /Recipients")

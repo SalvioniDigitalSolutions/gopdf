@@ -41,6 +41,11 @@ type FormField struct {
 	// Rect is the widget's rectangle in points, from the top-left of its
 	// page.
 	Rect [4]float64
+	// AdditionalActions holds the field's /AA trigger actions (§12.6.3), if any.
+	AdditionalActions *FieldActions
+	// SeedValue holds the optional /SV seed value dictionary (§12.7.4.5) on a
+	// signature field.
+	SeedValue *SignatureSeedValue
 }
 
 // widget pairs a field with one of its on-page annotations.
@@ -194,6 +199,10 @@ func (r *Reader) formWidgets() []*widget {
 		}
 		if ml, ok := toInt(r.resolve(d["MaxLen"])); ok {
 			field.MaxLen = ml
+		}
+		field.AdditionalActions = parseFieldActions(r, d["AA"])
+		if inh.ftype == FieldSignature {
+			field.SeedValue = parseSignatureSeedValue(r, d["SV"])
 		}
 		field.Value = formValueString(inh.value)
 		field.Options = formOptions(r, d)

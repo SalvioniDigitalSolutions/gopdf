@@ -67,6 +67,8 @@ type Info struct {
 	Keywords string
 	Creator  string
 	Producer string
+	// Trapped is the optional prepress trapping status ("True", "False", or "Unknown", ISO 32000-1 §14.11.6).
+	Trapped string
 }
 
 // Document is an in-progress PDF document. Create one with New, add pages
@@ -134,9 +136,24 @@ type Document struct {
 	wantXMP bool
 
 	// layers are the optional-content groups declared by AddLayer, and
-	// layerUsed those a page actually drew on, in resource-name order.
-	layers    []*Layer
-	layerUsed []*Layer
+	// layerUsed / layerMemUsed those a page actually drew on, in resource order.
+	layers       []*Layer
+	layerUsed    []*Layer
+	layerMemUsed []*LayerMembership
+
+	// extensions are developer extensions in /Catalog /Extensions (§7.12).
+	extensions []DeveloperExtension
+
+	// requirements are document requirements in /Catalog /Requirements (§12.10).
+	requirements []Requirement
+
+	// Multimedia catalog name trees (§13.2, §13.5).
+	renditions       []namedRendition
+	altPresentations []namedAltPres
+
+	// Document interchange metadata (§14.5, §14.10).
+	pieceInfo  map[string]PieceData
+	webCapture *WebCaptureInfo
 
 	// pageLabels is the numbering scheme set by SetPageLabels.
 	pageLabels []PageLabelRange
@@ -156,13 +173,14 @@ type Document struct {
 	fontNums []int
 
 	// Interactive & document-level navigation state (§12.2–12.6).
-	namedDests  []namedDest
-	viewerPrefs *ViewerPreferences
-	pageLayout  string
-	pageMode    string
-	openAction  *Action
-	collection  *Collection
-	articles    []Article
+	namedDests     []namedDest
+	viewerPrefs    *ViewerPreferences
+	pageLayout     string
+	pageMode       string
+	openAction     *Action
+	catalogActions *CatalogActions
+	collection     *Collection
+	articles       []Article
 
 	// Tagged PDF & PDF/UA structure tree authoring (§14.7–14.8).
 	tagged     bool
@@ -171,21 +189,48 @@ type Document struct {
 	roleMap    map[string]string
 	namespaces []string
 
-	// Graphics write parity resources (§8.6.6, §8.7.3).
-	patterns   []*TilingPattern
-	spotColors []*SpotColor
+	// Graphics write parity resources (§8.6.5–8.6.6, §8.7.3–8.7.4).
+	patterns        []*TilingPattern
+	shadingPatterns []*ShadingPattern
+	spotColors      []*SpotColor
+	iccSpaces       []*ICCColorSpace
+	customCS        []*CustomColorSpace
 
-	// PDF 2.0 additions (§14.12–14.13).
+	// PDF 2.0 additions (§14.11.5–14.13).
 	associatedFiles []pendingAssociated
+	outputIntents   []OutputIntent
 	dparts          []DPart
 }
 
-// alphaState is an ExtGState entry (fill/stroke opacity, optional blend mode,
-// and optional PDF 2.0 black-point compensation).
+// alphaState is an ExtGState entry (fill/stroke opacity, blend mode, black
+// point compensation, overprint, scan conversion, transfer/BG/UCR, halftones,
+// and PDF 2.0 halftone origin).
 type alphaState struct {
-	fill, stroke float64
-	blend        BlendMode
-	blackPtComp  string
+	fill, stroke  float64
+	blend         BlendMode
+	blackPtComp   string
+	hasOP         bool
+	opFill        bool
+	opStroke      bool
+	opMode        int
+	hasSmoothness bool
+	smoothness    float64
+	hasStrokeAdj  bool
+	strokeAdj     bool
+	hasTR         bool
+	trGamma       float64
+	hasBG         bool
+	bgGamma       float64
+	hasUCR        bool
+	ucrGamma      float64
+	htRawRef      int // 0 = unset; >0 = rawRef(htRawRef-1) in d.raw
+	hasHTO        bool
+	htoX, htoY    float64
+	smaskMode     int // 0=unset, -1=/None, 1=Luminosity, 2=Alpha
+	smaskXOIdx    int
+	smaskHasBC    bool
+	smaskBC       Color
+	smaskTRGamma  float64
 }
 
 // New creates an empty document with A4 pages and compression enabled.

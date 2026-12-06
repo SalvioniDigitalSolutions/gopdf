@@ -75,9 +75,13 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	}
 	if f.ftype == "Btn" {
 		ow.printf(" /V /%s /DV /%s", escapeName(f.value), escapeName(f.value))
-	} else {
+	} else if f.ftype != "Sig" {
 		ow.str(" /V ")
 		ow.pdfString(f.value)
+	}
+	if f.seedValue != nil {
+		ow.str(" /SV ")
+		writeValue(ow, f.seedValue.toDict(), ctx)
 	}
 	if f.da != "" {
 		ow.str(" /DA ")
@@ -85,6 +89,10 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	}
 	if f.maxLen > 0 {
 		ow.printf(" /MaxLen %d", f.maxLen)
+	}
+	if !f.aa.isEmpty() {
+		ow.str(" /AA ")
+		writeValue(ow, f.aa.toDict(nil), ctx)
 	}
 	if len(f.options) > 0 {
 		ow.str(" /Opt [")

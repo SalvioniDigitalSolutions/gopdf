@@ -628,8 +628,16 @@ func TestCoverageTTFCompositeFaxAndCFFSubset(t *testing.T) {
 	if _, err := imFax3.decodeFax([]Name{"CCITTFaxDecode"}, []any{Dict{"K": int64(0), "Columns": int64(8), "Rows": int64(1), "EndOfLine": true, "EndOfBlock": false}}); err != nil {
 		t.Errorf("decodeFax G3 1D: %v", err)
 	}
-	if _, err := imFax.decodeFax([]Name{"CCITTFaxDecode"}, []any{Dict{"K": int64(2), "Columns": int64(8), "Rows": int64(1)}}); err == nil {
-		t.Error("expected error on K>0 mixed 2D fax")
+	// Group 3 2D (K=2): EOL (000000000001) + tag=1 (1D) + white 8 (10011) + EOL (000000000001) + tag=0 (2D) + V(0)=1
+	// bits: 00000000 00011100 11000000 00000101 = 0x00 0x1C 0xC0 0x05
+	imFax32D := ImageRef{
+		r:      &Reader{},
+		Width:  8,
+		Height: 2,
+		stream: &rawStream{dict: Dict{"Width": int64(8), "Height": int64(2)}, data: []byte{0x00, 0x1C, 0xC0, 0x05}},
+	}
+	if _, err := imFax32D.decodeFax([]Name{"CCITTFaxDecode"}, []any{Dict{"K": int64(2), "Columns": int64(8), "Rows": int64(2), "EndOfLine": true}}); err != nil {
+		t.Errorf("decodeFax G3 2D: %v", err)
 	}
 
 	// 3. CFF subsetting & charstring walking on system OpenType CFF font if present.

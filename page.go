@@ -100,6 +100,10 @@ type Page struct {
 	userUnit        float64
 	thumb           *rawStream
 	transition      *PageTransition
+	pageActions     *PageActions
+	viewports       []Viewport
+	pieceInfo       map[string]PieceData
+	separationInfo  *SeparationInfo
 	associatedFiles []pendingAssociated
 	outputIntents   []OutputIntent
 	resPrefix       string

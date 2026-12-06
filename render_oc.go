@@ -66,18 +66,19 @@ func arrayOf(r *Reader, v any) Array {
 // layerHidden reports whether an /OC entry names something switched off.
 //
 // The entry is either a group or a membership dictionary, which combines
-// several groups under a policy. The policies are read as written; an
-// unrecognised one shows its content, because the failure that matters
-// is hiding something that should be seen.
+// several groups under a policy (/P) or visibility expression (/VE, ISO
+// 32000-1 §8.11.2.2.2). Membership dictionaries are always evaluated even
+// when no groups are off, since /Not, /AllOff, and /AnyOff can hide content
+// when referenced groups are on.
 func (rn *renderer) layerHidden(v any) bool {
-	if len(rn.hidden) == 0 || v == nil {
+	if v == nil {
 		return false
 	}
 	return rn.hiddenValue(v, 0)
 }
 
 func (rn *renderer) hiddenValue(v any, depth int) bool {
-	if depth > 8 {
+	if depth > 16 {
 		return false
 	}
 	if ref, ok := v.(Ref); ok && rn.hidden[ref.Num] {
@@ -89,6 +90,10 @@ func (rn *renderer) hiddenValue(v any, depth int) bool {
 	}
 	if rn.r.resolve(d["Type"]) != Name("OCMD") {
 		return false // a plain group, already checked by reference
+	}
+	// ISO 32000-1 §8.11.2.2.2: /VE takes precedence over /OCGs and /P.
+	if ve := d["VE"]; ve != nil {
+		return !rn.evalVisibilityExpr(ve, depth+1)
 	}
 	// A membership dictionary gathers groups under a policy.
 	var groups []any
@@ -121,12 +126,55 @@ func (rn *renderer) hiddenValue(v any, depth int) bool {
 	}
 }
 
-// ocHidden resolves the operand of an /OC ... BDC against the resources,
-// which is where a name is turned into the group it stands for.
-func (rn *renderer) ocHidden(res Dict, operand any) bool {
-	if len(rn.hidden) == 0 {
-		return false
+// evalVisibilityExpr evaluates an ISO 32000-1 §8.11.2.2.2 visibility
+// expression array, returning true if the content should be visible.
+func (rn *renderer) evalVisibilityExpr(v any, depth int) bool {
+	if depth > 16 {
+		return true
 	}
+	arr, ok := rn.r.resolve(v).(Array)
+	if !ok || len(arr) < 2 {
+		return true
+	}
+	op, ok := rn.r.resolve(arr[0]).(Name)
+	if !ok {
+		return true
+	}
+	evalOperand := func(elem any) bool {
+		if _, isArr := rn.r.resolve(elem).(Array); isArr {
+			return rn.evalVisibilityExpr(elem, depth+1)
+		}
+		if ref, isRef := elem.(Ref); isRef {
+			return !rn.hidden[ref.Num]
+		}
+		return !rn.hiddenValue(elem, depth+1)
+	}
+	switch op {
+	case "Not":
+		return !evalOperand(arr[1])
+	case "And":
+		for _, elem := range arr[1:] {
+			if !evalOperand(elem) {
+				return false
+			}
+		}
+		return true
+	case "Or":
+		for _, elem := range arr[1:] {
+			if evalOperand(elem) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+// ocHidden resolves the operand of an /OC ... BDC against the resources,
+// which is where a name is turned into the group or membership dictionary
+// it stands for.
+func (rn *renderer) ocHidden(res Dict, operand any) bool {
 	name, ok := operand.(Name)
 	if !ok {
 		return rn.layerHidden(operand)

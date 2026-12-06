@@ -52,6 +52,11 @@ type Signature struct {
 	// Permissions is a certifying signature's /DocMDP level: 1 forbids
 	// any change, 2 allows form filling, 3 also allows annotations.
 	Permissions int
+	// FieldMDP holds the optional /FieldMDP field-locking transform (§12.8.2.4).
+	FieldMDP *FieldMDP
+	// IsDocumentTimestamp is true for PAdES-LTA standalone document timestamps
+	// (/Type /DocTimeStamp or /SubFilter /ETSI.RFC3161).
+	IsDocumentTimestamp bool
 	// SubFilter is the PDF signature subfilter (e.g. "adbe.pkcs7.detached",
 	// "ETSI.CAdES.detached", or "ETSI.RFC3161").
 	SubFilter string
@@ -86,6 +91,9 @@ func (r *Reader) Signatures() []Signature {
 			s.subFilter = string(sf)
 			s.SubFilter = string(sf)
 		}
+		if r.resolve(sig["Type"]) == Name("DocTimeStamp") || s.subFilter == "ETSI.RFC3161" {
+			s.IsDocumentTimestamp = true
+		}
 		get := func(key Name) string {
 			v, _ := r.resolve(sig[key]).(String)
 			return decodeTextString(v)
@@ -115,18 +123,25 @@ func (r *Reader) Signatures() []Signature {
 		if ts := extractSignatureTimestamp(s.blob, s.subFilter); ts != nil {
 			s.Timestamp = ts
 		}
-		// A certifying signature restricts later changes.
+		// A certifying signature or /FieldMDP transform restricts later changes.
 		if refs, ok := r.resolve(sig["Reference"]).(Array); ok {
 			for _, e := range refs {
 				ref, ok := r.resolve(e).(Dict)
-				if !ok || r.resolve(ref["TransformMethod"]) != Name("DocMDP") {
+				if !ok {
 					continue
 				}
-				s.Certified = true
-				s.Permissions = 2
-				if params, ok := r.resolve(ref["TransformParams"]).(Dict); ok {
-					if p, ok := toInt(r.resolve(params["P"])); ok {
-						s.Permissions = p
+				switch r.resolve(ref["TransformMethod"]) {
+				case Name("DocMDP"):
+					s.Certified = true
+					s.Permissions = 2
+					if params, ok := r.resolve(ref["TransformParams"]).(Dict); ok {
+						if p, ok := toInt(r.resolve(params["P"])); ok {
+							s.Permissions = p
+						}
+					}
+				case Name("FieldMDP"):
+					if fm := parseFieldMDP(r, ref); fm != nil {
+						s.FieldMDP = fm
 					}
 				}
 			}
@@ -266,6 +281,9 @@ func parsePDFDate(s string) time.Time {
 // incremental update still verifies cryptographically; check
 // CoversWholeFile to see whether anything was appended afterwards.
 func (s Signature) Verify() error {
+	if s.subFilter == "ETSI.RFC3161" {
+		return s.VerifyTimestamp()
+	}
 	_, _, err := s.verifyCMS()
 	return err
 }
@@ -281,6 +299,9 @@ func (s Signature) Verify() error {
 // any extended key usage is accepted so document-signing certificates are
 // not rejected under Go's default TLS server check.
 func (s Signature) VerifyWith(opts x509.VerifyOptions) ([][]*x509.Certificate, error) {
+	if s.subFilter == "ETSI.RFC3161" {
+		return s.VerifyTimestampWith(opts)
+	}
 	if err := checkOfflineVerifyRoots(opts.Roots); err != nil {
 		return nil, err
 	}
@@ -902,6 +923,9 @@ type SignOptions struct {
 	// 1 forbids any changes, 2 allows form filling and signing, 3 also
 	// allows annotations. Zero creates an ordinary approval signature.
 	CertifyPermissions int
+	// FieldMDP, when non-nil, writes a /FieldMDP field-locking transform
+	// reference into the signature dictionary (§12.8.2.4, Table 255).
+	FieldMDP *FieldMDP
 	// PAdES sets /SubFilter to /ETSI.CAdES.detached instead of
 	// /adbe.pkcs7.detached.
 	PAdES bool

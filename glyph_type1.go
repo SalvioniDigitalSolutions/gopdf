@@ -20,14 +20,16 @@ import (
 
 var errType1 = errors.New("gopdf: malformed Type 1 font program")
 
-// type1Outlines draws glyphs from an embedded Type 1 font program.
+// type1Outlines draws glyphs from an embedded Type 1 (or Multiple Master Type 1)
+// font program.
 type type1Outlines struct {
-	fontMatrix  matrix
-	encoding    [256]string
-	hasEncoding bool
-	subrs       [][]byte
-	charstrings [][]byte
-	nameToGID   map[string]uint16
+	fontMatrix   matrix
+	encoding     [256]string
+	hasEncoding  bool
+	weightVector []float64 // Multiple Master Type 1 /WeightVector (§9.6.2.3)
+	subrs        [][]byte
+	charstrings  [][]byte
+	nameToGID    map[string]uint16
 }
 
 func (t *type1Outlines) numGlyphs() int { return len(t.charstrings) }
@@ -302,6 +304,11 @@ func parseType1Header(header []byte, out *type1Outlines) {
 				out.fontMatrix = matrix{vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]}
 			}
 
+		case "/WeightVector":
+			if wv := parseType1FloatArray(sc); len(wv) > 0 {
+				out.weightVector = wv
+			}
+
 		case "/Encoding":
 			next, ok := sc.nextToken()
 			if !ok {
@@ -350,6 +357,11 @@ func parseType1Private(plain []byte, out *type1Outlines) error {
 			break
 		}
 		switch tok {
+		case "/WeightVector":
+			if wv := parseType1FloatArray(sc); len(wv) > 0 {
+				out.weightVector = wv
+			}
+
 		case "/lenIV":
 			nt, ok := sc.nextToken()
 			if ok {
@@ -464,6 +476,30 @@ func decryptCharstring(raw []byte, lenIV int) []byte {
 	return dec[lenIV:]
 }
 
+func parseType1FloatArray(sc *t1Scanner) []float64 {
+	open, ok := sc.nextToken()
+	if !ok || (open != "[" && open != "{") {
+		return nil
+	}
+	closeTok := "]"
+	if open == "{" {
+		closeTok = "}"
+	}
+	var out []float64
+	for len(out) < 32 {
+		nt, ok := sc.nextToken()
+		if !ok || nt == closeTok {
+			break
+		}
+		v, err := strconv.ParseFloat(nt, 64)
+		if err != nil {
+			break
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 // --- Type 1 Charstring Interpreter ---
 
 const (
@@ -507,6 +543,9 @@ type type1Run struct {
 	flexX   float64
 	flexY   float64
 	flexPts [][2]float64
+
+	// Multiple Master Type 1 BuildCharArray (OtherSubr 19 / storewv).
+	buildCharArray [32]float64
 }
 
 func (r *type1Run) closeContour() {
@@ -583,7 +622,7 @@ func (r *type1Run) exec(cs []byte, depth int) {
 				v = float64(int32(be32(cs, i+1)))
 				i += 5
 			}
-			if len(r.stack) < 48 {
+			if len(r.stack) < 128 {
 				r.stack = append(r.stack, v)
 			}
 			continue
@@ -795,6 +834,42 @@ func (r *type1Run) exec(cs []byte, depth int) {
 				if len(args) >= 1 {
 					r.psStack = append(r.psStack, args[0])
 				}
+			case 14, 15, 16, 17, 18: // Multiple Master Type 1 Blend (1, 2, 3, 4, 6 values)
+				numVals := []int{1, 2, 3, 4, 6}[other-14]
+				wv := r.font.weightVector
+				numMasters := len(wv)
+				if numMasters < 2 && numVals > 0 && len(args)%numVals == 0 && len(args)/numVals >= 2 {
+					numMasters = len(args) / numVals
+					wv = make([]float64, numMasters)
+					wv[0] = 1
+				}
+				if numMasters >= 2 && len(args) >= numVals*numMasters {
+					// Adobe TN #5015 §4.3.5: first numVals are base values for
+					// master 0; then for each value j, (numMasters-1) deltas
+					// weighted by WeightVector[1..numMasters-1].
+					blended := make([]float64, numVals)
+					for j := 0; j < numVals; j++ {
+						val := args[j]
+						deltaOff := numVals + j*(numMasters-1)
+						for m := 1; m < numMasters; m++ {
+							val += args[deltaOff+m-1] * wv[m]
+						}
+						blended[j] = val
+					}
+					// Push in reverse so successive `pop`s deliver blended[0], blended[1], ...
+					for j := numVals - 1; j >= 0; j-- {
+						r.psStack = append(r.psStack, blended[j])
+					}
+				}
+			case 19: // Multiple Master storewv: copy WeightVector into BuildCharArray at offset
+				if len(args) >= 1 {
+					off := int(args[0])
+					for m, w := range r.font.weightVector {
+						if off+m >= 0 && off+m < len(r.buildCharArray) {
+							r.buildCharArray[off+m] = w
+						}
+					}
+				}
 			default:
 				// Generic PostScript OtherSubr convention: push args onto psStack
 				// in reverse so pop retrieves arg1 first, then arg2, ...
@@ -804,7 +879,7 @@ func (r *type1Run) exec(cs []byte, depth int) {
 			}
 
 		case 0xC11: // pop (from PostScript stack to Type 1 stack)
-			if len(r.psStack) > 0 && len(r.stack) < 48 {
+			if len(r.psStack) > 0 && len(r.stack) < 128 {
 				r.stack = append(r.stack, r.psStack[len(r.psStack)-1])
 				r.psStack = r.psStack[:len(r.psStack)-1]
 			}

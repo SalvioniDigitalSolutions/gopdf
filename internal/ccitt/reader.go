@@ -49,6 +49,7 @@ type SubFormat uint32
 const (
 	Group3 SubFormat = iota
 	Group4
+	Group32D // ITU-T T.4 mixed 1D/2D (PDF CCITTFaxDecode with K > 0)
 )
 
 // AutoDetectHeight is passed as the height argument to NewReader to indicate
@@ -429,8 +430,10 @@ func (z *reader) startDecode() error {
 			return err
 		}
 
-	case Group4:
-		// No-op.
+	case Group4, Group32D:
+		// Group32D reads each row's EOL+tag inside decodeRow so both
+		// streams with a leading EOL and those starting directly with
+		// a tag bit are handled cleanly.
 
 	default:
 		return errUnsupportedSubFormat
@@ -470,6 +473,11 @@ func (z *reader) finishDecode(alreadySeenEOL bool) error {
 			return err
 		}
 		numberOfEOLs = 1
+
+	case Group32D:
+		// Consume optional trailing RTC (6 x EOL+1), tolerating truncation
+		// when all expected rows have already been decoded.
+		return nil
 
 	default:
 		return errUnsupportedSubFormat
@@ -514,26 +522,85 @@ func (z *reader) decodeRow(finalRow bool) error {
 		return err
 
 	case Group4:
-		for ; z.wi < len(z.curr); z.atStartOfRow = false {
-			mode, err := decode(&z.br, modeDecodeTable[:])
-			if err != nil {
-				return err
-			}
-			rm := readerMode{}
-			if mode < uint32(len(readerModes)) {
-				rm = readerModes[mode]
-			}
-			if rm.function == nil {
-				return errInvalidMode
-			}
-			if err := rm.function(z, rm.arg); err != nil {
-				return err
-			}
+		return z.decodeRow2D()
+
+	case Group32D:
+		// Optional EOL (with optional fill zero bits) followed by the
+		// 1-bit T.4 tag: 1 = 1D row, 0 = 2D row.
+		_ = decodeEOLFill(&z.br)
+		tag, err := z.br.nextBit()
+		if err != nil {
+			return err
 		}
-		return nil
+		if tag == 1 {
+			for ; z.wi < len(z.curr); z.atStartOfRow = false {
+				if err := z.decodeRun(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return z.decodeRow2D()
 	}
 
 	return errUnsupportedSubFormat
+}
+
+func (z *reader) decodeRow2D() error {
+	for ; z.wi < len(z.curr); z.atStartOfRow = false {
+		mode, err := decode(&z.br, modeDecodeTable[:])
+		if err != nil {
+			return err
+		}
+		rm := readerMode{}
+		if mode < uint32(len(readerModes)) {
+			rm = readerModes[mode]
+		}
+		if rm.function == nil {
+			return errInvalidMode
+		}
+		if err := rm.function(z, rm.arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// decodeEOLFill consumes a T.4 EOL (11 or more zero bits followed by a 1 bit).
+// If fewer than 11 leading zeros are present, it unreads the bits and returns
+// errMissingEOL.
+func decodeEOLFill(b *bitReader) error {
+	nBitsRead, bitsRead := uint32(0), uint64(0)
+	for nBitsRead < 11 {
+		bit, err := b.nextBit()
+		if err != nil {
+			if err == io.EOF {
+				err = errMissingEOL
+			}
+			return err
+		}
+		bitsRead |= bit << (63 - nBitsRead)
+		nBitsRead++
+		if bit&1 != 0 {
+			b.bits = (b.bits >> nBitsRead) | bitsRead
+			b.nBits += nBitsRead
+			return errMissingEOL
+		}
+	}
+	// Seen 11 consecutive zeros: consume any fill zero bits until the terminating 1.
+	for i := 0; i < 64; i++ {
+		bit, err := b.nextBit()
+		if err != nil {
+			if err == io.EOF {
+				return errMissingEOL
+			}
+			return err
+		}
+		if bit&1 != 0 {
+			return nil
+		}
+	}
+	return errMissingEOL
 }
 
 func (z *reader) decodeRun() error {

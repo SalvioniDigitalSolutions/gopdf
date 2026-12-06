@@ -33,9 +33,40 @@ type imageData struct {
 	height     int
 	colorSpace string // DeviceRGB, DeviceGray or DeviceCMYK
 	dct        bool   // data is raw JPEG (DCTDecode)
+	ccittG4    bool   // data is raw CCITT Group 4 fax (CCITTFaxDecode, K=-1, 1 bpc)
+	jbig2      bool   // data is raw JBIG2 stream (JBIG2Decode, 1 bpc)
+	jpx        bool   // data is raw JP2 file (JPXDecode, 8 bpc)
 	invert     bool   // Adobe CMYK JPEG: samples are stored inverted
-	data       []byte // JPEG file bytes, or raw samples row by row
+	data       []byte // JPEG/CCITT/JBIG2/JP2 bytes, or raw samples row by row
 	smask      []byte // optional 8-bit alpha samples
+	alternates []imageAlternate
+	opi        *OPIDict
+}
+
+// AddCCITTFaxImage registers a bi-level image compressed with CCITT Group 4
+// (ISO 32000-1 §7.4.6, K=-1). pix has length width*height where 0 is white and
+// any non-zero byte is black.
+func (d *Document) AddCCITTFaxImage(pix []byte, width, height int) (*Image, error) {
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("gopdf: CCITT image dimensions must be positive (%dx%d)", width, height)
+	}
+	if len(pix) < width*height {
+		return nil, fmt.Errorf("gopdf: CCITT image expects %d pixels, got %d", width*height, len(pix))
+	}
+	norm := make([]byte, width*height)
+	for i := range norm {
+		if pix[i] != 0 {
+			norm[i] = 1
+		}
+	}
+	encoded := EncodeCCITTFaxG4(norm, width, height)
+	return d.addImageData(&imageData{
+		width:      width,
+		height:     height,
+		colorSpace: "DeviceGray",
+		ccittG4:    true,
+		data:       encoded,
+	}), nil
 }
 
 // AddImageFile registers an image file (JPEG, PNG or GIF) with the

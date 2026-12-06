@@ -333,8 +333,14 @@ type iccColorProfile struct {
 	rTRC, gTRC   *iccCurve
 	bTRC         *iccCurve
 
-	// LUT representation (A2B0: mft1, mft2, or mAB)
+	hasMediaWhite bool
+	mediaWhite    [3]float64 // wtpt tag (for AbsoluteColorimetric scaling)
+
+	// LUT representations by rendering intent (mft1, mft2, or mAB):
+	// A2B0 = Perceptual, A2B1 = Relative/Absolute Colorimetric, A2B2 = Saturation.
 	a2b0 *iccLUT
+	a2b1 *iccLUT
+	a2b2 *iccLUT
 }
 
 // parseICCProfile parses a raw ICC v2/v4 profile into an executable colour
@@ -412,45 +418,89 @@ func parseICCProfile(data []byte) (*iccColorProfile, error) {
 		}
 	}
 
-	// A2B0 LUT (mft1, mft2, mAB)
-	if raw, ok := tags["A2B0"]; ok {
-		if lut, err := parseICCLUT(raw); err == nil && lut.inCh == p.channels && lut.outCh == 3 {
-			p.a2b0 = lut
-		}
+	// Media white point (wtpt) for AbsoluteColorimetric intent scaling.
+	if wt, ok := parseICCXYZ(tags["wtpt"]); ok && wt[0] > 0 && wt[1] > 0 && wt[2] > 0 {
+		p.mediaWhite = wt
+		p.hasMediaWhite = true
 	}
 
-	if !p.hasGrayTRC && !p.hasRGBMatrix && p.a2b0 == nil {
+	// A2B0 (Perceptual), A2B1 (Colorimetric), A2B2 (Saturation) LUTs (mft1, mft2, mAB).
+	loadLUT := func(tag string) *iccLUT {
+		raw, ok := tags[tag]
+		if !ok {
+			return nil
+		}
+		if lut, err := parseICCLUT(raw); err == nil && lut.inCh == p.channels && lut.outCh == 3 {
+			return lut
+		}
+		return nil
+	}
+	p.a2b0 = loadLUT("A2B0")
+	p.a2b1 = loadLUT("A2B1")
+	p.a2b2 = loadLUT("A2B2")
+
+	if !p.hasGrayTRC && !p.hasRGBMatrix && p.a2b0 == nil && p.a2b1 == nil && p.a2b2 == nil {
 		return nil, fmt.Errorf("gopdf: ICC profile has no supported colour transform")
 	}
 	return p, nil
 }
 
-// toRGB converts device-space components (in [0, 1]) to sRGB [0, 1].
-func (p *iccColorProfile) toRGB(v []float64) [3]float64 {
-	if p.hasGrayTRC && len(v) >= 1 {
-		y := p.kTRC.eval(v[0])
-		return xyzD50ToSRGB([3]float64{whiteD50[0] * y, whiteD50[1] * y, whiteD50[2] * y})
+func (p *iccColorProfile) selectLUT(intent Name) *iccLUT {
+	switch intent {
+	case "Perceptual":
+		if p.a2b0 != nil {
+			return p.a2b0
+		}
+		if p.a2b1 != nil {
+			return p.a2b1
+		}
+		return p.a2b2
+	case "Saturation":
+		if p.a2b2 != nil {
+			return p.a2b2
+		}
+		if p.a2b0 != nil {
+			return p.a2b0
+		}
+		return p.a2b1
+	default: // RelativeColorimetric, AbsoluteColorimetric, or unset
+		if p.a2b1 != nil {
+			return p.a2b1
+		}
+		if p.a2b0 != nil {
+			return p.a2b0
+		}
+		return p.a2b2
 	}
-	if p.hasRGBMatrix && len(v) >= 3 {
-		lin := [3]float64{p.rTRC.eval(v[0]), p.gTRC.eval(v[1]), p.bTRC.eval(v[2])}
-		xyz := mat3MulVec(p.rgbMatrix, lin)
+}
+
+// toRGB converts device-space components (in [0, 1]) to sRGB [0, 1] using the
+// default RelativeColorimetric rendering intent.
+func (p *iccColorProfile) toRGB(v []float64) [3]float64 {
+	return p.toRGBWithIntent(v, "RelativeColorimetric")
+}
+
+// toRGBWithIntent converts device-space components (in [0, 1]) to sRGB [0, 1],
+// selecting A2B0/A2B1/A2B2 by rendering intent and applying media white-point
+// scaling for AbsoluteColorimetric (ICC.1 Annex D.3).
+func (p *iccColorProfile) toRGBWithIntent(v []float64, intent Name) [3]float64 {
+	finishXYZ := func(xyz [3]float64) [3]float64 {
+		if intent == "AbsoluteColorimetric" && p.hasMediaWhite {
+			xyz[0] *= p.mediaWhite[0] / whiteD50[0]
+			xyz[1] *= p.mediaWhite[1] / whiteD50[1]
+			xyz[2] *= p.mediaWhite[2] / whiteD50[2]
+		}
 		return xyzD50ToSRGB(xyz)
 	}
-	if p.a2b0 != nil && len(v) >= p.channels {
-		out := p.a2b0.eval(v[:p.channels])
+	if lut := p.selectLUT(intent); lut != nil && len(v) >= p.channels {
+		out := lut.eval(v[:p.channels])
 		if p.pcs == "XYZ " {
 			const scale = 65535.0 / 32768.0
-			return xyzD50ToSRGB([3]float64{out[0] * scale, out[1] * scale, out[2] * scale})
+			return finishXYZ([3]float64{out[0] * scale, out[1] * scale, out[2] * scale})
 		}
 		// PCS Lab -> D50 XYZ -> D65 sRGB.
 		var L, a, b float64
-		if p.a2b0.isMAB {
-			// ICC v4 Lab PCS encoding: L* in [0, 100], a*/b* in [-128, +127].
-			L = out[0] * 100.0
-			a = out[1]*255.0 - 128.0
-			b = out[2]*255.0 - 128.0
-		} else if p.a2b0.is8Bit {
-			// mft1 8-bit Lab encoding.
+		if lut.isMAB || lut.is8Bit {
 			L = out[0] * 100.0
 			a = out[1]*255.0 - 128.0
 			b = out[2]*255.0 - 128.0
@@ -460,7 +510,15 @@ func (p *iccColorProfile) toRGB(v []float64) [3]float64 {
 			a = out[1]*(65535.0/256.0) - 128.0
 			b = out[2]*(65535.0/256.0) - 128.0
 		}
-		return xyzD50ToSRGB(labToXYZ(L, a, b, whiteD50))
+		return finishXYZ(labToXYZ(L, a, b, whiteD50))
+	}
+	if p.hasGrayTRC && len(v) >= 1 {
+		y := p.kTRC.eval(v[0])
+		return finishXYZ([3]float64{whiteD50[0] * y, whiteD50[1] * y, whiteD50[2] * y})
+	}
+	if p.hasRGBMatrix && len(v) >= 3 {
+		lin := [3]float64{p.rTRC.eval(v[0]), p.gTRC.eval(v[1]), p.bTRC.eval(v[2])}
+		return finishXYZ(mat3MulVec(p.rgbMatrix, lin))
 	}
 	return componentsToRGB(v, [3]float64{})
 }

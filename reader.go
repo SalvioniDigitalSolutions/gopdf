@@ -259,6 +259,10 @@ func (r *Reader) Info() Info {
 		s, _ := r.resolve(info[key]).(String)
 		return decodeTextString(s)
 	}
+	trapped := ""
+	if tr, ok := r.resolve(info["Trapped"]).(Name); ok {
+		trapped = string(tr)
+	}
 	return Info{
 		Title:    get("Title"),
 		Author:   get("Author"),
@@ -266,6 +270,7 @@ func (r *Reader) Info() Info {
 		Keywords: get("Keywords"),
 		Creator:  get("Creator"),
 		Producer: get("Producer"),
+		Trapped:  trapped,
 	}
 }
 
@@ -624,7 +629,11 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		if r.resolveShallow(t.dict["Type"]) == Name("XRef") {
 			return t, nil
 		}
-		data, err := r.crypt.decrypt(num, gen, t.data, r.crypt.stmF)
+		method, err := r.streamCryptMethod(t.dict)
+		if err != nil {
+			return nil, err
+		}
+		data, err := r.crypt.decrypt(num, gen, t.data, method)
 		if err != nil {
 			return nil, err
 		}
@@ -632,6 +641,52 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 	default:
 		return v, nil
 	}
+}
+
+// streamCryptMethod resolves the per-stream encryption method per ISO 32000-1
+// §7.4.10 (/Filter /Crypt), §7.6.5 (/EFF, /EncryptMetadata), and /StmF.
+func (r *Reader) streamCryptMethod(d Dict) (cryptMethod, error) {
+	// Check if the stream explicitly starts with a /Crypt filter.
+	var firstFilter Name
+	var firstParms Dict
+	switch f := r.resolveShallow(d["Filter"]).(type) {
+	case Name:
+		firstFilter = f
+		firstParms, _ = r.resolveShallow(d["DecodeParms"]).(Dict)
+	case Array:
+		if len(f) > 0 {
+			firstFilter, _ = r.resolveShallow(f[0]).(Name)
+		}
+		if pa, ok := r.resolveShallow(d["DecodeParms"]).(Array); ok && len(pa) > 0 {
+			firstParms, _ = r.resolveShallow(pa[0]).(Dict)
+		} else if pd, ok := r.resolveShallow(d["DecodeParms"]).(Dict); ok {
+			firstParms = pd
+		}
+	}
+	if firstFilter == "Crypt" {
+		cfName := Name("Identity")
+		if firstParms != nil {
+			if n, ok := r.resolveShallow(firstParms["Name"]).(Name); ok && n != "" {
+				cfName = n
+			}
+		}
+		if cfName == "Identity" {
+			return cryptNone, nil
+		}
+		if m, ok := r.crypt.filters[cfName]; ok {
+			return m, nil
+		}
+		return cryptNone, fmt.Errorf("gopdf: unknown crypt filter /%s", cfName)
+	}
+	switch r.resolveShallow(d["Type"]) {
+	case Name("Metadata"):
+		if !r.crypt.encryptMetadata {
+			return cryptNone, nil
+		}
+	case Name("EmbeddedFile"):
+		return r.crypt.eff, nil
+	}
+	return r.crypt.stmF, nil
 }
 
 // resolveShallow resolves a value without recursing into the object cache,

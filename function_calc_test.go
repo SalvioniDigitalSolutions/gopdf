@@ -416,3 +416,90 @@ func TestSampledFunctionEncodeAndDecode(t *testing.T) {
 		t.Errorf("the middle reads 51 upside down: %v, want 0.8", got)
 	}
 }
+
+// TestSampledFunctionCubicOrder3 verifies ISO 32000-1 Table 40 Order=3 cubic
+// spline interpolation across boundary and interior intervals in 1D and 2D,
+// plus linear fallback when Size < 4.
+func TestSampledFunctionCubicOrder3(t *testing.T) {
+	r := onePageReader(t)
+
+	// 1D quadratic y(x) = x^2 sampled at 5 points (0, 0.25, 0.5, 0.75, 1.0)
+	// with 16-bit precision: cubic spline must recover interior AND boundary
+	// midpoints accurately (whereas linear interpolation errs by 1/64 = 0.0156).
+	var buf1D []byte
+	for i := 0; i < 5; i++ {
+		x := float64(i) / 4.0
+		v := uint16(math.Round(x * x * 65535.0))
+		buf1D = append(buf1D, byte(v>>8), byte(v))
+	}
+	stm1D := &rawStream{
+		dict: Dict{
+			"FunctionType":  int64(0),
+			"Domain":        Array{0.0, 1.0},
+			"Range":         Array{0.0, 1.0},
+			"Size":          Array{int64(5)},
+			"BitsPerSample": int64(16),
+			"Order":         int64(3),
+		},
+		data: buf1D,
+	}
+	f1D := loadFunctionDict(r, stm1D.dict, stm1D)
+	if f1D == nil {
+		t.Fatal("1D Order=3 function did not load")
+	}
+	for _, x := range []float64{0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0} {
+		got := f1D.eval(x)[0]
+		want := x * x
+		if math.Abs(got-want) > 1e-3 {
+			t.Errorf("1D cubic f(%.3f) = %.6f, want %.6f", x, got, want)
+		}
+	}
+
+	// 2D tensor-product cubic spline for z(x, y) = 0.5*(x^2 + y^2) on 4x4 grid.
+	var buf2D []byte
+	for j := 0; j < 4; j++ {
+		y := float64(j) / 3.0
+		for i := 0; i < 4; i++ {
+			x := float64(i) / 3.0
+			v := uint16(math.Round(0.5 * (x*x + y*y) * 65535.0))
+			buf2D = append(buf2D, byte(v>>8), byte(v))
+		}
+	}
+	stm2D := &rawStream{
+		dict: Dict{
+			"FunctionType":  int64(0),
+			"Domain":        Array{0.0, 1.0, 0.0, 1.0},
+			"Range":         Array{0.0, 1.0},
+			"Size":          Array{int64(4), int64(4)},
+			"BitsPerSample": int64(16),
+			"Order":         int64(3),
+		},
+		data: buf2D,
+	}
+	f2D := loadFunctionDict(r, stm2D.dict, stm2D)
+	if f2D == nil {
+		t.Fatal("2D Order=3 function did not load")
+	}
+	got2D := evalFunction(f2D, []float64{0.5, 0.5})[0]
+	want2D := 0.25
+	if math.Abs(got2D-want2D) > 1e-3 {
+		t.Errorf("2D cubic f(0.5, 0.5) = %.6f, want %.6f", got2D, want2D)
+	}
+
+	// Size < 4 with Order=3 gracefully falls back to linear interpolation.
+	stmSmall := &rawStream{
+		dict: Dict{
+			"FunctionType":  int64(0),
+			"Domain":        Array{0.0, 1.0},
+			"Range":         Array{0.0, 1.0},
+			"Size":          Array{int64(2)},
+			"BitsPerSample": int64(8),
+			"Order":         int64(3),
+		},
+		data: []byte{0, 255},
+	}
+	fSmall := loadFunctionDict(r, stmSmall.dict, stmSmall)
+	if got := fSmall.eval(0.5)[0]; math.Abs(got-0.5) > 1e-3 {
+		t.Errorf("Size=2 Order=3 fallback f(0.5) = %.6f, want 0.5", got)
+	}
+}

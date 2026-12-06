@@ -23,7 +23,11 @@ type resourceSet struct {
 	shadingFuncNums []int
 	xobjNums        []int
 	patternNums     []int
+	shadePatNums    []int
 	spotNums        []int
+	iccNums         []int
+	iccStreamNums   []int
+	customCSNums    []int
 }
 
 // allocResources assigns an object number to every resource, using the
@@ -39,7 +43,11 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 		shadingFuncNums: make([]int, len(d.shadings)),
 		xobjNums:        make([]int, len(d.xobjects)),
 		patternNums:     make([]int, len(d.patterns)),
+		shadePatNums:    make([]int, len(d.shadingPatterns)),
 		spotNums:        make([]int, len(d.spotColors)),
+		iccNums:         make([]int, len(d.iccSpaces)),
+		iccStreamNums:   make([]int, len(d.iccSpaces)),
+		customCSNums:    make([]int, len(d.customCS)),
 	}
 	for i, f := range d.fonts {
 		rs.fontNums[i] = fontRefs{font: alloc()}
@@ -65,9 +73,11 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 	for i := range d.alphas {
 		rs.gsNums[i] = alloc()
 	}
-	for i := range d.shadings {
+	for i, s := range d.shadings {
 		rs.shadingNums[i] = alloc()
-		rs.shadingFuncNums[i] = alloc()
+		if s.kind != 4 && s.kind != 5 && s.kind != 6 && s.kind != 7 {
+			rs.shadingFuncNums[i] = alloc()
+		}
 	}
 	for i := range d.xobjects {
 		rs.xobjNums[i] = alloc()
@@ -75,8 +85,18 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 	for i := range d.patterns {
 		rs.patternNums[i] = alloc()
 	}
+	for i := range d.shadingPatterns {
+		rs.shadePatNums[i] = alloc()
+	}
 	for i := range d.spotColors {
 		rs.spotNums[i] = alloc()
+	}
+	for i := range d.iccSpaces {
+		rs.iccStreamNums[i] = alloc()
+		rs.iccNums[i] = alloc()
+	}
+	for i := range d.customCS {
+		rs.customCSNums[i] = alloc()
 	}
 	return rs
 }
@@ -119,18 +139,61 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, img := range d.images {
 		beginObj(rs.imageNums[i])
-		extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent 8 ",
-			img.width, img.height, img.colorSpace)
+		bpc := 8
+		if img.ccittG4 || img.jbig2 {
+			bpc = 1
+		}
+		extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent %d ",
+			img.width, img.height, img.colorSpace, bpc)
 		if img.smask != nil {
 			extra += fmt.Sprintf("/SMask %d 0 R ", rs.smaskNums[i])
 		}
+		if len(img.alternates) > 0 {
+			var ab strings.Builder
+			ab.WriteString("/Alternates [")
+			for j, alt := range img.alternates {
+				if j > 0 {
+					ab.WriteString(" ")
+				}
+				fmt.Fprintf(&ab, "<< /Image %d 0 R /DefaultForPrinting %v >>",
+					rs.imageNums[alt.imgIndex], alt.defaultForPrinting)
+			}
+			ab.WriteString("] ")
+			extra += ab.String()
+		}
 		if img.invert {
 			extra += "/Decode [1 0 1 0 1 0 1 0] "
+		}
+		if img.opi != nil {
+			var ob strings.Builder
+			ob.WriteString("/OPI ")
+			writeValue(&ob, img.opi.toVersionDict(), ctx)
+			ob.WriteString(" ")
+			extra += ob.String()
 		}
 		if img.dct {
 			// JPEG data is embedded as-is and must not be
 			// double-compressed (but is still encrypted).
 			extra += "/Filter /DCTDecode "
+			data := ow.encryptBytes(img.data, ow.stmMethod())
+			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
+			ow.Write(data)
+			ow.str("\nendstream\n")
+		} else if img.ccittG4 {
+			extra += fmt.Sprintf("/Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns %d /Rows %d /EndOfBlock true >> ",
+				img.width, img.height)
+			data := ow.encryptBytes(img.data, ow.stmMethod())
+			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
+			ow.Write(data)
+			ow.str("\nendstream\n")
+		} else if img.jbig2 {
+			extra += "/Filter /JBIG2Decode "
+			data := ow.encryptBytes(img.data, ow.stmMethod())
+			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
+			ow.Write(data)
+			ow.str("\nendstream\n")
+		} else if img.jpx {
+			extra += "/Filter /JPXDecode "
 			data := ow.encryptBytes(img.data, ow.stmMethod())
 			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
 			ow.Write(data)
@@ -162,17 +225,88 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 			ow.str(" /UseBlackPtComp ")
 			writeName(ow, Name(a.blackPtComp))
 		}
+		if a.hasOP {
+			ow.printf(" /op %v /OP %v /OPM %d", a.opFill, a.opStroke, a.opMode)
+		}
+		if a.hasSmoothness {
+			ow.printf(" /SM %s", fl(a.smoothness))
+		}
+		if a.hasStrokeAdj {
+			ow.printf(" /SA %v", a.strokeAdj)
+		}
+		if a.hasTR {
+			if a.trGamma <= 0 {
+				ow.str(" /TR /Identity")
+			} else {
+				ow.printf(" /TR << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N %s >>", fl(a.trGamma))
+			}
+		}
+		if a.hasBG {
+			if a.bgGamma <= 0 {
+				ow.str(" /BG /Identity")
+			} else {
+				ow.printf(" /BG << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N %s >>", fl(a.bgGamma))
+			}
+		}
+		if a.hasUCR {
+			if a.ucrGamma <= 0 {
+				ow.str(" /UCR /Identity")
+			} else {
+				ow.printf(" /UCR << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N %s >>", fl(a.ucrGamma))
+			}
+		}
+		if a.htRawRef > 0 {
+			ow.printf(" /HT %d 0 R", ctx.ref(rawRef(a.htRawRef-1)))
+		}
+		if a.hasHTO {
+			ow.printf(" /HTO [%s %s]", fl(a.htoX), fl(a.htoY))
+		}
+		if a.smaskMode == -1 {
+			ow.str(" /SMask /None")
+		} else if a.smaskMode > 0 && a.smaskXOIdx >= 0 && a.smaskXOIdx < len(rs.xobjNums) {
+			sub := "Luminosity"
+			if a.smaskMode == 2 {
+				sub = "Alpha"
+			}
+			ow.printf(" /SMask << /Type /Mask /S /%s /G %d 0 R", sub, rs.xobjNums[a.smaskXOIdx])
+			if a.smaskHasBC {
+				ow.printf(" /BC [%s]", a.smaskBC.components())
+			}
+			if a.smaskTRGamma > 0 {
+				ow.printf(" /TR << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N %s >>", fl(a.smaskTRGamma))
+			}
+			ow.str(" >>")
+		}
 		ow.str(" >>\n")
 		endObj()
 	}
 
 	for i, s := range d.shadings {
 		beginObj(rs.shadingNums[i])
-		d.writeShading(ow, s, rs.shadingFuncNums[i])
+		if err := d.writeShading(ow, s, rs.shadingFuncNums[i]); err != nil {
+			return err
+		}
 		endObj()
-		beginObj(rs.shadingFuncNums[i])
-		ow.str(shadingFunction(s) + "\n")
-		endObj()
+		if s.kind == 1 {
+			beginObj(rs.shadingFuncNums[i])
+			extra := "/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] "
+			if err := ow.writeStream(extra, s.psProg, d.Compress); err != nil {
+				return err
+			}
+			endObj()
+		} else if s.kind == 10 {
+			beginObj(rs.shadingFuncNums[i])
+			extra := fmt.Sprintf("/FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1] /Size [%d] /BitsPerSample 8 /Order %d ",
+				s.sampleCount, s.sampleOrder)
+			if err := ow.writeStream(extra, s.sampleStream, d.Compress); err != nil {
+				return err
+			}
+			endObj()
+		} else if s.kind != 4 && s.kind != 5 && s.kind != 6 && s.kind != 7 {
+			beginObj(rs.shadingFuncNums[i])
+			ow.str(shadingFunction(s) + "\n")
+			endObj()
+		}
 	}
 
 	for i, sc := range d.spotColors {
@@ -184,6 +318,25 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		endObj()
 	}
 
+	for i, icc := range d.iccSpaces {
+		beginObj(rs.iccStreamNums[i])
+		extra := fmt.Sprintf("/N %d /Alternate /%s ", icc.nComponents, icc.alternate)
+		if err := ow.writeStream(extra, icc.profile, d.Compress); err != nil {
+			return err
+		}
+		endObj()
+		beginObj(rs.iccNums[i])
+		ow.printf("[/ICCBased %d 0 R]\n", rs.iccStreamNums[i])
+		endObj()
+	}
+
+	for i, ccs := range d.customCS {
+		beginObj(rs.customCSNums[i])
+		writeValue(ow, ccs.def, ctx)
+		ow.str("\n")
+		endObj()
+	}
+
 	for i, pat := range d.patterns {
 		beginObj(rs.patternNums[i])
 		var extra strings.Builder
@@ -192,6 +345,12 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		if err := ow.writeStream(extra.String(), pat.content, d.Compress); err != nil {
 			return err
 		}
+		endObj()
+	}
+
+	for i, sp := range d.shadingPatterns {
+		beginObj(rs.shadePatNums[i])
+		ow.printf("<< /Type /Pattern /PatternType 2 /Shading %d 0 R >>\n", rs.shadingNums[sp.shadingIdx])
 		endObj()
 	}
 
@@ -210,6 +369,11 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		if xo.group != nil {
 			extra.WriteString("/Group ")
 			writeValue(&extra, xo.group, ctx)
+			extra.WriteString(" ")
+		}
+		if xo.refDict != nil {
+			extra.WriteString("/Ref ")
+			writeValue(&extra, xo.refDict, ctx)
 			extra.WriteString(" ")
 		}
 		if err := ow.writeStream(extra.String(), xo.content, d.Compress); err != nil {
@@ -343,9 +507,18 @@ func (rs *resourceSet) entries(prefix, category string) string {
 		for i, num := range rs.patternNums {
 			fmt.Fprintf(&b, " /%sP%d %d 0 R", prefix, i+1, num)
 		}
+		for i, num := range rs.shadePatNums {
+			fmt.Fprintf(&b, " /%sSP%d %d 0 R", prefix, i+1, num)
+		}
 	case "ColorSpace":
 		for i, num := range rs.spotNums {
 			fmt.Fprintf(&b, " /%sCS%d %d 0 R", prefix, i+1, num)
+		}
+		for i, num := range rs.iccNums {
+			fmt.Fprintf(&b, " /%sICC%d %d 0 R", prefix, i+1, num)
+		}
+		for i, num := range rs.customCSNums {
+			fmt.Fprintf(&b, " /%sCCS%d %d 0 R", prefix, i+1, num)
 		}
 	}
 	return b.String()
@@ -397,9 +570,18 @@ func (rs *resourceSet) entryDict(prefix, category string) Dict {
 		for i, num := range rs.patternNums {
 			add(fmt.Sprintf("P%d", i+1), num)
 		}
+		for i, num := range rs.shadePatNums {
+			add(fmt.Sprintf("SP%d", i+1), num)
+		}
 	case "ColorSpace":
 		for i, num := range rs.spotNums {
 			add(fmt.Sprintf("CS%d", i+1), num)
+		}
+		for i, num := range rs.iccNums {
+			add(fmt.Sprintf("ICC%d", i+1), num)
+		}
+		for i, num := range rs.customCSNums {
+			add(fmt.Sprintf("CCS%d", i+1), num)
 		}
 	}
 	return out

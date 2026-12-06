@@ -47,9 +47,10 @@ type Updater struct {
 	// appendedPages holds continuation pages added by cross-page reflow.
 	appendedPages []appendedPageRef
 
-	// signing holds a pending signature; sigValueNum and sigFieldNum are
-	// the objects created for it.
+	// signing or docTimestamp holds a pending signature or PAdES-LTA
+	// document timestamp; sigValueNum and sigFieldNum are its objects.
 	signing                  *SignOptions
+	docTimestamp             *DocumentTimestampOptions
 	sigValueNum, sigFieldNum int
 }
 
@@ -478,7 +479,7 @@ func (u *Updater) Save(path string) error {
 
 // WriteTo writes the original file followed by the appended changes.
 func (u *Updater) WriteTo(w io.Writer) (int64, error) {
-	if u.signing != nil {
+	if u.signing != nil || u.docTimestamp != nil {
 		// A signature covers the finished file, so it is laid out in
 		// memory, measured, and patched before anything is emitted.
 		var buf bytes.Buffer
@@ -508,6 +509,11 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	}
 	if u.signing != nil && u.sigValueNum == 0 {
 		if err := u.prepareSignature(); err != nil {
+			return 0, err
+		}
+	}
+	if u.docTimestamp != nil && u.sigValueNum == 0 {
+		if err := u.prepareDocumentTimestamp(); err != nil {
 			return 0, err
 		}
 	}
@@ -555,7 +561,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		offsets[num] = ow.n
 		ow.obj = num
 		ow.printf("%d 0 obj\n", num)
-		if num == u.sigValueNum && u.signing != nil {
+		if num == u.sigValueNum && (u.signing != nil || u.docTimestamp != nil) {
 			u.writeSignatureValue(ow, ctx, u.changed[num].(Dict))
 			ow.str("endobj\n")
 			continue

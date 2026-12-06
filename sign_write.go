@@ -38,8 +38,14 @@ const (
 // The signature is computed when the document is written, once the file's
 // layout is known.
 func (u *Updater) Sign(opts SignOptions) error {
+	if u.docTimestamp != nil {
+		return fmt.Errorf("gopdf: cannot combine Sign and AddDocumentTimestamp in the same incremental update")
+	}
 	if opts.Certificate == nil || opts.Key == nil {
 		return fmt.Errorf("gopdf: signing needs a certificate and a private key")
+	}
+	if err := validateFieldMDP(opts.FieldMDP); err != nil {
+		return err
 	}
 	if opts.FieldName == "" {
 		opts.FieldName = "Signature1"
@@ -79,18 +85,23 @@ func (u *Updater) prepareSignature() error {
 		"SubFilter": subFilter,
 		"M":         String(strings.Trim(pdfDate(opts.signingTime()), "()")),
 	}
+	var refs Array
 	if opts.CertifyPermissions > 0 {
-		sig["Reference"] = Array{
-			Dict{
-				"Type":            Name("SigRef"),
-				"TransformMethod": Name("DocMDP"),
-				"TransformParams": Dict{
-					"Type": Name("TransformParams"),
-					"P":    int64(opts.CertifyPermissions),
-					"V":    Name("1.2"),
-				},
+		refs = append(refs, Dict{
+			"Type":            Name("SigRef"),
+			"TransformMethod": Name("DocMDP"),
+			"TransformParams": Dict{
+				"Type": Name("TransformParams"),
+				"P":    int64(opts.CertifyPermissions),
+				"V":    Name("1.2"),
 			},
-		}
+		})
+	}
+	if opts.FieldMDP != nil {
+		refs = append(refs, opts.FieldMDP.toSigRefDict())
+	}
+	if len(refs) > 0 {
+		sig["Reference"] = refs
 	}
 	for key, value := range map[Name]string{
 		"Name": opts.Name, "Reason": opts.Reason,
@@ -158,16 +169,27 @@ func (u *Updater) writeSignatureValue(ow *offsetWriter, ctx *writeCtx, sig Dict)
 		ow.str(" ")
 		writeValue(ow, sig[k], ctx)
 	}
+	reservedBytes := defaultSigReserve
+	if u.signing != nil {
+		reservedBytes = u.signing.ReservedBytes
+	} else if u.docTimestamp != nil {
+		reservedBytes = u.docTimestamp.ReservedBytes
+	}
 	ow.printf(" %s%s", sigByteRangeKey, sigByteRangePlaceholder)
-	ow.printf(" %s<%s> >>\n", sigContentsKey, strings.Repeat("0", u.signing.ReservedBytes*2))
+	ow.printf(" %s<%s> >>\n", sigContentsKey, strings.Repeat("0", reservedBytes*2))
 }
 
 // signBuffer measures the span around the placeholder, computes the
 // signature and patches both in. The file's length never changes, so
 // every offset the cross-reference records stays valid.
 func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
-	opts := u.signing
-	reserved := opts.ReservedBytes * 2
+	reservedBytes := defaultSigReserve
+	if u.signing != nil {
+		reservedBytes = u.signing.ReservedBytes
+	} else if u.docTimestamp != nil {
+		reservedBytes = u.docTimestamp.ReservedBytes
+	}
+	reserved := reservedBytes * 2
 
 	// Only the appended region is searched. An earlier signature in the
 	// original bytes has placeholders of its own, and patching those
@@ -208,20 +230,28 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	}
 	copy(file[at+len(sigByteRangeKey):], text.String())
 
-	var digest hash.Hash = sha256.New()
-	if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
-		digest = sha512.New()
+	var (
+		blob []byte
+		err  error
+	)
+	if u.docTimestamp != nil {
+		blob, err = buildDocTimestampBlob(*u.docTimestamp, file[:open], file[contentsEnd:])
+	} else {
+		opts := u.signing
+		var digest hash.Hash = sha256.New()
+		if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
+			digest = sha512.New()
+		}
+		digest.Write(file[:open])
+		digest.Write(file[contentsEnd:])
+		blob, err = buildCMS(*opts, digest.Sum(nil))
 	}
-	digest.Write(file[:open])
-	digest.Write(file[contentsEnd:])
-
-	blob, err := buildCMS(*opts, digest.Sum(nil))
 	if err != nil {
 		return nil, err
 	}
 	if len(blob)*2 > reserved {
 		return nil, fmt.Errorf("gopdf: the signature needs %d bytes but only %d were "+
-			"reserved; raise SignOptions.ReservedBytes", len(blob), opts.ReservedBytes)
+			"reserved; raise ReservedBytes", len(blob), reservedBytes)
 	}
 	const digits = "0123456789ABCDEF"
 	out := file[open+1 : open+1+reserved]

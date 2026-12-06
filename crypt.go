@@ -66,12 +66,15 @@ const (
 
 // stdCrypt implements the PDF standard security handler.
 type stdCrypt struct {
-	key     []byte // file encryption key
-	r       int    // revision
-	stmF    cryptMethod
-	strF    cryptMethod
-	encDict Dict // the /Encrypt dictionary (written verbatim, never encrypted)
-	id      []byte
+	key             []byte // file encryption key
+	r               int    // revision
+	stmF            cryptMethod
+	strF            cryptMethod
+	eff             cryptMethod          // /EFF embedded-file crypt filter (defaults to stmF)
+	encryptMetadata bool                 // /EncryptMetadata (default true)
+	filters         map[Name]cryptMethod // named crypt filters from /CF (plus Identity)
+	encDict         Dict                 // the /Encrypt dictionary (written verbatim, never encrypted)
+	id              []byte
 }
 
 // padBytes is the standard 32-byte password padding string.
@@ -114,7 +117,12 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		encryptMetadata = b
 	}
 
-	c := &stdCrypt{r: rev, encDict: enc}
+	c := &stdCrypt{
+		r:               rev,
+		encDict:         enc,
+		encryptMetadata: encryptMetadata,
+		filters:         map[Name]cryptMethod{"Identity": cryptNone},
+	}
 	if idArr, ok := r.resolve(r.trailer["ID"]).(Array); ok && len(idArr) > 0 {
 		if s, ok := r.resolve(idArr[0]).(String); ok {
 			c.id = []byte(s)
@@ -124,18 +132,13 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 	// V4 and V5 select algorithms through named crypt filters.
 	switch v {
 	case 1:
-		c.stmF, c.strF = cryptRC4, cryptRC4
+		c.stmF, c.strF, c.eff = cryptRC4, cryptRC4, cryptRC4
 		length = 40
 	case 2:
-		c.stmF, c.strF = cryptRC4, cryptRC4
+		c.stmF, c.strF, c.eff = cryptRC4, cryptRC4, cryptRC4
 	case 4, 5:
 		cf, _ := r.resolve(enc["CF"]).(Dict)
-		lookup := func(key Name) (cryptMethod, int) {
-			name, _ := r.resolve(enc[key]).(Name)
-			if name == "" || name == "Identity" {
-				return cryptNone, length
-			}
-			f, _ := r.resolve(cf[name]).(Dict)
+		parseCFEntry := func(f Dict) (cryptMethod, int) {
 			bits := length
 			if l, ok := toInt(r.resolve(f["Length"])); ok && l > 0 {
 				// /Length here may be bytes or bits.
@@ -158,8 +161,31 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 				return cryptNone, bits
 			}
 		}
+		for cfName, rawCF := range cf {
+			if fd, ok := r.resolve(rawCF).(Dict); ok {
+				m, _ := parseCFEntry(fd)
+				c.filters[cfName] = m
+			}
+		}
+		lookup := func(key Name) (cryptMethod, int) {
+			name, _ := r.resolve(enc[key]).(Name)
+			if name == "" || name == "Identity" {
+				return cryptNone, length
+			}
+			f, _ := r.resolve(cf[name]).(Dict)
+			return parseCFEntry(f)
+		}
 		c.stmF, length = lookup("StmF")
 		c.strF, _ = lookup("StrF")
+		if _, hasEFF := enc["EFF"]; hasEFF {
+			effMethod, effBits := lookup("EFF")
+			c.eff = effMethod
+			if c.stmF == cryptNone && c.strF == cryptNone && effBits > 0 {
+				length = effBits
+			}
+		} else {
+			c.eff = c.stmF
+		}
 	default:
 		return nil, fmt.Errorf("gopdf: unsupported encryption version V=%d", v)
 	}
@@ -504,6 +530,20 @@ func (d *Document) Encrypt(userPassword, ownerPassword string, perms Permissions
 	}
 }
 
+// EncryptEmbeddedFilesOnly encrypts only embedded file streams (/EFF, ISO
+// 32000-1 §7.6.5 Table 20) while leaving page content and document strings
+// unencrypted (/StmF /Identity, /StrF /Identity).
+func (d *Document) EncryptEmbeddedFilesOnly(userPassword, ownerPassword string, perms Permissions, method EncryptionMethod) {
+	d.encryptSetup = &encryptSetup{
+		user:      userPassword,
+		owner:     ownerPassword,
+		perms:     perms,
+		method:    method,
+		effOnly:   true,
+		plainMeta: true,
+	}
+}
+
 // encryptSetup holds the requested encryption parameters until save time,
 // when the document ID is known.
 type encryptSetup struct {
@@ -512,6 +552,8 @@ type encryptSetup struct {
 	method      EncryptionMethod
 	pubKey      bool
 	recipients  []Recipient
+	effOnly     bool
+	plainMeta   bool
 }
 
 // build produces the handler and the /Encrypt dictionary for a document
@@ -525,13 +567,32 @@ func (e *encryptSetup) build(id []byte) (*stdCrypt, error) {
 		owner = e.user
 	}
 	p := permissionBits(e.perms)
+	encryptMeta := !e.plainMeta
+	var c *stdCrypt
+	var err error
 	if e.method == AES256 {
-		return buildAES256(e.user, owner, p)
+		c, err = buildAES256(e.user, owner, p, encryptMeta)
+	} else {
+		c, err = buildAES128(e.user, owner, p, id, encryptMeta)
 	}
-	return buildAES128(e.user, owner, p, id)
+	if err != nil {
+		return nil, err
+	}
+	c.eff = c.stmF
+	c.encryptMetadata = encryptMeta
+	c.filters = map[Name]cryptMethod{"Identity": cryptNone, "StdCF": c.stmF}
+	if e.effOnly {
+		c.eff = c.stmF
+		c.stmF = cryptNone
+		c.strF = cryptNone
+		c.encDict["StmF"] = Name("Identity")
+		c.encDict["StrF"] = Name("Identity")
+		c.encDict["EFF"] = Name("StdCF")
+	}
+	return c, nil
 }
 
-func buildAES128(userPw, ownerPw string, p int32, id []byte) (*stdCrypt, error) {
+func buildAES128(userPw, ownerPw string, p int32, id []byte, encryptMetadata bool) (*stdCrypt, error) {
 	const n = 16 // 128-bit key
 	// Algorithm 3: the /O entry.
 	sum := md5.Sum(padPassword([]byte(ownerPw)))
@@ -555,7 +616,7 @@ func buildAES128(userPw, ownerPw string, p int32, id []byte) (*stdCrypt, error) 
 		}
 	}
 
-	key := legacyFileKey([]byte(userPw), o, p, id, 4, n, true)
+	key := legacyFileKey([]byte(userPw), o, p, id, 4, n, encryptMetadata)
 
 	// Algorithm 5: the /U entry.
 	h := md5.New()
@@ -581,7 +642,7 @@ func buildAES128(userPw, ownerPw string, p int32, id []byte) (*stdCrypt, error) 
 			"Filter": Name("Standard"), "V": int64(4), "R": int64(4),
 			"Length": int64(128), "P": int64(p),
 			"O": String(o), "U": String(u),
-			"EncryptMetadata": true,
+			"EncryptMetadata": encryptMetadata,
 			"StmF":            Name("StdCF"), "StrF": Name("StdCF"),
 			"CF": Dict{"StdCF": Dict{
 				"CFM": Name("AESV2"), "AuthEvent": Name("DocOpen"),
@@ -591,7 +652,7 @@ func buildAES128(userPw, ownerPw string, p int32, id []byte) (*stdCrypt, error) 
 	}, nil
 }
 
-func buildAES256(userPw, ownerPw string, p int32) (*stdCrypt, error) {
+func buildAES256(userPw, ownerPw string, p int32, encryptMetadata bool) (*stdCrypt, error) {
 	key := make([]byte, 32)
 	salts := make([]byte, 32) // user validation+key, owner validation+key
 	if _, err := rand.Read(key); err != nil {
@@ -618,7 +679,11 @@ func buildAES256(userPw, ownerPw string, p int32) (*stdCrypt, error) {
 	// in ECB mode, letting a viewer detect tampering with /P.
 	permsBlock := make([]byte, 16)
 	binary.LittleEndian.PutUint32(permsBlock[0:], uint32(p))
-	copy(permsBlock[4:], []byte{0xFF, 0xFF, 0xFF, 0xFF, 'T', 'a', 'd', 'b'})
+	metaFlag := byte('T')
+	if !encryptMetadata {
+		metaFlag = 'F'
+	}
+	copy(permsBlock[4:], []byte{0xFF, 0xFF, 0xFF, 0xFF, metaFlag, 'a', 'd', 'b'})
 	if _, err := rand.Read(permsBlock[12:]); err != nil {
 		return nil, err
 	}
@@ -636,7 +701,7 @@ func buildAES256(userPw, ownerPw string, p int32) (*stdCrypt, error) {
 			"Length": int64(256), "P": int64(p),
 			"O": String(o), "U": String(u),
 			"OE": String(oe), "UE": String(ue), "Perms": String(perms),
-			"EncryptMetadata": true,
+			"EncryptMetadata": encryptMetadata,
 			"StmF":            Name("StdCF"), "StrF": Name("StdCF"),
 			"CF": Dict{"StdCF": Dict{
 				"CFM": Name("AESV3"), "AuthEvent": Name("DocOpen"),
