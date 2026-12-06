@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SalvioniDigitalSolutions/gopdf"
@@ -43,10 +44,21 @@ type Options struct {
 	Binary string
 	// Languages are the trained models to use, most likely first, for
 	// example {"eng"} or {"deu", "fra"}. It defaults to {"eng"}.
+	// Including "auto" enables automatic script detection and local model
+	// selection.
 	Languages []string
 	// PageSegMode is tesseract's --psm. The default, 3, suits a page of
 	// mixed text; 6 treats the image as one block, 11 as scattered text.
 	PageSegMode int
+	// DPI hints the image resolution (--dpi) to tesseract when > 0.
+	DPI int
+	// DetectOrientation enables OSD (--psm 0) detection during
+	// RecognizeLayout when requested.
+	DetectOrientation bool
+	// AutoLanguage enables OSD script detection (--psm 0) before full
+	// recognition and automatically selects matching installed local
+	// traineddata models. Also activated whenever Languages contains "auto".
+	AutoLanguage bool
 	// Timeout bounds a single call. It defaults to two minutes.
 	Timeout time.Duration
 }
@@ -54,7 +66,22 @@ type Options struct {
 // Engine reads text by running tesseract.
 type Engine struct {
 	opts Options
+
+	langsOnce         sync.Once
+	installedLangs    []string
+	installedLangsErr error
 }
+
+var (
+	_ gopdf.OCREngine                   = (*Engine)(nil)
+	_ gopdf.LayoutOCREngine             = (*Engine)(nil)
+	_ gopdf.ContextOCREngine            = (*Engine)(nil)
+	_ gopdf.OrientationOCREngine        = (*Engine)(nil)
+	_ gopdf.ContextOrientationOCREngine = (*Engine)(nil)
+	_ gopdf.ScriptOCREngine             = (*Engine)(nil)
+	_ gopdf.ContextScriptOCREngine      = (*Engine)(nil)
+	_ gopdf.OCRCropRecognizer           = (*Engine)(nil)
+)
 
 // New checks that tesseract can be run and returns an engine.
 //
@@ -67,6 +94,10 @@ func New(opts Options) (*Engine, error) {
 	}
 	if len(opts.Languages) == 0 {
 		opts.Languages = []string{"eng"}
+	} else {
+		langs := make([]string, len(opts.Languages))
+		copy(langs, opts.Languages)
+		opts.Languages = langs
 	}
 	if opts.PageSegMode == 0 {
 		opts.PageSegMode = 3
@@ -91,8 +122,440 @@ func Available() bool {
 	return err == nil
 }
 
+// InstalledLanguages returns the traineddata language codes installed for this
+// tesseract binary (via `<Binary> --list-langs`). The list is queried once per
+// Engine instance and cached safely for concurrent callers.
+func (e *Engine) InstalledLanguages() ([]string, error) {
+	e.langsOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), e.opts.Timeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, e.opts.Binary, "--list-langs")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			if ctx.Err() != nil {
+				e.installedLangsErr = fmt.Errorf("tesseract: --list-langs timed out after %s", e.opts.Timeout)
+				return
+			}
+			e.installedLangsErr = fmt.Errorf("tesseract: --list-langs: %w: %s", err,
+				strings.TrimSpace(string(out)))
+			return
+		}
+		e.installedLangs = parseListLangs(string(out))
+	})
+	if e.installedLangsErr != nil {
+		return nil, e.installedLangsErr
+	}
+	cp := make([]string, len(e.installedLangs))
+	copy(cp, e.installedLangs)
+	return cp, nil
+}
+
+func parseListLangs(s string) []string {
+	var langs []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "List of available") || strings.ContainsAny(line, " \t:") {
+			continue
+		}
+		if !seen[line] {
+			seen[line] = true
+			langs = append(langs, line)
+		}
+	}
+	return langs
+}
+
+// writeTempPNG encodes img to a temporary PNG file and returns its path and
+// cleanup function.
+func writeTempPNG(img image.Image) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "gopdf-ocr-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+	in := filepath.Join(dir, "page.png")
+	f, err := os.Create(in)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	// Temporary OCR input PNGs are read once locally and deleted immediately;
+	// skipping deflate matching makes encoding an order of magnitude faster
+	// with identical lossless pixels.
+	enc := png.Encoder{CompressionLevel: png.NoCompression}
+	if err := enc.Encode(f, img); err != nil {
+		f.Close()
+		cleanup()
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return in, cleanup, nil
+}
+
+func (e *Engine) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if e.opts.Timeout > 0 {
+		return context.WithTimeout(ctx, e.opts.Timeout)
+	}
+	return ctx, func() {}
+}
+
 // Recognize reads the words in an image.
 func (e *Engine) Recognize(img image.Image) ([]gopdf.OCRWord, error) {
+	layout, err := e.RecognizeLayoutContext(context.Background(), img)
+	if err != nil {
+		return nil, err
+	}
+	if len(layout.Words) == 0 {
+		return nil, nil
+	}
+	out := make([]gopdf.OCRWord, len(layout.Words))
+	for i, w := range layout.Words {
+		out[i] = w.OCRWord
+	}
+	return out, nil
+}
+
+// RecognizeLayout reads the words and structural block/paragraph/line
+// hierarchy in an image. It satisfies gopdf.LayoutOCREngine.
+func (e *Engine) RecognizeLayout(img image.Image) (gopdf.OCRPageLayout, error) {
+	return e.RecognizeLayoutContext(context.Background(), img)
+}
+
+// RecognizeLayoutContext reads the words and structural block/paragraph/line
+// hierarchy in an image, honoring caller context cancellation and deadlines.
+// It satisfies gopdf.ContextOCREngine.
+func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (gopdf.OCRPageLayout, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	if img == nil {
+		return gopdf.OCRPageLayout{}, nil
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return gopdf.OCRPageLayout{}, nil
+	}
+
+	in, cleanup, err := writeTempPNG(img)
+	if err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	defer cleanup()
+
+	return e.recognizeFile(ctx, in, e.opts.Languages, e.isAutoLanguage())
+}
+
+// RecognizeWithLanguages reads the words and structural layout in an image
+// using explicit Tesseract language codes (e.g. {"rus", "eng"}). Passing an
+// empty slice uses the engine's configured Languages; passing "auto" triggers
+// automatic script detection and local model selection. It satisfies
+// gopdf.ScriptOCREngine.
+func (e *Engine) RecognizeWithLanguages(img image.Image, langs []string) (gopdf.OCRPageLayout, error) {
+	return e.RecognizeWithLanguagesContext(context.Background(), img, langs)
+}
+
+// RecognizeWithLanguagesContext reads the words and structural layout in an
+// image using explicit Tesseract language codes while honoring ctx. It
+// satisfies gopdf.ContextScriptOCREngine.
+func (e *Engine) RecognizeWithLanguagesContext(ctx context.Context, img image.Image, langs []string) (gopdf.OCRPageLayout, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	if img == nil {
+		return gopdf.OCRPageLayout{}, nil
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return gopdf.OCRPageLayout{}, nil
+	}
+
+	in, cleanup, err := writeTempPNG(img)
+	if err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	defer cleanup()
+
+	if len(langs) == 0 {
+		return e.recognizeFile(ctx, in, e.opts.Languages, e.isAutoLanguage())
+	}
+	return e.recognizeFile(ctx, in, langs, hasAutoLanguage(langs))
+}
+
+func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, auto bool) (gopdf.OCRPageLayout, error) {
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	var (
+		osdInfo  gopdf.OCRScriptInfo
+		osdRan   bool
+		effLangs []string
+	)
+	if auto {
+		// Reuse the exact same temp PNG file — zero double PNG encoding.
+		info, err := e.detectScriptFile(ctx, in)
+		if err != nil && ctx.Err() != nil {
+			return gopdf.OCRPageLayout{}, ctx.Err()
+		}
+		osdInfo = info
+		osdRan = true
+		if err := ctx.Err(); err != nil {
+			return gopdf.OCRPageLayout{}, err
+		}
+		installed, _ := e.InstalledLanguages()
+		effLangs = selectAutoLanguages(info, installed, langs)
+	} else {
+		for _, l := range langs {
+			l = strings.TrimSpace(l)
+			if l != "" && !isAutoToken(l) {
+				effLangs = append(effLangs, l)
+			}
+		}
+		if len(effLangs) == 0 {
+			effLangs = []string{"eng"}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	runCtx, cancel := e.withTimeout(ctx)
+	defer cancel()
+
+	// "-" sends the TSV to standard output, carrying block/par/line/word hierarchy.
+	args := []string{in, "-",
+		"-l", strings.Join(effLangs, "+"),
+		"--psm", strconv.Itoa(e.opts.PageSegMode),
+	}
+	if e.opts.DPI > 0 {
+		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
+	}
+	args = append(args, "tsv")
+	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return gopdf.OCRPageLayout{}, ctx.Err()
+		}
+		if runCtx.Err() != nil {
+			return gopdf.OCRPageLayout{}, fmt.Errorf("tesseract: timed out after %s: %w", e.opts.Timeout, runCtx.Err())
+		}
+		return gopdf.OCRPageLayout{}, fmt.Errorf("tesseract: %w: %s", err,
+			strings.TrimSpace(errBuf.String()))
+	}
+	words, err := parseTSVLayout(&out)
+	if err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	res := gopdf.OCRPageLayout{
+		Words: words,
+		DPI:   float64(e.opts.DPI),
+	}
+	if e.opts.DetectOrientation {
+		if osdRan {
+			res.RotationDeg = osdInfo.RotationDeg
+		} else {
+			rot, err := e.detectOrientationFile(ctx, in)
+			if err != nil && ctx.Err() != nil {
+				return gopdf.OCRPageLayout{}, ctx.Err()
+			}
+			if err == nil {
+				res.RotationDeg = rot
+			}
+		}
+	}
+	return res, nil
+}
+
+// DetectOrientation runs Tesseract OSD (--psm 0) to detect coarse 90-degree
+// page rotation (0, 90, 180, or 270 clockwise degrees needed to make the page
+// upright). Sparse or blank pages return 0 with nil error.
+func (e *Engine) DetectOrientation(img image.Image) (int, error) {
+	return e.DetectOrientationContext(context.Background(), img)
+}
+
+// DetectOrientationContext runs Tesseract OSD (--psm 0) while honoring ctx.
+// Sparse or blank pages return 0 with nil error. It satisfies
+// gopdf.ContextOrientationOCREngine.
+func (e *Engine) DetectOrientationContext(ctx context.Context, img image.Image) (int, error) {
+	info, err := e.DetectScriptContext(ctx, img)
+	if err != nil {
+		return 0, err
+	}
+	return info.RotationDeg, nil
+}
+
+// DetectScript runs Tesseract OSD (--psm 0) to detect coarse 90-degree page
+// rotation and the dominant writing script. Sparse or blank pages return the
+// zero OCRScriptInfo with nil error. It satisfies gopdf.ScriptOCREngine.
+func (e *Engine) DetectScript(img image.Image) (gopdf.OCRScriptInfo, error) {
+	return e.DetectScriptContext(context.Background(), img)
+}
+
+// DetectScriptContext runs Tesseract OSD (--psm 0) while honoring ctx. Sparse
+// or blank pages return the zero OCRScriptInfo with nil error. It satisfies
+// gopdf.ContextScriptOCREngine.
+func (e *Engine) DetectScriptContext(ctx context.Context, img image.Image) (gopdf.OCRScriptInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRScriptInfo{}, err
+	}
+	if img == nil {
+		return gopdf.OCRScriptInfo{}, nil
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return gopdf.OCRScriptInfo{}, nil
+	}
+	in, cleanup, err := writeTempPNG(img)
+	if err != nil {
+		return gopdf.OCRScriptInfo{}, err
+	}
+	defer cleanup()
+	return e.detectScriptFile(ctx, in)
+}
+
+func (e *Engine) detectOrientationFile(ctx context.Context, in string) (int, error) {
+	info, err := e.detectScriptFile(ctx, in)
+	return info.RotationDeg, err
+}
+
+func (e *Engine) detectScriptFile(ctx context.Context, in string) (gopdf.OCRScriptInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRScriptInfo{}, err
+	}
+	runCtx, cancel := e.withTimeout(ctx)
+	defer cancel()
+
+	args := []string{in, "-", "--psm", "0"}
+	if e.opts.DPI > 0 {
+		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
+	}
+	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return gopdf.OCRScriptInfo{}, ctx.Err()
+		}
+		if runCtx.Err() != nil {
+			return gopdf.OCRScriptInfo{}, fmt.Errorf("tesseract: OSD timed out after %s: %w", e.opts.Timeout, runCtx.Err())
+		}
+		// OSD returns non-zero on blank or very sparse pages ("Too few characters");
+		// treat that gracefully as upright/unknown rather than failing conversion.
+		return gopdf.OCRScriptInfo{}, nil
+	}
+	raw := out.String()
+	if !strings.Contains(raw, "Rotate:") && !strings.Contains(raw, "Script:") && errBuf.Len() > 0 {
+		raw = errBuf.String()
+	}
+	return parseOSDInfo(raw), nil
+}
+
+// DetectOrientationScript runs Tesseract OSD (--psm 0) on img and returns the
+// clockwise rotation needed (0, 90, 180, or 270 degrees), dominant script name,
+// and orientation confidence. Missing osd.traineddata or execution failures
+// return a descriptive error; sparse/blank pages with too few characters return
+// (0, "", 0, nil).
+func (e *Engine) DetectOrientationScript(ctx context.Context, img image.Image) (rotateCW int, script string, conf float64, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, "", 0, err
+	}
+	if img == nil {
+		return 0, "", 0, nil
+	}
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 {
+		return 0, "", 0, nil
+	}
+	in, cleanup, err := writeTempPNG(img)
+	if err != nil {
+		return 0, "", 0, err
+	}
+	defer cleanup()
+
+	runCtx, cancel := e.withTimeout(ctx)
+	defer cancel()
+
+	args := []string{in, "-", "--psm", "0"}
+	if e.opts.DPI > 0 {
+		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
+	}
+	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return 0, "", 0, ctx.Err()
+		}
+		if runCtx.Err() != nil {
+			return 0, "", 0, fmt.Errorf("tesseract: OSD timed out after %s: %w", e.opts.Timeout, runCtx.Err())
+		}
+		errMsg := strings.TrimSpace(errBuf.String())
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(out.String())
+		}
+		lower := strings.ToLower(errMsg)
+		if strings.Contains(lower, "osd.traineddata") ||
+			strings.Contains(lower, "error opening data file") ||
+			strings.Contains(lower, "failed loading language 'osd'") ||
+			strings.Contains(lower, "couldn't load any languages") {
+			return 0, "", 0, fmt.Errorf("tesseract: osd.traineddata is not available: %s", errMsg)
+		}
+		if strings.Contains(lower, "too few characters") {
+			return 0, "", 0, nil
+		}
+		return 0, "", 0, fmt.Errorf("tesseract: OSD failed: %w: %s", err, errMsg)
+	}
+	raw := out.String()
+	if !strings.Contains(raw, "Rotate:") && !strings.Contains(raw, "Script:") && errBuf.Len() > 0 {
+		raw = errBuf.String()
+	}
+	rot, orientConf, sc, _, _ := parseOSDFull(raw)
+	return rot, sc, orientConf, nil
+}
+
+// RecognizeCrop performs targeted single-word (psm 8) or single-line (psm 7)
+// 2nd-pass OCR on a cropped image using lossless png.NoCompression temp files.
+func (e *Engine) RecognizeCrop(ctx context.Context, img image.Image, psm int) ([]gopdf.OCRWord, error) {
+	return e.RecognizeCropContext(ctx, img, psm)
+}
+
+// RecognizeCropContext performs targeted crop OCR using the requested Tesseract
+// page segmentation mode (defaulting to PSM 8 when psm is out of range) while
+// honoring caller context cancellation and deadlines. It satisfies
+// gopdf.OCRCropRecognizer.
+func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm int) ([]gopdf.OCRWord, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if img == nil {
 		return nil, nil
 	}
@@ -100,60 +563,275 @@ func (e *Engine) Recognize(img image.Image) ([]gopdf.OCRWord, error) {
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return nil, nil
 	}
+	if psm <= 0 || psm > 13 {
+		psm = 8
+	}
 
-	dir, err := os.MkdirTemp("", "gopdf-ocr-")
+	in, cleanup, err := writeTempPNG(img)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(dir)
+	defer cleanup()
 
-	in := filepath.Join(dir, "page.png")
-	f, err := os.Create(in)
-	if err != nil {
-		return nil, err
+	var effLangs []string
+	for _, l := range e.opts.Languages {
+		l = strings.TrimSpace(l)
+		if l != "" && !isAutoToken(l) {
+			effLangs = append(effLangs, l)
+		}
 	}
-	if err := png.Encode(f, img); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
+	if len(effLangs) == 0 {
+		effLangs = []string{"eng"}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), e.opts.Timeout)
+	runCtx, cancel := e.withTimeout(ctx)
 	defer cancel()
 
-	// "-" sends the TSV to standard output, which carries a box per word.
 	args := []string{in, "-",
-		"-l", strings.Join(e.opts.Languages, "+"),
-		"--psm", strconv.Itoa(e.opts.PageSegMode),
-		"tsv"}
-	cmd := exec.CommandContext(ctx, e.opts.Binary, args...)
+		"-l", strings.Join(effLangs, "+"),
+		"--psm", strconv.Itoa(psm),
+	}
+	if e.opts.DPI > 0 {
+		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
+	}
+	args = append(args, "tsv")
+	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd.WaitDelay = 250 * time.Millisecond
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			return nil, fmt.Errorf("tesseract: timed out after %s", e.opts.Timeout)
+			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("tesseract: %w: %s", err,
+		if runCtx.Err() != nil {
+			return nil, fmt.Errorf("tesseract: crop OCR timed out after %s: %w", e.opts.Timeout, runCtx.Err())
+		}
+		return nil, fmt.Errorf("tesseract: crop OCR: %w: %s", err,
 			strings.TrimSpace(errBuf.String()))
 	}
 	return parseTSV(&out)
 }
 
-// parseTSV reads tesseract's tab-separated word list.
-//
-// The columns are fixed by tesseract: level, page, block, paragraph,
-// line, word, left, top, width, height, confidence, text. Only the last
-// six matter here, and rows that are not words carry no text.
+// parseOSDFull parses Rotate, Orientation confidence, Script, and Script
+// confidence from tesseract --psm 0 OSD output.
+func parseOSDFull(s string) (rotateCW int, orientConf float64, script string, scriptConf float64, hasRot bool) {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "Rotate:"):
+			if v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "Rotate:"))); err == nil {
+				norm := ((v % 360) + 360) % 360
+				switch norm {
+				case 0, 90, 180, 270:
+					rotateCW = norm
+					hasRot = true
+				}
+			}
+		case strings.HasPrefix(line, "Orientation confidence:"):
+			if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, "Orientation confidence:")), 64); err == nil {
+				orientConf = v
+			}
+		case strings.HasPrefix(line, "Script:"):
+			script = strings.TrimSpace(strings.TrimPrefix(line, "Script:"))
+		case strings.HasPrefix(line, "Script confidence:"):
+			if v, err := strconv.ParseFloat(strings.TrimSpace(strings.TrimPrefix(line, "Script confidence:")), 64); err == nil {
+				scriptConf = v
+			}
+		}
+	}
+	return rotateCW, orientConf, script, scriptConf, hasRot
+}
+
+// parseOSDInfo extracts clockwise rotation, detected script name, and script
+// confidence from tesseract --psm 0 OSD output.
+func parseOSDInfo(s string) gopdf.OCRScriptInfo {
+	rotate, orientConf, script, scriptConf, hasRot := parseOSDFull(s)
+	info := gopdf.OCRScriptInfo{
+		Script:           script,
+		ScriptConfidence: scriptConf,
+	}
+	if hasRot && orientConf >= 2.0 {
+		switch rotate {
+		case 90, 180, 270:
+			info.RotationDeg = rotate
+		}
+	}
+	return info
+}
+
+// parseOSD extracts the clockwise rotation needed from tesseract --psm 0 output.
+func parseOSD(s string) int {
+	return parseOSDInfo(s).RotationDeg
+}
+
+// scriptPreferredLangs maps lowercased Tesseract OSD script names to ordered
+// preferred traineddata language codes (excluding "eng", which is paired with
+// the matched non-Latin model when installed).
+var scriptPreferredLangs = map[string][]string{
+	"cyrillic":   {"rus", "ukr", "bul"},
+	"arabic":     {"ara", "fas"},
+	"hebrew":     {"heb"},
+	"greek":      {"ell"},
+	"devanagari": {"hin", "mar", "san"},
+	"japanese":   {"jpn"},
+	"hangul":     {"kor"},
+	"korean":     {"kor"},
+	"han":        {"chi_sim", "chi_tra"},
+	"hans":       {"chi_sim", "chi_tra"},
+	"hant":       {"chi_tra", "chi_sim"},
+	"chinese":    {"chi_sim", "chi_tra"},
+	"thai":       {"tha"},
+}
+
+func isAutoToken(s string) bool {
+	return strings.EqualFold(strings.TrimSpace(s), "auto")
+}
+
+func hasAutoLanguage(langs []string) bool {
+	for _, l := range langs {
+		if isAutoToken(l) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) isAutoLanguage() bool {
+	return e.opts.AutoLanguage || hasAutoLanguage(e.opts.Languages)
+}
+
+func isUsableTextModel(code string) bool {
+	if code == "" || isAutoToken(code) {
+		return false
+	}
+	switch code {
+	case "osd", "equ", "snum":
+		return false
+	}
+	if strings.HasPrefix(code, "script/") {
+		return false
+	}
+	return true
+}
+
+// selectAutoLanguages maps a detected OCRScriptInfo to installed local
+// Tesseract language models. Non-Latin scripts with ScriptConfidence >= 1.5
+// select the first installed preferred script model paired with "eng"; Latin,
+// low-confidence, unknown, or uninstalled scripts fall back cleanly to explicit
+// fallback languages, "eng", or the first installed text model.
+func selectAutoLanguages(info gopdf.OCRScriptInfo, installed, fallback []string) []string {
+	installedSet := make(map[string]bool, len(installed))
+	for _, l := range installed {
+		l = strings.TrimSpace(l)
+		if l != "" {
+			installedSet[l] = true
+		}
+	}
+	hasInstalledList := len(installedSet) > 0
+	isAvail := func(code string) bool {
+		if code == "" {
+			return false
+		}
+		if !hasInstalledList {
+			return true
+		}
+		return installedSet[code]
+	}
+
+	var cleanFallback []string
+	seenFB := make(map[string]bool)
+	for _, l := range fallback {
+		l = strings.TrimSpace(l)
+		if l == "" || isAutoToken(l) || seenFB[l] {
+			continue
+		}
+		seenFB[l] = true
+		cleanFallback = append(cleanFallback, l)
+	}
+
+	scriptKey := strings.ToLower(strings.TrimSpace(info.Script))
+	if info.ScriptConfidence >= 1.5 && scriptKey != "" && scriptKey != "latin" {
+		if prefs, ok := scriptPreferredLangs[scriptKey]; ok {
+			var primary string
+			for _, fb := range cleanFallback {
+				for _, pref := range prefs {
+					if fb == pref && isAvail(pref) {
+						primary = pref
+						break
+					}
+				}
+				if primary != "" {
+					break
+				}
+			}
+			if primary == "" {
+				for _, pref := range prefs {
+					if isAvail(pref) {
+						primary = pref
+						break
+					}
+				}
+			}
+			if primary != "" {
+				out := []string{primary}
+				if primary != "eng" && isAvail("eng") {
+					out = append(out, "eng")
+				}
+				return out
+			}
+		}
+	}
+
+	if len(cleanFallback) > 0 {
+		var availFB []string
+		for _, l := range cleanFallback {
+			if isAvail(l) {
+				availFB = append(availFB, l)
+			}
+		}
+		if len(availFB) > 0 {
+			return availFB
+		}
+	}
+
+	if isAvail("eng") {
+		return []string{"eng"}
+	}
+	for _, l := range installed {
+		l = strings.TrimSpace(l)
+		if isUsableTextModel(l) {
+			return []string{l}
+		}
+	}
+	return []string{"eng"}
+}
+
+// parseTSV reads tesseract's tab-separated word list into plain OCRWord slices.
 func parseTSV(r io.Reader) ([]gopdf.OCRWord, error) {
+	layout, err := parseTSVLayout(r)
+	if err != nil || len(layout) == 0 {
+		return nil, err
+	}
+	out := make([]gopdf.OCRWord, len(layout))
+	for i, w := range layout {
+		out[i] = w.OCRWord
+	}
+	return out, nil
+}
+
+// parseTSVLayout reads tesseract's tab-separated word list including
+// block/paragraph/line/word hierarchy.
+//
+// Columns: level, page_num, block_num, par_num, line_num, word_num,
+// left, top, width, height, conf, text.
+func parseTSVLayout(r io.Reader) ([]gopdf.OCRLayoutWord, error) {
 	cr := csv.NewReader(r)
 	cr.Comma = '\t'
 	cr.LazyQuotes = true
 	cr.FieldsPerRecord = -1
 
-	var out []gopdf.OCRWord
+	var out []gopdf.OCRLayoutWord
 	first := true
 	for {
 		rec, err := cr.Read()
@@ -176,6 +854,10 @@ func parseTSV(r io.Reader) ([]gopdf.OCRWord, error) {
 		if text == "" {
 			continue
 		}
+		blockNum, _ := strconv.Atoi(rec[2])
+		parNum, _ := strconv.Atoi(rec[3])
+		lineNum, _ := strconv.Atoi(rec[4])
+		wordNum, _ := strconv.Atoi(rec[5])
 		left, e1 := strconv.Atoi(rec[6])
 		top, e2 := strconv.Atoi(rec[7])
 		width, e3 := strconv.Atoi(rec[8])
@@ -187,9 +869,15 @@ func parseTSV(r io.Reader) ([]gopdf.OCRWord, error) {
 		if err != nil || conf < 0 {
 			conf = 0
 		}
-		out = append(out, gopdf.OCRWord{
-			Text: text, X: left, Y: top, W: width, H: height,
-			Confidence: conf / 100,
+		out = append(out, gopdf.OCRLayoutWord{
+			OCRWord: gopdf.OCRWord{
+				Text: text, X: left, Y: top, W: width, H: height,
+				Confidence: conf / 100,
+			},
+			Block:     blockNum,
+			Paragraph: parNum,
+			Line:      lineNum,
+			WordNum:   wordNum,
 		})
 	}
 }

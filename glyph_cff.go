@@ -36,6 +36,14 @@ type cffOutlines struct {
 	// charsetCIDs maps a glyph to the CID it stands for in a CID-keyed
 	// font, which is how a Type 0 font addresses it.
 	charsetCIDs []uint16
+
+	// For a name-keyed (simple) CFF font, nameToGID maps each glyph name
+	// from the charset to its glyph ID, and encoding/encodingNames hold
+	// the font's built-in single-byte encoding.
+	nameToGID     map[string]uint16
+	encoding      [256]uint16
+	encodingNames [256]string
+	hasEncoding   bool
 }
 
 // numGlyphs is how many glyphs the font defines.
@@ -134,8 +142,175 @@ func parseCFFOutlines(data []byte) (*cffOutlines, error) {
 				out.charsetCIDs = sids
 			}
 		}
+	} else {
+		out.loadNameCharsetAndEncoding(data, top, strs.items)
 	}
 	return out, nil
+}
+
+// loadNameCharsetAndEncoding reads the charset (GID -> glyph name) and
+// built-in encoding (code -> GID / glyph name) of a simple CFF font.
+func (c *cffOutlines) loadNameCharsetAndEncoding(data []byte, top []cffDictEntry, customStrings [][]byte) {
+	nGlyphs := len(c.charstrings)
+	if nGlyphs == 0 {
+		return
+	}
+	charsetOff := 0 // CFF default: ISOAdobe predefined charset
+	if e := dictEntry(top, cffOpCharset); e != nil && len(e.values) == 1 {
+		charsetOff = e.values[0]
+	}
+	var sids []uint16
+	switch charsetOff {
+	case 0: // ISOAdobe: SIDs 1..228
+		sids = make([]uint16, nGlyphs)
+		for g := 1; g < nGlyphs && g <= 228; g++ {
+			sids[g] = uint16(g)
+		}
+	case 1: // Expert predefined charset
+		sids = make([]uint16, nGlyphs)
+		for g := 1; g < nGlyphs && g-1 < len(cffExpertCharset); g++ {
+			sids[g] = cffExpertCharset[g-1]
+		}
+	case 2: // ExpertSubset predefined charset
+		sids = make([]uint16, nGlyphs)
+		for g := 1; g < nGlyphs && g-1 < len(cffExpertSubsetCharset); g++ {
+			sids[g] = cffExpertSubsetCharset[g-1]
+		}
+	default:
+		if parsed, err := parseCharsetSIDs(data, charsetOff, nGlyphs); err == nil {
+			sids = parsed
+		}
+	}
+
+	c.nameToGID = make(map[string]uint16, nGlyphs)
+	gidNames := make([]string, nGlyphs)
+	c.nameToGID[".notdef"] = 0
+	gidNames[0] = ".notdef"
+	for gid := 1; gid < len(sids) && gid < nGlyphs; gid++ {
+		name := cffString(int(sids[gid]), customStrings)
+		if name != "" {
+			gidNames[gid] = name
+			if _, exists := c.nameToGID[name]; !exists {
+				c.nameToGID[name] = uint16(gid)
+			}
+		}
+	}
+
+	// CFF Encoding (Top DICT operator 16): default 0 = StandardEncoding,
+	// 1 = ExpertEncoding, >1 = byte offset to a custom Encoding table.
+	encOff := 0
+	if e := dictEntry(top, cffOpEncoding); e != nil && len(e.values) == 1 {
+		encOff = e.values[0]
+	}
+	switch encOff {
+	case 0:
+		c.encodingNames = standardEncodingNames
+		c.hasEncoding = true
+		for code, name := range c.encodingNames {
+			if name != "" {
+				if gid, ok := c.nameToGID[name]; ok {
+					c.encoding[code] = gid
+				}
+			}
+		}
+	case 1:
+		c.encodingNames = macExpertEncodingNames
+		c.hasEncoding = true
+		for code, name := range c.encodingNames {
+			if name != "" {
+				if gid, ok := c.nameToGID[name]; ok {
+					c.encoding[code] = gid
+				}
+			}
+		}
+	default:
+		c.parseCustomEncoding(data, encOff, gidNames, customStrings)
+	}
+}
+
+func (c *cffOutlines) parseCustomEncoding(data []byte, off int, gidNames []string, customStrings [][]byte) {
+	if off < 0 || off+2 > len(data) {
+		return
+	}
+	format := data[off]
+	pos := off + 1
+	nGlyphs := len(c.charstrings)
+	c.hasEncoding = true
+
+	switch format & 0x7F {
+	case 0:
+		nCodes := int(data[pos])
+		pos++
+		if pos+nCodes > len(data) {
+			return
+		}
+		for i := 0; i < nCodes; i++ {
+			code := int(data[pos+i])
+			gid := i + 1
+			if gid < nGlyphs {
+				c.encoding[code] = uint16(gid)
+				if gid < len(gidNames) {
+					c.encodingNames[code] = gidNames[gid]
+				}
+			}
+		}
+		pos += nCodes
+	case 1:
+		nRanges := int(data[pos])
+		pos++
+		if pos+nRanges*2 > len(data) {
+			return
+		}
+		gid := 1
+		for i := 0; i < nRanges; i++ {
+			first := int(data[pos])
+			nLeft := int(data[pos+1])
+			pos += 2
+			for j := 0; j <= nLeft; j++ {
+				code := first + j
+				if code < 256 && gid < nGlyphs {
+					c.encoding[code] = uint16(gid)
+					if gid < len(gidNames) {
+						c.encodingNames[code] = gidNames[gid]
+					}
+				}
+				gid++
+			}
+		}
+	default:
+		return
+	}
+	// Supplemental encoding entries (format bit 7 set): additional code -> SID mappings.
+	if format&0x80 != 0 && pos < len(data) {
+		nSups := int(data[pos])
+		pos++
+		for i := 0; i < nSups && pos+3 <= len(data); i++ {
+			code := int(data[pos])
+			sid := int(be16(data, pos+1))
+			pos += 3
+			name := cffString(sid, customStrings)
+			if name != "" {
+				c.encodingNames[code] = name
+				if gid, ok := c.nameToGID[name]; ok {
+					c.encoding[code] = gid
+				}
+			}
+		}
+	}
+}
+
+func cffString(sid int, custom [][]byte) string {
+	if sid < 0 {
+		return ""
+	}
+	if sid < len(cffStdStrings) {
+		return cffStdStrings[sid]
+	}
+	idx := sid - len(cffStdStrings)
+	if idx < len(custom) {
+		return string(custom[idx])
+	}
+	return ""
 }
 
 // readPrivate reads a private dictionary's local subroutines and widths.
@@ -206,6 +381,10 @@ func parseFDSelect(data []byte, off, nGlyphs int) []uint8 {
 
 // outline runs a glyph's charstring and returns the shape it draws.
 func (c *cffOutlines) outline(gid uint16) *glyphOutline {
+	return c.outlineWithSeac(gid, true)
+}
+
+func (c *cffOutlines) outlineWithSeac(gid uint16, allowSeac bool) *glyphOutline {
 	if int(gid) >= len(c.charstrings) {
 		return nil
 	}
@@ -215,7 +394,7 @@ func (c *cffOutlines) outline(gid uint16) *glyphOutline {
 			local = c.fdSubrs[fd]
 		}
 	}
-	r := &type2Run{font: c, local: local}
+	r := &type2Run{font: c, local: local, inSeac: !allowSeac}
 	r.exec(c.charstrings[gid], 0)
 	r.closeContour()
 	if len(r.out.contours) == 0 {
@@ -236,11 +415,15 @@ type type2Run struct {
 	nStems  int
 	haveW   bool
 	inSeac  bool
+	ops     int
 	trans   []float64 // the transient array used by put/get
 	started bool
 }
 
-const maxCharstringDepth = 10
+const (
+	maxCharstringDepth = 10
+	maxCharstringOps   = 20000
+)
 
 func (r *type2Run) closeContour() {
 	if len(r.cur.pts) > 0 {
@@ -291,10 +474,14 @@ func (r *type2Run) takeWidth(even bool) {
 }
 
 func (r *type2Run) exec(cs []byte, depth int) {
-	if depth > maxCharstringDepth {
+	if depth > maxCharstringDepth || r.ops > maxCharstringOps {
 		return
 	}
 	for i := 0; i < len(cs); {
+		r.ops++
+		if r.ops > maxCharstringOps {
+			return
+		}
 		b := cs[i]
 		if b >= 32 || b == 28 {
 			var v float64
@@ -483,9 +670,35 @@ func (r *type2Run) exec(cs []byte, depth int) {
 		case 11: // return
 			return
 
-		case 14: // endchar
+		case 14: // endchar (including deprecated 4-arg seac form: adx ady bchar achar)
 			r.takeWidth(true)
 			r.closeContour()
+			if len(r.stack) >= 4 && !r.inSeac && r.font.nameToGID != nil {
+				n := len(r.stack)
+				adx, ady := r.stack[n-4], r.stack[n-3]
+				bchar, achar := int(r.stack[n-2]), int(r.stack[n-1])
+				r.inSeac = true
+				if bchar >= 0 && bchar < 256 {
+					if bgid, ok := r.font.nameToGID[standardEncodingNames[bchar]]; ok {
+						if bo := r.font.outlineWithSeac(bgid, false); bo != nil {
+							r.out.contours = append(r.out.contours, bo.contours...)
+						}
+					}
+				}
+				if achar >= 0 && achar < 256 {
+					if agid, ok := r.font.nameToGID[standardEncodingNames[achar]]; ok {
+						if ao := r.font.outlineWithSeac(agid, false); ao != nil {
+							for _, cont := range ao.contours {
+								shifted := glyphContour{pts: make([]glyphPoint, len(cont.pts))}
+								for k, pt := range cont.pts {
+									shifted.pts[k] = glyphPoint{x: pt.x + adx, y: pt.y + ady, on: pt.on}
+								}
+								r.out.contours = append(r.out.contours, shifted)
+							}
+						}
+					}
+				}
+			}
 			return
 
 		case 0xC23: // flex
@@ -620,4 +833,83 @@ func cffReal(b []byte) (float64, int) {
 		}
 	}
 	return 0, len(b)
+}
+
+// cffStdStrings are the 391 predefined CFF strings (SIDs 0..390) from
+// Adobe Technical Note #5176 Appendix A.
+var cffStdStrings = [391]string{
+	".notdef", "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand",
+	"quoteright", "parenleft", "parenright", "asterisk", "plus", "comma", "hyphen", "period",
+	"slash", "zero", "one", "two", "three", "four", "five", "six",
+	"seven", "eight", "nine", "colon", "semicolon", "less", "equal", "greater",
+	"question", "at", "A", "B", "C", "D", "E", "F",
+	"G", "H", "I", "J", "K", "L", "M", "N",
+	"O", "P", "Q", "R", "S", "T", "U", "V",
+	"W", "X", "Y", "Z", "bracketleft", "backslash", "bracketright", "asciicircum",
+	"underscore", "quoteleft", "a", "b", "c", "d", "e", "f",
+	"g", "h", "i", "j", "k", "l", "m", "n",
+	"o", "p", "q", "r", "s", "t", "u", "v",
+	"w", "x", "y", "z", "braceleft", "bar", "braceright", "asciitilde",
+	"exclamdown", "cent", "sterling", "fraction", "yen", "florin", "section", "currency",
+	"quotesingle", "quotedblleft", "guillemotleft", "guilsinglleft", "guilsinglright", "fi", "fl", "endash",
+	"dagger", "daggerdbl", "periodcentered", "paragraph", "bullet", "quotesinglbase", "quotedblbase", "quotedblright",
+	"guillemotright", "ellipsis", "perthousand", "questiondown", "grave", "acute", "circumflex", "tilde",
+	"macron", "breve", "dotaccent", "dieresis", "ring", "cedilla", "hungarumlaut", "ogonek",
+	"caron", "emdash", "AE", "ordfeminine", "Lslash", "Oslash", "OE", "ordmasculine",
+	"ae", "dotlessi", "lslash", "oslash", "oe", "germandbls", "onesuperior", "logicalnot",
+	"mu", "trademark", "Eth", "onehalf", "plusminus", "Thorn", "onequarter", "divide",
+	"brokenbar", "degree", "thorn", "threequarters", "twosuperior", "registered", "minus", "eth",
+	"multiply", "threesuperior", "copyright", "Aacute", "Acircumflex", "Adieresis", "Agrave", "Aring",
+	"Atilde", "Ccedilla", "Eacute", "Ecircumflex", "Edieresis", "Egrave", "Iacute", "Icircumflex",
+	"Idieresis", "Igrave", "Ntilde", "Oacute", "Ocircumflex", "Odieresis", "Ograve", "Otilde",
+	"Scaron", "Uacute", "Ucircumflex", "Udieresis", "Ugrave", "Yacute", "Ydieresis", "Zcaron",
+	"aacute", "acircumflex", "adieresis", "agrave", "aring", "atilde", "ccedilla", "eacute",
+	"ecircumflex", "edieresis", "egrave", "iacute", "icircumflex", "idieresis", "igrave", "ntilde",
+	"oacute", "ocircumflex", "odieresis", "ograve", "otilde", "scaron", "uacute", "ucircumflex",
+	"udieresis", "ugrave", "yacute", "ydieresis", "zcaron", "exclamsmall", "Hungarumlautsmall", "dollaroldstyle",
+	"dollarsuperior", "ampersandsmall", "Acutesmall", "parenleftsuperior", "parenrightsuperior", "twodotenleader", "onedotenleader", "zerooldstyle",
+	"oneoldstyle", "twooldstyle", "threeoldstyle", "fouroldstyle", "fiveoldstyle", "sixoldstyle", "sevenoldstyle", "eightoldstyle",
+	"nineoldstyle", "commasuperior", "threequartersemdash", "periodsuperior", "questionsmall", "asuperior", "bsuperior", "centsuperior",
+	"dsuperior", "esuperior", "isuperior", "lsuperior", "msuperior", "nsuperior", "osuperior", "rsuperior",
+	"ssuperior", "tsuperior", "ff", "ffi", "ffl", "parenleftinferior", "parenrightinferior", "Circumflexsmall",
+	"hyphensuperior", "Gravesmall", "Asmall", "Bsmall", "Csmall", "Dsmall", "Esmall", "Fsmall",
+	"Gsmall", "Hsmall", "Ismall", "Jsmall", "Ksmall", "Lsmall", "Msmall", "Nsmall",
+	"Osmall", "Psmall", "Qsmall", "Rsmall", "Ssmall", "Tsmall", "Usmall", "Vsmall",
+	"Wsmall", "Xsmall", "Ysmall", "Zsmall", "colonmonetary", "onefitted", "rupiah", "Tildesmall",
+	"exclamdownsmall", "centoldstyle", "Lslashsmall", "Scaronsmall", "Zcaronsmall", "Dieresissmall", "Brevesmall", "Caronsmall",
+	"Dotaccentsmall", "Macronsmall", "figuredash", "hypheninferior", "Ogoneksmall", "Ringsmall", "Cedillasmall", "questiondownsmall",
+	"oneeighth", "threeeighths", "fiveeighths", "seveneighths", "onethird", "twothirds", "zerosuperior", "foursuperior",
+	"fivesuperior", "sixsuperior", "sevensuperior", "eightsuperior", "ninesuperior", "zeroinferior", "oneinferior", "twoinferior",
+	"threeinferior", "fourinferior", "fiveinferior", "sixinferior", "seveninferior", "eightinferior", "nineinferior", "centinferior",
+	"dollarinferior", "periodinferior", "commainferior", "Agravesmall", "Aacutesmall", "Acircumflexsmall", "Atildesmall", "Adieresissmall",
+	"Aringsmall", "AEsmall", "Ccedillasmall", "Egravesmall", "Eacutesmall", "Ecircumflexsmall", "Edieresissmall", "Igravesmall",
+	"Iacutesmall", "Icircumflexsmall", "Idieresissmall", "Ethsmall", "Ntildesmall", "Ogravesmall", "Oacutesmall", "Ocircumflexsmall",
+	"Otildesmall", "Odieresissmall", "OEsmall", "Oslashsmall", "Ugravesmall", "Uacutesmall", "Ucircumflexsmall", "Udieresissmall",
+	"Yacutesmall", "Thornsmall", "Ydieresissmall", "001.000", "001.001", "001.002", "001.003", "Black",
+	"Bold", "Book", "Light", "Medium", "Regular", "Roman", "Semibold",
+}
+
+// cffExpertCharset (Adobe Tech Note #5176 Appendix C.2, SIDs for GIDs 1..165).
+var cffExpertCharset = [...]uint16{
+	1, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99, 239,
+	240, 241, 242, 243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252, 253,
+	254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267,
+	268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283,
+	284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299,
+	300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315,
+	316, 317, 318, 158, 155, 163, 319, 320, 321, 322, 323, 324, 325, 326, 150, 164,
+	169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341,
+	342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357,
+	358, 359, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373,
+	374, 375, 376, 377, 378,
+}
+
+// cffExpertSubsetCharset (Adobe Tech Note #5176 Appendix C.3, SIDs for GIDs 1..86).
+var cffExpertSubsetCharset = [...]uint16{
+	1, 231, 232, 235, 236, 237, 238, 13, 14, 15, 99, 239, 240, 241, 242, 243,
+	244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 253, 254, 255, 256, 257, 258,
+	259, 260, 261, 262, 263, 264, 265, 266, 109, 110, 267, 268, 269, 270, 272, 300,
+	301, 302, 305, 314, 315, 158, 155, 163, 320, 321, 322, 323, 324, 325, 326, 150,
+	164, 169, 327, 328, 329, 330, 331, 332, 333, 334, 335, 336, 337, 338, 339, 340,
+	341, 342, 343, 344, 345, 346,
 }

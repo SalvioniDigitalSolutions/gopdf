@@ -11,9 +11,11 @@ import "math"
 // alternate space would have done for the common cases and is close
 // enough for artwork that is nearly always already grey or RGB.
 
-// colorSpace is how many components a colour has and how to read them.
+// colorSpace is how many components a colour has and how to convert them
+// to sRGB.
 type colorSpace struct {
-	n int
+	n      int
+	family Name
 	// indexed holds a palette, when the space is one.
 	indexed []byte
 	// base is the palette's own space.
@@ -21,6 +23,11 @@ type colorSpace struct {
 	// separation converts a tint through a function into its alternate.
 	tint pdfFunction
 	alt  *colorSpace
+	// Calibrated and ICC-profile colour spaces (ISO 32000-1 §8.6.5).
+	icc     *iccColorProfile
+	calGray *calGraySpace
+	calRGB  *calRGBSpace
+	lab     *labSpace
 }
 
 // lookupSpace resolves a colour space named by cs or CS.
@@ -28,19 +35,28 @@ func (rn *renderer) lookupSpace(res Dict, operands []contentToken) *colorSpace {
 	if len(operands) == 0 {
 		return nil
 	}
+	if arr, ok := operands[0].val.(Array); ok {
+		return rn.readSpace(arr, 0)
+	}
 	name, ok := operands[0].val.(Name)
 	if !ok {
 		return nil
 	}
 	switch name {
-	case "DeviceGray", "G", "CalGray":
-		return &colorSpace{n: 1}
-	case "DeviceRGB", "RGB", "CalRGB", "Lab":
-		return &colorSpace{n: 3}
+	case "DeviceGray", "G":
+		return &colorSpace{n: 1, family: "DeviceGray"}
+	case "DeviceRGB", "RGB":
+		return &colorSpace{n: 3, family: "DeviceRGB"}
 	case "DeviceCMYK", "CMYK":
-		return &colorSpace{n: 4}
+		return &colorSpace{n: 4, family: "DeviceCMYK"}
+	case "CalGray":
+		return &colorSpace{n: 1, family: "CalGray"}
+	case "CalRGB":
+		return &colorSpace{n: 3, family: "CalRGB"}
+	case "Lab":
+		return &colorSpace{n: 3, family: "Lab"}
 	case "Pattern":
-		return &colorSpace{n: 1}
+		return &colorSpace{n: 1, family: "Pattern"}
 	}
 	spaces, ok := rn.r.resolve(res["ColorSpace"]).(Dict)
 	if !ok {
@@ -51,76 +67,125 @@ func (rn *renderer) lookupSpace(res Dict, operands []contentToken) *colorSpace {
 
 // readSpace works out a colour space from its object.
 func (rn *renderer) readSpace(v any, depth int) *colorSpace {
-	if depth > 8 {
+	return readColorSpace(rn.r, v, depth)
+}
+
+// readColorSpace resolves a PDF colour space object into an executable
+// conversion to sRGB.
+func readColorSpace(r *Reader, v any, depth int) *colorSpace {
+	if depth > 8 || r == nil {
 		return nil
 	}
-	switch t := rn.r.resolve(v).(type) {
+	switch t := r.resolve(v).(type) {
 	case Name:
 		switch t {
-		case "DeviceGray", "G", "CalGray":
-			return &colorSpace{n: 1}
-		case "DeviceRGB", "RGB", "CalRGB", "Lab":
-			return &colorSpace{n: 3}
+		case "DeviceGray", "G":
+			return &colorSpace{n: 1, family: "DeviceGray"}
+		case "DeviceRGB", "RGB":
+			return &colorSpace{n: 3, family: "DeviceRGB"}
 		case "DeviceCMYK", "CMYK":
-			return &colorSpace{n: 4}
+			return &colorSpace{n: 4, family: "DeviceCMYK"}
+		case "CalGray":
+			return &colorSpace{n: 1, family: "CalGray"}
+		case "CalRGB":
+			return &colorSpace{n: 3, family: "CalRGB"}
+		case "Lab":
+			return &colorSpace{n: 3, family: "Lab"}
 		}
 	case Array:
 		if len(t) == 0 {
 			return nil
 		}
-		family, _ := rn.r.resolve(t[0]).(Name)
+		family, _ := r.resolve(t[0]).(Name)
 		switch family {
 		case "ICCBased":
 			if len(t) >= 2 {
-				if stm, ok := rn.r.resolve(t[1]).(*rawStream); ok {
-					n, _ := toInt(rn.r.resolve(stm.dict["N"]))
-					if n == 1 || n == 3 || n == 4 {
-						return &colorSpace{n: n}
+				if stm, ok := r.resolve(t[1]).(*rawStream); ok {
+					n, _ := toInt(r.resolve(stm.dict["N"]))
+					if n != 1 && n != 3 && n != 4 {
+						n = 3
 					}
+					cs := &colorSpace{n: n, family: "ICCBased"}
+					if data, err := r.decodeStream(stm.dict, stm.data); err == nil {
+						if prof, err := parseICCProfile(data); err == nil && prof.channels == n {
+							cs.icc = prof
+							return cs
+						}
+					}
+					if alt := stm.dict["Alternate"]; alt != nil {
+						if altCS := readColorSpace(r, alt, depth+1); altCS != nil {
+							return altCS
+						}
+					}
+					return cs
 				}
 			}
-			return &colorSpace{n: 3}
-		case "CalRGB", "Lab":
-			return &colorSpace{n: 3}
+			return &colorSpace{n: 3, family: "ICCBased"}
 		case "CalGray":
-			return &colorSpace{n: 1}
+			cs := &colorSpace{n: 1, family: "CalGray"}
+			if len(t) >= 2 {
+				if d, ok := r.resolve(t[1]).(Dict); ok {
+					cs.calGray = parseCalGray(r, d)
+				}
+			}
+			return cs
+		case "CalRGB":
+			cs := &colorSpace{n: 3, family: "CalRGB"}
+			if len(t) >= 2 {
+				if d, ok := r.resolve(t[1]).(Dict); ok {
+					cs.calRGB = parseCalRGB(r, d)
+				}
+			}
+			return cs
+		case "Lab":
+			cs := &colorSpace{n: 3, family: "Lab"}
+			if len(t) >= 2 {
+				if d, ok := r.resolve(t[1]).(Dict); ok {
+					cs.lab = parseLabSpace(r, d)
+				}
+			}
+			return cs
 		case "Indexed", "I":
 			if len(t) < 4 {
 				return nil
 			}
-			base := rn.readSpace(t[1], depth+1)
+			base := readColorSpace(r, t[1], depth+1)
 			if base == nil {
 				return nil
 			}
 			var table []byte
-			switch lookup := rn.r.resolve(t[3]).(type) {
+			switch lookup := r.resolve(t[3]).(type) {
 			case String:
 				table = []byte(lookup)
 			case *rawStream:
-				if data, err := rn.r.decodeStream(lookup.dict, lookup.data); err == nil {
+				if data, err := r.decodeStream(lookup.dict, lookup.data); err == nil {
 					table = data
 				}
 			}
-			return &colorSpace{n: 1, indexed: table, base: base}
+			return &colorSpace{n: 1, family: "Indexed", indexed: table, base: base}
 		case "Separation", "DeviceN":
 			// The tint runs through a function into an alternate space.
 			at := 2
 			n := 1
 			if family == "DeviceN" {
-				if names, ok := rn.r.resolve(t[1]).(Array); ok {
+				if names, ok := r.resolve(t[1]).(Array); ok {
 					n = len(names)
 				}
 			}
 			if len(t) <= at {
-				return &colorSpace{n: n}
+				return &colorSpace{n: n, family: family}
 			}
-			cs := &colorSpace{n: n, alt: rn.readSpace(t[at], depth+1)}
+			cs := &colorSpace{n: n, family: family, alt: readColorSpace(r, t[at], depth+1)}
 			if len(t) > at+1 {
-				cs.tint = loadFunction(rn.r, t[at+1])
+				cs.tint = loadFunction(r, t[at+1])
 			}
 			return cs
 		case "Pattern":
-			return &colorSpace{n: 1}
+			cs := &colorSpace{n: 1, family: "Pattern"}
+			if len(t) >= 2 {
+				cs.base = readColorSpace(r, t[1], depth+1)
+			}
+			return cs
 		}
 	}
 	return nil
@@ -129,6 +194,21 @@ func (rn *renderer) readSpace(v any, depth int) *colorSpace {
 // initial is the colour a space starts at, which is black everywhere.
 func (c *colorSpace) initial() [3]float64 {
 	return [3]float64{0, 0, 0}
+}
+
+// isCalibrated reports whether this space performs a calibrated, ICC, or
+// tint conversion beyond plain device component mapping.
+func (c *colorSpace) isCalibrated() bool {
+	if c == nil {
+		return false
+	}
+	if c.icc != nil || c.calGray != nil || c.calRGB != nil || c.lab != nil || c.tint != nil {
+		return true
+	}
+	if c.base != nil && c.base.isCalibrated() {
+		return true
+	}
+	return false
 }
 
 // toRGB converts components in this space. Unknown shapes fall back to
@@ -149,9 +229,33 @@ func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
 		}
 		comps := make([]float64, n)
 		for k := 0; k < n; k++ {
-			comps[k] = float64(c.indexed[i*n+k]) / 255
+			t := float64(c.indexed[i*n+k]) / 255
+			if c.base.lab != nil {
+				switch k {
+				case 0:
+					comps[0] = t * 100
+				case 1:
+					comps[1] = c.base.lab.rng[0] + t*(c.base.lab.rng[1]-c.base.lab.rng[0])
+				case 2:
+					comps[2] = c.base.lab.rng[2] + t*(c.base.lab.rng[3]-c.base.lab.rng[2])
+				}
+			} else {
+				comps[k] = t
+			}
 		}
 		return c.base.toRGB(comps, prev)
+	}
+	if c.icc != nil && len(v) >= c.icc.channels {
+		return c.icc.toRGB(v)
+	}
+	if c.calGray != nil && len(v) >= 1 {
+		return c.calGray.toRGB(v[0])
+	}
+	if c.calRGB != nil && len(v) >= 3 {
+		return c.calRGB.toRGB(v[0], v[1], v[2])
+	}
+	if c.lab != nil && len(v) >= 3 {
+		return c.lab.toRGB(v[0], v[1], v[2])
 	}
 	if c.tint != nil && c.alt != nil {
 		return c.alt.toRGB(evalFunction(c.tint, v), prev)
@@ -212,11 +316,13 @@ func (rn *renderer) shade(res Dict, name Name, gs *renderState) {
 	if !ok {
 		return
 	}
-	rn.shadeDict(shadings[name], gs)
+	rn.shadeDict(shadings[name], gs, false)
 }
 
-// shadeDict paints whatever shading an object describes.
-func (rn *renderer) shadeDict(v any, gs *renderState) {
+// shadeDict paints whatever shading an object describes. useBackground is true
+// for shading patterns (ISO 32000-1 Table 78) and false when invoked directly
+// by the sh operator, where /Background is ignored.
+func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 	var d Dict
 	switch t := rn.r.resolve(v).(type) {
 	case Dict:
@@ -230,21 +336,57 @@ func (rn *renderer) shadeDict(v any, gs *renderState) {
 	space := rn.readSpace(d["ColorSpace"], 0)
 	fn := loadFunction(rn.r, d["Function"])
 
+	localGS := *gs
+	// ISO 32000-1 §8.7.4.5.2: /BBox acts as a temporary clipping boundary
+	// around both /Background and the shading itself.
+	if bb := floatArray(rn.r, d["BBox"]); len(bb) == 4 {
+		var box rasterPath
+		corners := [][2]float64{{bb[0], bb[1]}, {bb[2], bb[1]}, {bb[2], bb[3]}, {bb[0], bb[3]}}
+		for i, c := range corners {
+			x, y := localGS.ctm.apply(c[0], c[1])
+			if i == 0 {
+				box.moveTo(point{x, y})
+			} else {
+				box.lineTo(point{x, y})
+			}
+		}
+		box.close()
+		localGS.clip = rn.intersectClip(localGS.clip, &box, false)
+	}
+	// /Background fills the clipped target area (including /BBox) before the
+	// shading paints over it, showing anywhere the shading leaves unpainted.
+	if useBackground {
+		if bg := floatArray(rn.r, d["Background"]); len(bg) > 0 {
+			rgb := localGS.applyTransferRGB(space.toRGB(bg, [3]float64{0, 0, 0}))
+			cr := uint8(clamp01(rgb[0])*255 + 0.5)
+			cg := uint8(clamp01(rgb[1])*255 + 0.5)
+			cb := uint8(clamp01(rgb[2])*255 + 0.5)
+			for y := 0; y < rn.h; y++ {
+				for x := 0; x < rn.w; x++ {
+					a := localGS.clip.at(x, y) * localGS.fillAlpha
+					if a > 0 {
+						rn.blended(x, y, cr, cg, cb, a, localGS.mode)
+					}
+				}
+			}
+		}
+	}
+
 	if kind >= 4 && kind <= 7 {
 		stm, _ := rn.r.resolve(v).(*rawStream)
-		if rn.shadeMesh(gs, d, stm, kind, space, fn) {
+		if rn.shadeMesh(&localGS, d, stm, kind, space, fn) {
 			return
 		}
 		// A mesh that cannot be read is still better as one colour than
 		// as a hole in the artwork.
-		rn.shadeSolid(gs, space, fn)
+		rn.shadeSolid(&localGS, space, fn)
 		return
 	}
-	if kind == 1 && fn != nil && rn.shadeFunction(gs, d, space, fn) {
+	if kind == 1 && fn != nil && rn.shadeFunction(&localGS, d, space, fn) {
 		return
 	}
 	if fn == nil || (kind != 2 && kind != 3) {
-		rn.shadeSolid(gs, space, fn)
+		rn.shadeSolid(&localGS, space, fn)
 		return
 	}
 	coords := floatArray(rn.r, d["Coords"])
@@ -253,7 +395,7 @@ func (rn *renderer) shadeDict(v any, gs *renderState) {
 		want = 6
 	}
 	if len(coords) < want {
-		rn.shadeSolid(gs, space, fn)
+		rn.shadeSolid(&localGS, space, fn)
 		return
 	}
 	ext := [2]bool{false, false}
@@ -268,11 +410,16 @@ func (rn *renderer) shadeDict(v any, gs *renderState) {
 		t0, t1 = dom[0], dom[1]
 	}
 	ramp := buildRamp(space, fn, t0, t1)
+	if localGS.hasTransfer {
+		for i := range ramp {
+			ramp[i] = localGS.applyTransferRGB(ramp[i])
+		}
+	}
 	if kind == 3 {
-		rn.shadeRadial(gs, ramp, coords, ext)
+		rn.shadeRadial(&localGS, ramp, coords, ext)
 		return
 	}
-	rn.shadeAxial(gs, ramp, coords, ext)
+	rn.shadeAxial(&localGS, ramp, coords, ext)
 }
 
 // shadeRamp is a gradient's colours sampled once. A function call per

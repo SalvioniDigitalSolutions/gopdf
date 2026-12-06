@@ -362,3 +362,63 @@ func FuzzJPX(f *testing.F) {
 		}
 	})
 }
+
+// FuzzParseType1 throws arbitrary bytes at the Type 1 font program parser
+// and, when something parses, executes its charstrings. Neither the
+// PostScript header/Private scanner nor the charstring interpreter may
+// panic or run indefinitely.
+func FuzzParseType1(f *testing.F) {
+	f.Add([]byte{})
+	f.Add([]byte("%!PS-AdobeFont-1.0\ncurrentfile eexec\n"))
+	hdr, bin, trl, pfa, pfb := buildSyntheticType1(4, true)
+	f.Add(append(append(append([]byte(nil), hdr...), bin...), trl...))
+	f.Add(pfa)
+	f.Add(pfb)
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 1<<20 {
+			return
+		}
+		t1, err := parseType1Outlines(data, 0, 0)
+		if err != nil || t1 == nil {
+			return
+		}
+		n := t1.numGlyphs()
+		if n > 2000 {
+			n = 2000
+		}
+		for gid := 0; gid < n; gid++ {
+			t1.outline(uint16(gid))
+		}
+	})
+}
+
+// FuzzParseICC throws arbitrary bytes at the ICC v2/v4 profile parser and
+// evaluates a handful of sample device colours when a profile parses.
+func FuzzParseICC(f *testing.F) {
+	f.Add([]byte{})
+	f.Add(buildSyntheticSRGBICC(false))
+	f.Add(makeICCProfile(2, "GRAY", "XYZ ", map[string][]byte{"kTRC": makeICCCurvGamma(2.2)}))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 2<<20 {
+			return
+		}
+		p, err := parseICCProfile(data)
+		if err != nil || p == nil {
+			return
+		}
+		sample := []float64{0, 0.25, 0.5, 0.75, 1.0}
+		for _, v := range [][]float64{
+			{0, 0, 0, 0},
+			{1, 1, 1, 1},
+			{0.2, 0.5, 0.8, 0.1},
+			sample[:p.channels],
+		} {
+			rgb := p.toRGB(v)
+			for i := 0; i < 3; i++ {
+				if rgb[i] < 0 || rgb[i] > 1 {
+					t.Fatalf("ICC toRGB(%v) out of [0,1]: %v", v, rgb)
+				}
+			}
+		}
+	})
+}

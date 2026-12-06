@@ -11,6 +11,8 @@ import (
 	_ "image/gif"  // register formats for AddImageReader
 	_ "image/jpeg" //
 	_ "image/png"  //
+
+	"github.com/SalvioniDigitalSolutions/gopdf/internal/ccitt"
 )
 
 // Image is an image registered with a Document, ready to be placed on any
@@ -29,13 +31,29 @@ func (img *Image) Height() int { return img.height }
 
 // imageData is the document-internal representation of an embedded image.
 type imageData struct {
-	width      int
-	height     int
-	colorSpace string // DeviceRGB, DeviceGray or DeviceCMYK
-	dct        bool   // data is raw JPEG (DCTDecode)
-	invert     bool   // Adobe CMYK JPEG: samples are stored inverted
-	data       []byte // JPEG file bytes, or raw samples row by row
-	smask      []byte // optional 8-bit alpha samples
+	width           int
+	height          int
+	colorSpace      string // DeviceRGB, DeviceGray or DeviceCMYK
+	bitsPerComp     int    // 0 or 8 for 8-bit samples; 1 for 1-bit CCITT Group 4
+	dct             bool   // data is raw JPEG (DCTDecode)
+	ccitt           bool   // data is raw CCITT Group 4 (CCITTFaxDecode, /K -1)
+	ccittBlackIs1   bool   // /BlackIs1 flag in /DecodeParms for CCITTFaxDecode
+	invert          bool   // Adobe CMYK JPEG: samples are stored inverted
+	data            []byte // JPEG/CCITT bytes, or raw samples row by row (nil when spooled)
+	smask           []byte // optional 8-bit alpha samples (nil when spooled)
+	hasSMask        bool   // true when an alpha soft mask exists (in memory or spooled)
+	spoolOff        int64
+	spoolLen        int64
+	spoolCompressed bool // true when spooled bytes are already zlib-compressed (FlateDecode)
+	smaskOff        int64
+	smaskLen        int64
+	smaskCompressed bool
+}
+
+// hasSoftMask reports whether this image carries an alpha soft mask, either
+// still in memory or spooled to disk.
+func (img *imageData) hasSoftMask() bool {
+	return img.hasSMask || img.smask != nil || img.smaskLen > 0
 }
 
 // AddImageFile registers an image file (JPEG, PNG or GIF) with the
@@ -170,8 +188,164 @@ func (d *Document) AddImage(m image.Image) (*Image, error) {
 	}
 	if !opaque {
 		data.smask = alpha
+		data.hasSMask = true
 	}
 	return d.addImageData(data), nil
+}
+
+// isBitonalImage reports whether img is effectively a 1-bit black-and-white
+// scan: at least 98.5% of pixels must be near-gray (max(R,G,B)-min(R,G,B)<=8)
+// and either near-black (lum<=40) or near-white (lum>=215).
+func isBitonalImage(img *image.NRGBA) bool {
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	var bitonal int64
+	total := int64(w) * int64(h)
+	for y := 0; y < h; y++ {
+		row := img.Pix[y*img.Stride : y*img.Stride+w*4]
+		for x := 0; x < len(row); x += 4 {
+			r, g, bl := row[x], row[x+1], row[x+2]
+			maxC, minC := r, r
+			if g > maxC {
+				maxC = g
+			}
+			if bl > maxC {
+				maxC = bl
+			}
+			if g < minC {
+				minC = g
+			}
+			if bl < minC {
+				minC = bl
+			}
+			if int(maxC)-int(minC) <= 8 {
+				lum := rgbLuminance(r, g, bl)
+				if lum <= 40 || lum >= 215 {
+					bitonal++
+				}
+			}
+		}
+	}
+	return bitonal*1000 >= total*985
+}
+
+// AddImageBitonalCCITT thresholds img into a 1-bit bilevel bitmap and embeds
+// it using lossless CCITT Group 4 (ITU-T T.6 MMR) compression. Pixels with
+// luminance strictly below threshold are encoded as black; pixels at or above
+// threshold are encoded as white. A zero threshold defaults to 128.
+func (d *Document) AddImageBitonalCCITT(img image.Image, threshold uint8) (*Image, error) {
+	if img == nil {
+		return nil, fmt.Errorf("gopdf: nil image")
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("gopdf: image has empty bounds")
+	}
+	if threshold == 0 {
+		threshold = 128
+	}
+
+	// ccitt.EncodeMMR expects 1 byte per pixel with 1 for black and 0 for white,
+	// writing ITU-T T.6 white runs for 0 and black runs for 1. In PDF DeviceGray
+	// 1-bpc with /BlackIs1 false, white runs decode to 1 (white) and black runs
+	// decode to 0 (black), matching the original polarity in every PDF viewer.
+	pix := make([]byte, w*h)
+	switch im := img.(type) {
+	case *image.Gray:
+		for y := 0; y < h; y++ {
+			src := im.Pix[y*im.Stride : y*im.Stride+w]
+			dst := pix[y*w : (y+1)*w]
+			for x, v := range src {
+				if v < threshold {
+					dst[x] = 1
+				}
+			}
+		}
+	case *image.NRGBA:
+		for y := 0; y < h; y++ {
+			src := im.Pix[y*im.Stride : y*im.Stride+w*4]
+			dst := pix[y*w : (y+1)*w]
+			for x := 0; x < w; x++ {
+				o := x * 4
+				r, g, bl, a := src[o], src[o+1], src[o+2], src[o+3]
+				if a != 255 {
+					ia := uint32(255 - a)
+					r = uint8((uint32(r)*uint32(a) + 255*ia + 127) / 255)
+					g = uint8((uint32(g)*uint32(a) + 255*ia + 127) / 255)
+					bl = uint8((uint32(bl)*uint32(a) + 255*ia + 127) / 255)
+				}
+				if rgbLuminance(r, g, bl) < threshold {
+					dst[x] = 1
+				}
+			}
+		}
+	case *image.RGBA:
+		for y := 0; y < h; y++ {
+			src := im.Pix[y*im.Stride : y*im.Stride+w*4]
+			dst := pix[y*w : (y+1)*w]
+			for x := 0; x < w; x++ {
+				o := x * 4
+				r, g, bl, a := src[o], src[o+1], src[o+2], src[o+3]
+				if a != 255 {
+					// Premultiplied RGBA composited over white backdrop.
+					add := 255 - a
+					if int(r)+int(add) > 255 {
+						r = 255
+					} else {
+						r += add
+					}
+					if int(g)+int(add) > 255 {
+						g = 255
+					} else {
+						g += add
+					}
+					if int(bl)+int(add) > 255 {
+						bl = 255
+					} else {
+						bl += add
+					}
+				}
+				if rgbLuminance(r, g, bl) < threshold {
+					dst[x] = 1
+				}
+			}
+		}
+	default:
+		for y := 0; y < h; y++ {
+			dst := pix[y*w : (y+1)*w]
+			for x := 0; x < w; x++ {
+				c := color.NRGBAModel.Convert(img.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+				r, g, bl, a := c.R, c.G, c.B, c.A
+				if a != 255 {
+					ia := uint32(255 - a)
+					r = uint8((uint32(r)*uint32(a) + 255*ia + 127) / 255)
+					g = uint8((uint32(g)*uint32(a) + 255*ia + 127) / 255)
+					bl = uint8((uint32(bl)*uint32(a) + 255*ia + 127) / 255)
+				}
+				if rgbLuminance(r, g, bl) < threshold {
+					dst[x] = 1
+				}
+			}
+		}
+	}
+
+	encoded := ccitt.EncodeMMR(pix, w, h, true)
+	return d.addImageData(&imageData{
+		width:         w,
+		height:        h,
+		colorSpace:    "DeviceGray",
+		bitsPerComp:   1,
+		ccitt:         true,
+		ccittBlackIs1: false,
+		data:          encoded,
+	}), nil
 }
 
 // jpegIsAdobe reports whether the JPEG stream carries an Adobe APP14
@@ -198,6 +372,52 @@ func jpegIsAdobe(raw []byte) bool {
 }
 
 func (d *Document) addImageData(data *imageData) *Image {
+	if len(data.smask) > 0 {
+		data.hasSMask = true
+	}
+	if d.mediaSpool != nil && d.mediaSpool.file != nil {
+		if len(data.data) > 0 {
+			if data.dct || data.ccitt {
+				if off, n, err := d.mediaSpool.write(data.data); err == nil {
+					data.spoolOff = off
+					data.spoolLen = n
+					data.spoolCompressed = false
+					data.data = nil
+				}
+			} else if d.Compress {
+				if off, n, err := d.mediaSpool.writeFlate(data.data); err == nil {
+					data.spoolOff = off
+					data.spoolLen = n
+					data.spoolCompressed = true
+					data.data = nil
+				}
+			} else {
+				if off, n, err := d.mediaSpool.write(data.data); err == nil {
+					data.spoolOff = off
+					data.spoolLen = n
+					data.spoolCompressed = false
+					data.data = nil
+				}
+			}
+		}
+		if len(data.smask) > 0 {
+			if d.Compress {
+				if off, n, err := d.mediaSpool.writeFlate(data.smask); err == nil {
+					data.smaskOff = off
+					data.smaskLen = n
+					data.smaskCompressed = true
+					data.smask = nil
+				}
+			} else {
+				if off, n, err := d.mediaSpool.write(data.smask); err == nil {
+					data.smaskOff = off
+					data.smaskLen = n
+					data.smaskCompressed = false
+					data.smask = nil
+				}
+			}
+		}
+	}
 	d.images = append(d.images, data)
 	return &Image{
 		index:  len(d.images) - 1,

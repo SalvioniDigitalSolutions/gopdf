@@ -93,7 +93,11 @@ func padPassword(pw []byte) []byte {
 // newStdCrypt builds a handler from a file's /Encrypt dictionary and
 // authenticates the password (user first, then owner).
 func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
-	if filter, _ := r.resolve(enc["Filter"]).(Name); filter != "Standard" {
+	switch filter, _ := r.resolve(enc["Filter"]).(Name); filter {
+	case "Standard":
+	case "Adobe.PubSec":
+		return r.newPubKeyCrypt(enc)
+	default:
 		return nil, fmt.Errorf("gopdf: unsupported security handler /%s", filter)
 	}
 	v, _ := toInt(r.resolve(enc["V"]))
@@ -506,11 +510,15 @@ type encryptSetup struct {
 	user, owner string
 	perms       Permissions
 	method      EncryptionMethod
+	recipients  []Recipient
 }
 
 // build produces the handler and the /Encrypt dictionary for a document
 // with the given first ID element.
 func (e *encryptSetup) build(id []byte) (*stdCrypt, error) {
+	if len(e.recipients) > 0 {
+		return buildPubKeyCrypt(e.recipients, e.method)
+	}
 	owner := e.owner
 	if owner == "" {
 		owner = e.user

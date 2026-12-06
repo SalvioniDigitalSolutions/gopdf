@@ -1,7 +1,10 @@
 package gopdf
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 )
 
@@ -48,7 +51,7 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 	}
 	for i, img := range d.images {
 		rs.imageNums[i] = alloc()
-		if img.smask != nil {
+		if img.hasSoftMask() {
 			rs.smaskNums[i] = alloc()
 		}
 	}
@@ -97,32 +100,76 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, img := range d.images {
 		beginObj(rs.imageNums[i])
-		extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent 8 ",
-			img.width, img.height, img.colorSpace)
-		if img.smask != nil {
+		bpc := img.bitsPerComp
+		if bpc == 0 {
+			bpc = 8
+		}
+		extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent %d ",
+			img.width, img.height, img.colorSpace, bpc)
+		if img.hasSoftMask() {
 			extra += fmt.Sprintf("/SMask %d 0 R ", rs.smaskNums[i])
 		}
 		if img.invert {
 			extra += "/Decode [1 0 1 0 1 0 1 0] "
 		}
-		if img.dct {
-			// JPEG data is embedded as-is and must not be
-			// double-compressed (but is still encrypted).
-			extra += "/Filter /DCTDecode "
+		ccittFilter := func() string {
+			blackIs1 := "false"
+			if img.ccittBlackIs1 {
+				blackIs1 = "true"
+			}
+			return fmt.Sprintf("/Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns %d /Rows %d /BlackIs1 %s >> ",
+				img.width, img.height, blackIs1)
+		}
+		if img.spoolLen > 0 {
+			if d.mediaSpool == nil || d.mediaSpool.file == nil {
+				return errors.New("gopdf: media spool closed before writing spooled image")
+			}
+			if img.dct {
+				extra += "/Filter /DCTDecode "
+			} else if img.ccitt {
+				extra += ccittFilter()
+			} else if img.spoolCompressed {
+				extra += "/Filter /FlateDecode "
+			}
+			if err := writeSpooledStream(ow, extra, d.mediaSpool.file, img.spoolOff, img.spoolLen); err != nil {
+				return err
+			}
+		} else if img.dct || img.ccitt {
+			// JPEG and CCITT Group 4 streams are pre-encoded and must not be
+			// double-compressed (but are still encrypted when encryption is enabled).
+			if img.dct {
+				extra += "/Filter /DCTDecode "
+			} else {
+				extra += ccittFilter()
+			}
 			data := ow.encryptBytes(img.data, ow.stmMethod())
+			ow.wroteStream = true
 			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
 			ow.Write(data)
 			ow.str("\nendstream\n")
+			if ow.err != nil {
+				return ow.err
+			}
 		} else if err := ow.writeStream(extra, img.data, d.Compress); err != nil {
 			return err
 		}
 		endObj()
 
-		if img.smask != nil {
+		if img.hasSoftMask() {
 			beginObj(rs.smaskNums[i])
 			extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 ",
 				img.width, img.height)
-			if err := ow.writeStream(extra, img.smask, d.Compress); err != nil {
+			if img.smaskLen > 0 {
+				if d.mediaSpool == nil || d.mediaSpool.file == nil {
+					return errors.New("gopdf: media spool closed before writing spooled image soft mask")
+				}
+				if img.smaskCompressed {
+					extra += "/Filter /FlateDecode "
+				}
+				if err := writeSpooledStream(ow, extra, d.mediaSpool.file, img.smaskOff, img.smaskLen); err != nil {
+					return err
+				}
+			} else if err := ow.writeStream(extra, img.smask, d.Compress); err != nil {
 				return err
 			}
 			endObj()
@@ -165,6 +212,37 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		endObj()
 	}
 	return nil
+}
+
+// writeSpooledStream emits a pre-encoded stream object read from the media
+// spool file at [off, off+length). For unencrypted documents, bytes are
+// streamed directly through io.Copy with zero per-image full-slice allocation.
+// For encrypted documents, only this single stream's slice is read, encrypted,
+// written, and immediately released for GC.
+func writeSpooledStream(ow *offsetWriter, extra string, f *os.File, off, length int64) error {
+	ow.wroteStream = true
+	sr := io.NewSectionReader(f, off, length)
+	if ow.crypt == nil {
+		ow.printf("<< %s/Length %d >>\nstream\n", extra, length)
+		n, err := io.Copy(ow, sr)
+		if err != nil {
+			return err
+		}
+		if n != length {
+			return io.ErrUnexpectedEOF
+		}
+		ow.str("\nendstream\n")
+		return ow.err
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(sr, buf); err != nil {
+		return err
+	}
+	enc := ow.encryptBytes(buf, ow.stmMethod())
+	ow.printf("<< %s/Length %d >>\nstream\n", extra, len(enc))
+	ow.Write(enc)
+	ow.str("\nendstream\n")
+	return ow.err
 }
 
 // entries renders the resource dictionary entries for one category, using

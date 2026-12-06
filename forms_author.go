@@ -179,6 +179,14 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 	opts FieldOptions, flags int, options []string) error {
 
 	font := opts.font()
+	if opts.Font == nil && p.doc.pdfa != "" {
+		for _, f := range p.doc.fonts {
+			if f != nil && f.ttf != nil {
+				font = f
+				break
+			}
+		}
+	}
 	fontIdx := p.doc.addFont(font)
 	size := opts.FontSize
 	if size <= 0 {
@@ -217,11 +225,32 @@ func (p *Page) AddCheckbox(name string, x, y, size float64, opts FieldOptions) e
 	if size <= 0 {
 		return fmt.Errorf("gopdf: checkbox %q has an empty rectangle", name)
 	}
-	dingbats := p.doc.addFont(ZapfDingbats)
 	value := "Off"
 	if opts.Selected {
 		value = "Yes"
 	}
+	// PDF/A forbids unembedded Standard-14 fonts such as ZapfDingbats; render
+	// a crisp self-contained vector checkmark appearance instead.
+	if p.doc.pdfa != "" {
+		field := &acroField{
+			name: name, ftype: "Btn", flags: fieldFlags(opts),
+			da:      fmt.Sprintf("0 Tf %s rg", opts.Color.components()),
+			value:   value,
+			tooltip: opts.Tooltip,
+		}
+		off, on := vectorCheckboxAppearances(size, opts)
+		field.widgets = []*acroWidget{{
+			page:    p,
+			rect:    p.pdfRect(x, y, size, size),
+			states:  map[string][]byte{"Off": off, "Yes": on},
+			order:   []string{"Off", "Yes"},
+			onState: "Yes",
+			current: value,
+			apNums:  map[string]int{},
+		}}
+		return p.doc.addField(field)
+	}
+	dingbats := p.doc.addFont(ZapfDingbats)
 	field := &acroField{
 		name: name, ftype: "Btn", flags: fieldFlags(opts),
 		da:      fmt.Sprintf("/F%d 0 Tf %s rg", dingbats+1, opts.Color.components()),
@@ -353,6 +382,29 @@ func checkboxAppearances(size float64, dingbats int, opts FieldOptions) (off, on
 	fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n(4) Tj\nET\nQ",
 		dingbats+1, fl(mark), opts.Color.components(),
 		fl(size*0.15), fl(size*0.2))
+	on = []byte(b.String())
+	return off, on
+}
+
+func vectorCheckboxAppearances(size float64, opts FieldOptions) (off, on []byte) {
+	var b strings.Builder
+	b.WriteString("q\n")
+	fieldFrame(&b, size, size, opts)
+	b.WriteString("Q")
+	off = []byte(b.String())
+
+	b.Reset()
+	b.WriteString("q\n")
+	fieldFrame(&b, size, size, opts)
+	sw := size * 0.14
+	if sw < 1.0 {
+		sw = 1.0
+	}
+	fmt.Fprintf(&b, "%s RG %s w 1 J 1 j %s %s m %s %s l %s %s l S\nQ",
+		opts.Color.components(), fl(sw),
+		fl(size*0.20), fl(size*0.48),
+		fl(size*0.42), fl(size*0.24),
+		fl(size*0.80), fl(size*0.76))
 	on = []byte(b.String())
 	return off, on
 }

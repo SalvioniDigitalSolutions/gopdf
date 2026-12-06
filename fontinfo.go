@@ -14,6 +14,10 @@ type fontInfo struct {
 	name    Name // resource name in the page's /Font dictionary
 
 	cid      bool
+	vertical bool                  // WMode == 1 (vertical writing, §9.7.4.3)
+	dw2      [2]float64            // [vy, w1y], defaults to [880, -1000]
+	w2       map[uint32][3]float64 // CID -> [w1y, vx, vy]
+	cmap     *cmapSpec
 	encode   map[rune][]byte // text -> character code(s)
 	widths   map[uint32]float64
 	defWidth float64
@@ -433,6 +437,11 @@ func (fi *fontInfo) loadStandardWidths(r *Reader, dict Dict) {
 
 func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 	fi.defWidth = 1000
+	fi.dw2 = [2]float64{880, -1000}
+	fi.cmap = loadEncodingCMap(r, dict["Encoding"])
+	if fi.cmap != nil && fi.cmap.vertical {
+		fi.vertical = true
+	}
 	descendants, ok := r.resolve(dict["DescendantFonts"]).(Array)
 	if !ok || len(descendants) == 0 {
 		return
@@ -444,43 +453,103 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 	if dw, ok := toFloat(r.resolve(desc["DW"])); ok {
 		fi.defWidth = dw
 	}
-	w, ok := r.resolve(desc["W"]).(Array)
-	if !ok {
-		return
-	}
-	// /W is a sequence of either "c [w1 w2 ...]" or "cFirst cLast w".
-	for i := 0; i < len(w); {
-		start, ok := toInt(r.resolve(w[i]))
-		if !ok || i+1 >= len(w) {
-			return
+	if dw2, ok := r.resolve(desc["DW2"]).(Array); ok && len(dw2) >= 2 {
+		if vy, ok1 := toFloat(r.resolve(dw2[0])); ok1 {
+			if w1y, ok2 := toFloat(r.resolve(dw2[1])); ok2 {
+				fi.dw2 = [2]float64{vy, w1y}
+			}
 		}
-		switch next := r.resolve(w[i+1]).(type) {
-		case Array:
-			for j, e := range next {
-				if width, ok := toFloat(r.resolve(e)); ok {
-					fi.widths[uint32(start+j)] = width
+	}
+	if w, ok := r.resolve(desc["W"]).(Array); ok {
+		// /W is a sequence of either "c [w1 w2 ...]" or "cFirst cLast w".
+		for i := 0; i < len(w); {
+			start, ok := toInt(r.resolve(w[i]))
+			if !ok || i+1 >= len(w) {
+				break
+			}
+			switch next := r.resolve(w[i+1]).(type) {
+			case Array:
+				for j, e := range next {
+					if width, ok := toFloat(r.resolve(e)); ok {
+						fi.widths[uint32(start+j)] = width
+					}
 				}
-			}
-			i += 2
-		default:
-			end, ok1 := toInt(next)
-			if !ok1 || i+2 >= len(w) {
-				return
-			}
-			width, ok2 := toFloat(r.resolve(w[i+2]))
-			if ok2 && end >= start && end-start <= 1<<16 {
-				for c := start; c <= end; c++ {
-					fi.widths[uint32(c)] = width
+				i += 2
+			default:
+				end, ok1 := toInt(next)
+				if !ok1 || i+2 >= len(w) {
+					i = len(w)
+					continue
 				}
+				width, ok2 := toFloat(r.resolve(w[i+2]))
+				if ok2 && end >= start && end-start <= 1<<16 {
+					for c := start; c <= end; c++ {
+						fi.widths[uint32(c)] = width
+					}
+				}
+				i += 3
 			}
-			i += 3
+		}
+	}
+	// /W2 is a sequence of either "c [w1y vx vy ...]" or "cFirst cLast w1y vx vy".
+	if w2, ok := r.resolve(desc["W2"]).(Array); ok {
+		fi.w2 = make(map[uint32][3]float64)
+		for i := 0; i < len(w2); {
+			start, ok := toInt(r.resolve(w2[i]))
+			if !ok || i+1 >= len(w2) {
+				break
+			}
+			switch next := r.resolve(w2[i+1]).(type) {
+			case Array:
+				for j := 0; j+2 < len(next); j += 3 {
+					w1y, ok1 := toFloat(r.resolve(next[j]))
+					vx, ok2 := toFloat(r.resolve(next[j+1]))
+					vy, ok3 := toFloat(r.resolve(next[j+2]))
+					if ok1 && ok2 && ok3 {
+						fi.w2[uint32(start+j/3)] = [3]float64{w1y, vx, vy}
+					}
+				}
+				i += 2
+			default:
+				end, ok1 := toInt(next)
+				if !ok1 || i+4 >= len(w2) {
+					i = len(w2)
+					continue
+				}
+				w1y, ok2 := toFloat(r.resolve(w2[i+2]))
+				vx, ok3 := toFloat(r.resolve(w2[i+3]))
+				vy, ok4 := toFloat(r.resolve(w2[i+4]))
+				if ok2 && ok3 && ok4 && end >= start && end-start <= 1<<16 {
+					for c := start; c <= end; c++ {
+						fi.w2[uint32(c)] = [3]float64{w1y, vx, vy}
+					}
+				}
+				i += 5
+			}
 		}
 	}
 }
 
+// verticalMetrics returns (w1y, vx, vy) in 1/1000 em for a character code
+// in vertical writing mode (ISO 32000-1 §9.7.4.3).
+func (fi *fontInfo) verticalMetrics(code uint32) (w1y, vx, vy float64) {
+	cid := code
+	if fi.cmap != nil {
+		cid = fi.cmap.mapCID(code)
+	}
+	if m, ok := fi.w2[cid]; ok {
+		return m[0], m[1], m[2]
+	}
+	return fi.dw2[1], fi.codeWidth(cid) / 2, fi.dw2[0]
+}
+
 // codeWidth returns the advance width of one character code, in 1/1000 em.
 func (fi *fontInfo) codeWidth(code uint32) float64 {
-	if w, ok := fi.widths[code]; ok {
+	cid := code
+	if fi.cmap != nil {
+		cid = fi.cmap.mapCID(code)
+	}
+	if w, ok := fi.widths[cid]; ok {
 		return w
 	}
 	return fi.defWidth
@@ -488,6 +557,18 @@ func (fi *fontInfo) codeWidth(code uint32) float64 {
 
 // codes splits an encoded string into its character codes.
 func (fi *fontInfo) codes(s []byte) []uint32 {
+	if fi.cid && fi.cmap != nil && (fi.cmap.varLen || len(fi.cmap.codeRanges) > 0) {
+		var out []uint32
+		for i := 0; i < len(s); {
+			c, n := fi.cmap.nextCode(s, i)
+			if n <= 0 {
+				break
+			}
+			out = append(out, c)
+			i += n
+		}
+		return out
+	}
 	step := 1
 	if fi.cid {
 		step = 2

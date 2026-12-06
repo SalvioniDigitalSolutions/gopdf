@@ -532,3 +532,9 @@ by area, by image, or by regular expression against a whole page.
 Reach for **`Pseudonymize`** when the document has to stay readable and
 consistent: research data, a case file where the same person recurs, or
 anywhere a `[REDACTED]` marker reads better than a gap.
+
+Reach for **`KeepOnly`** when a document must carry *only* known visual
+content and cleaned metadata — rebuilding the catalog, pages, content
+streams, resources and images from an allowlist while stripping scripts,
+attachments, forms, hidden layers, private keys, and image metadata
+(EXIF/XMP/IPTC), failing closed if any reachable object was not rebuilt.

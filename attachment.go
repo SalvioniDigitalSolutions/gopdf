@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -31,6 +32,9 @@ type Attachment struct {
 	Description string
 	// MIMEType is the /Subtype the file specification declares.
 	MIMEType string
+	// AFRelationship is the PDF/A-3 /AFRelationship value (e.g. "Data",
+	// "Alternative", "Source", "Supplement"), when declared on the file spec.
+	AFRelationship string
 	// Size is the declared length in bytes, which is not always the
 	// actual length: Data is the authority.
 	Size int
@@ -135,6 +139,9 @@ func (r *Reader) attachment(v any, page int) (Attachment, bool) {
 	if s, ok := r.resolve(spec["Desc"]).(String); ok {
 		a.Description = decodeTextString(s)
 	}
+	if rel, ok := r.resolve(spec["AFRelationship"]).(Name); ok {
+		a.AFRelationship = string(rel)
+	}
 	if s, ok := r.resolve(stm.dict["Subtype"]).(Name); ok {
 		a.MIMEType = unescapeName(string(s))
 	}
@@ -214,9 +221,11 @@ func (r *Reader) nameTree(v any, depth int) []nameTreeEntry {
 // pendingAttachment is a file waiting to be written into a document
 // being built.
 type pendingAttachment struct {
-	name        string
-	description string
-	data        []byte
+	name           string
+	description    string
+	mimeType       string
+	afRelationship string
+	data           []byte
 }
 
 // Attach adds a file to a document being built. The name is what a
@@ -237,44 +246,101 @@ func (d *Document) AttachWithDescription(name, description string, data []byte) 
 	return nil
 }
 
+// AttachAssociatedFile embeds a PDF/A-3 associated file (ISO 19005-3 /AF) in
+// the document being built, recording its MIME type (/Subtype on the
+// /EmbeddedFile stream) and relationship (/AFRelationship on the /Filespec,
+// e.g. "Data", "Alternative", "Source", "Supplement", or "Unspecified").
+func (d *Document) AttachAssociatedFile(name, description, mimeType, relationship string, data []byte) error {
+	if name == "" {
+		return errors.New("gopdf: an attachment needs a name")
+	}
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	relationship = strings.TrimSpace(relationship)
+	if relationship == "" {
+		relationship = "Unspecified"
+	}
+	d.attachments = append(d.attachments, pendingAttachment{
+		name:           name,
+		description:    description,
+		mimeType:       mimeType,
+		afRelationship: relationship,
+		data:           append([]byte(nil), data...),
+	})
+	return nil
+}
+
 // buildAttachments turns the pending files into objects and returns the
 // name tree that lists them, or nil if there are none.
+func (d *Document) buildAttachments() any {
+	tree, _ := d.buildAttachmentsWithAF()
+	return tree
+}
+
+// buildAttachmentsWithAF turns the pending files into objects and returns
+// both the EmbeddedFiles name tree and the /AF array of associated file
+// specification references (nil when none declare an /AFRelationship).
 //
 // It runs before object numbers are handed out, since everything it adds
 // goes into the same pool the rest of the document's copied objects use.
-func (d *Document) buildAttachments() any {
+func (d *Document) buildAttachmentsWithAF() (tree any, af Array) {
 	if len(d.attachments) == 0 {
-		return nil
+		return nil, nil
 	}
 	files := append([]pendingAttachment(nil), d.attachments...)
 	sort.SliceStable(files, func(i, j int) bool { return files[i].name < files[j].name })
 
+	modTime := d.CreationDate
+	if modTime.IsZero() {
+		modTime = time.Now().UTC()
+	}
+	modDateStr := String(strings.Trim(pdfDate(modTime), "()"))
+
 	flat := make(Array, 0, len(files)*2)
 	for _, f := range files {
+		params := Dict{"Size": int64(len(f.data))}
+		streamDict := Dict{
+			"Type":   Name("EmbeddedFile"),
+			"Params": params,
+		}
+		if f.mimeType != "" {
+			// writeName encodes "/" as "#2F" per ISO 32000-1 §7.3.5.
+			streamDict["Subtype"] = Name(f.mimeType)
+			params["ModDate"] = modDateStr
+		}
 		stream := rawRef(len(d.raw))
 		d.raw = append(d.raw, &rawStream{
-			dict: Dict{
-				"Type":   Name("EmbeddedFile"),
-				"Params": Dict{"Size": int64(len(f.data))},
-			},
+			dict: streamDict,
 			data: f.data,
 		})
+		ef := Dict{"F": stream}
+		if f.afRelationship != "" {
+			ef["UF"] = stream
+		}
 		spec := Dict{
 			"Type": Name("Filespec"),
 			"F":    String(textStringBytes(f.name)),
 			"UF":   String(textStringBytes(f.name)),
-			"EF":   Dict{"F": stream},
+			"EF":   ef,
 		}
 		if f.description != "" {
 			spec["Desc"] = String(textStringBytes(f.description))
 		}
+		if f.afRelationship != "" {
+			spec["AFRelationship"] = Name(f.afRelationship)
+		}
 		specRef := rawRef(len(d.raw))
 		d.raw = append(d.raw, spec)
 		flat = append(flat, String(textStringBytes(f.name)), specRef)
+		if f.afRelationship != "" {
+			af = append(af, specRef)
+		}
 	}
-	tree := rawRef(len(d.raw))
+	treeRef := rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{"Names": flat})
-	return tree
+	return treeRef, af
 }
 
 // Attach adds a file to an existing document, appended incrementally.

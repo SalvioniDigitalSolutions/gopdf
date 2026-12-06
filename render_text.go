@@ -19,6 +19,7 @@ import "math"
 type glyphState struct {
 	tm, tlm    matrix // the text matrix and the line matrix
 	font       *glyphFont
+	type3      *type3Font
 	fontDict   Dict
 	size       float64
 	charSp     float64
@@ -28,7 +29,16 @@ type glyphState struct {
 	rise       float64
 	mode       int
 	singleByte bool // a simple font takes one byte per code
+	vertical   bool // WMode == 1 (vertical writing, §9.7.4.3)
 	widths     *fontInfo
+}
+
+// type3Font holds the glyph procedures and geometry of a Type 3 font.
+type type3Font struct {
+	fontMatrix matrix
+	charProcs  Dict
+	resources  any
+	names      [256]string
 }
 
 func newGlyphState() glyphState {
@@ -46,6 +56,7 @@ type textRenderer struct {
 	// codes being drawn, an advance of zero for each, and a whole run of
 	// glyphs painted one on top of another as a single blot.
 	fonts map[any]*glyphFont
+	type3 map[any]*type3Font
 	// clip accumulates the glyphs of modes 4 to 7, which do not take
 	// effect until the text object ends.
 	clip    *rasterPath
@@ -70,7 +81,7 @@ func fontKey(fonts Dict, name Name) any {
 }
 
 // showText draws one string and advances the text matrix.
-func (rn *renderer) showText(s []byte, gs *renderState, ts *glyphState, res Dict) {
+func (rn *renderer) showText(s []byte, gs *renderState, ts *glyphState, res Dict, depth int) {
 	if ts.size == 0 && ts.mode != 7 {
 		// A zero size still advances nothing and draws nothing.
 		return
@@ -87,15 +98,29 @@ func (rn *renderer) showText(s []byte, gs *renderState, ts *glyphState, res Dict
 		quiet = true
 	}
 	for _, code := range textCodes(s, ts) {
-		w := ts.advance(code.code)
 		if !quiet {
-			if ts.font == nil {
+			switch {
+			case ts.type3 != nil:
+				rn.drawType3Glyph(code.code, gs, ts, res, depth)
+			case ts.font == nil:
 				rn.text.missing++
 				rn.noteClipMode(ts)
-			} else {
+			default:
 				rn.drawGlyph(code.code, gs, ts, res)
 			}
 		}
+		if ts.vertical {
+			// Vertical writing mode (ISO 32000-1 §9.4.4): advance along y by
+			// w1y (usually negative, moving downward) plus character spacing.
+			w1y, _, _ := ts.verticalMetrics(code.code)
+			ty := w1y/1000*ts.size + ts.charSp
+			if code.isSpace {
+				ty += ts.wordSp
+			}
+			ts.tm = matrix{1, 0, 0, 1, 0, ty}.mul(ts.tm)
+			continue
+		}
+		w := ts.advance(code.code)
 		// The advance is in text space: the glyph's width scaled by the
 		// size, plus the spacing that applies between characters, all
 		// stretched horizontally by /Tz.
@@ -113,14 +138,27 @@ type textCode struct {
 	isSpace bool
 }
 
-// textCodes splits a string into character codes. A composite font takes
-// two bytes at a time; a simple one takes a byte, and only a simple
-// font's single byte 32 counts as the word space the /Tw applies to.
+// textCodes splits a string into character codes. A composite font uses its
+// encoding CMap's code lengths (fixed 2-byte for Identity/UTF-16 or variable
+// 1/2-byte for Shift-JIS/GBK/Big5/EUC); a simple one takes a byte, and only
+// a simple font's single byte 32 counts as the word space /Tw applies to.
 func textCodes(s []byte, ts *glyphState) []textCode {
 	if ts.singleByte {
 		out := make([]textCode, 0, len(s))
 		for _, b := range s {
 			out = append(out, textCode{code: uint32(b), isSpace: b == 32})
+		}
+		return out
+	}
+	if ts.widths != nil && ts.widths.cmap != nil && (ts.widths.cmap.varLen || len(ts.widths.cmap.codeRanges) > 0) {
+		var out []textCode
+		for i := 0; i < len(s); {
+			c, n := ts.widths.cmap.nextCode(s, i)
+			if n <= 0 {
+				break
+			}
+			out = append(out, textCode{code: c, isSpace: n == 1 && c == 32})
+			i += n
 		}
 		return out
 	}
@@ -132,6 +170,13 @@ func textCodes(s []byte, ts *glyphState) []textCode {
 		out = append(out, textCode{code: uint32(s[len(s)-1])})
 	}
 	return out
+}
+
+func (ts *glyphState) verticalMetrics(code uint32) (w1y, vx, vy float64) {
+	if ts.widths != nil {
+		return ts.widths.verticalMetrics(code)
+	}
+	return -1000, 500, 880
 }
 
 // effectiveSize is the size a glyph is drawn at on the page: the size
@@ -165,9 +210,15 @@ func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res 
 		// An empty glyph — a space, most often — is not a failure.
 		return
 	}
-	// Font units to device: the font's own scale, then the text state's
-	// size, horizontal scale and rise, then the text matrix and the CTM.
-	m := ts.font.unitScale.
+	// Font units to device: the font's own scale, then vertical origin shift
+	// (when WMode == 1), then the text state's size, horizontal scale and rise,
+	// then the text matrix and the CTM.
+	m := ts.font.unitScale
+	if ts.vertical {
+		_, vx, vy := ts.verticalMetrics(code)
+		m = m.mul(matrix{1, 0, 0, 1, -vx / 1000, -vy / 1000})
+	}
+	m = m.
 		mul(matrix{ts.size * ts.hScale, 0, 0, ts.size, 0, ts.rise}).
 		mul(ts.tm).
 		mul(gs.ctm)
@@ -239,10 +290,102 @@ func (rn *renderer) endTextObject(gs *renderState) {
 	rn.text.clip, rn.text.clipAny = nil, false
 }
 
+// drawType3Glyph runs a Type 3 font's glyph procedure at the current pen
+// position. Each glyph is a miniature PDF content stream scaled by
+// /FontMatrix; paths and images inside it represent text, so they are
+// painted whenever IncludeText is set.
+func (rn *renderer) drawType3Glyph(code uint32, gs *renderState, ts *glyphState, res Dict, depth int) {
+	t3 := ts.type3
+	if code >= 256 || t3.charProcs == nil {
+		rn.text.missing++
+		return
+	}
+	name := t3.names[code]
+	if name == "" {
+		if code == 32 {
+			return
+		}
+		rn.text.missing++
+		return
+	}
+	stm, ok := rn.r.resolve(t3.charProcs[Name(name)]).(*rawStream)
+	if !ok {
+		if code == 32 || name == "space" || name == ".notdef" {
+			return
+		}
+		rn.text.missing++
+		return
+	}
+	data, err := rn.r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		rn.text.missing++
+		return
+	}
+	if len(data) == 0 {
+		return
+	}
+	rn.text.drawn++
+	if !rn.opts.IncludeText || ts.mode == 3 || ts.mode == 7 {
+		return
+	}
+	m := t3.fontMatrix.
+		mul(matrix{ts.size * ts.hScale, 0, 0, ts.size, 0, ts.rise}).
+		mul(ts.tm).
+		mul(gs.ctm)
+	glyphRes := t3.resources
+	if glyphRes == nil {
+		glyphRes = res
+	}
+	prevOpts := rn.opts
+	prevType3 := rn.inType3
+	prevIgnore := rn.ignoreColor
+	prevClip := rn.text.clip
+	prevClipAny := rn.text.clipAny
+
+	rn.opts.IncludeVector = true
+	rn.opts.IncludeRasterImages = true
+	rn.inType3 = true
+	rn.ignoreColor = false
+	rn.text.clip = nil
+	rn.text.clipAny = false
+
+	rn.run(data, glyphRes, m, *gs, depth+1)
+
+	rn.opts = prevOpts
+	rn.inType3 = prevType3
+	rn.ignoreColor = prevIgnore
+	rn.text.clip = prevClip
+	rn.text.clipAny = prevClipAny
+}
+
+// loadType3Font reads the /FontMatrix, /CharProcs, /Encoding and /Resources
+// of a Type 3 font dictionary.
+func (rn *renderer) loadType3Font(key any, dict Dict) *type3Font {
+	if rn.text.type3 == nil {
+		rn.text.type3 = make(map[any]*type3Font)
+	}
+	if f, seen := rn.text.type3[key]; seen {
+		return f
+	}
+	fm := matrix{0.001, 0, 0, 0.001, 0, 0}
+	if arr := floatArray(rn.r, dict["FontMatrix"]); len(arr) == 6 {
+		fm = matrix{arr[0], arr[1], arr[2], arr[3], arr[4], arr[5]}
+	}
+	procs, _ := rn.r.resolve(dict["CharProcs"]).(Dict)
+	f := &type3Font{
+		fontMatrix: fm,
+		charProcs:  procs,
+		resources:  dict["Resources"],
+		names:      resolveEncodingGlyphNames(rn.r, dict["Encoding"], nil),
+	}
+	rn.text.type3[key] = f
+	return f
+}
+
 // setFont looks a font up in the resources and prepares to draw it.
 func (rn *renderer) setFont(res Dict, name Name, size float64, ts *glyphState) {
 	ts.size = size
-	ts.font, ts.fontDict, ts.widths, ts.singleByte = nil, nil, nil, true
+	ts.font, ts.type3, ts.fontDict, ts.widths, ts.singleByte, ts.vertical = nil, nil, nil, nil, true, false
 
 	fonts, ok := rn.r.resolve(res["Font"]).(Dict)
 	if !ok {
@@ -254,8 +397,17 @@ func (rn *renderer) setFont(res Dict, name Name, size float64, ts *glyphState) {
 	}
 	key := fontKey(fonts, name)
 	ts.fontDict = dict
-	ts.singleByte = rn.r.resolve(dict["Subtype"]) != Name("Type0")
+	subtype := rn.r.resolve(dict["Subtype"])
+	ts.singleByte = subtype != Name("Type0")
 	ts.widths = rn.fontInfoFor(key, name, dict)
+	if ts.widths != nil {
+		ts.vertical = ts.widths.vertical
+	}
+
+	if subtype == Name("Type3") {
+		ts.type3 = rn.loadType3Font(key, dict)
+		return
+	}
 
 	if rn.text.fonts == nil {
 		rn.text.fonts = make(map[any]*glyphFont)
@@ -301,14 +453,19 @@ func (ts *glyphState) nextLine() {
 // showAdjusted draws a TJ array: strings with kerning numbers between
 // them, each number moving the pen back by that many thousandths of the
 // size before the next string.
-func (rn *renderer) showAdjusted(arr Array, gs *renderState, ts *glyphState, res Dict) {
+func (rn *renderer) showAdjusted(arr Array, gs *renderState, ts *glyphState, res Dict, depth int) {
 	for _, e := range arr {
 		switch v := e.(type) {
 		case String:
-			rn.showText([]byte(v), gs, ts, res)
+			rn.showText([]byte(v), gs, ts, res, depth)
 		default:
 			adj, ok := toFloat(v)
 			if !ok {
+				continue
+			}
+			if ts.vertical {
+				dy := -adj / 1000 * ts.size
+				ts.tm = matrix{1, 0, 0, 1, 0, dy}.mul(ts.tm)
 				continue
 			}
 			d := -adj / 1000 * ts.size * ts.hScale

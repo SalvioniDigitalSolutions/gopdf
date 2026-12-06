@@ -102,6 +102,24 @@ func (j *jpxImage) own(at8 func(c, i int) uint8) image.Image {
 	if j.alpha >= 0 && j.alpha < len(j.planes) && colours > 1 {
 		colours--
 	}
+	if len(j.icc) > 0 {
+		if prof, err := parseICCProfile(j.icc); err == nil && prof.channels <= colours {
+			comp := make([]float64, prof.channels)
+			for i := 0; i < w*h; i++ {
+				for c := 0; c < prof.channels; c++ {
+					comp[c] = float64(at8(c, i)) / 255.0
+				}
+				rgb := prof.toRGB(comp)
+				out.SetNRGBA(i%w, i/w, color.NRGBA{
+					clampByte(rgb[0] * 255),
+					clampByte(rgb[1] * 255),
+					clampByte(rgb[2] * 255),
+					255,
+				})
+			}
+			return out
+		}
+	}
 	for i := 0; i < w*h; i++ {
 		var px color.NRGBA
 		switch {

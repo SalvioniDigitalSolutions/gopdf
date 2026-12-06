@@ -17,6 +17,10 @@
 package gopdf
 
 import (
+	"bufio"
+	"compress/zlib"
+	"errors"
+	"io"
 	"os"
 	"time"
 )
@@ -117,6 +121,11 @@ type Document struct {
 	// pdfa is the archival conformance level asked for, if any.
 	pdfa PDFAConformance
 
+	// pdfua enables PDF/UA-1 (ISO 14289-1) accessibility metadata on output.
+	pdfua bool
+	// pdfua2 enables PDF/UA-2 (ISO 14289-2, PDF 2.0) accessibility metadata on output.
+	pdfua2 bool
+
 	// wantXMP asks for a metadata packet describing the document.
 	wantXMP bool
 
@@ -141,6 +150,105 @@ type Document struct {
 	// fontNums holds the font object numbers during serialization, so
 	// authored appearance streams can reference them.
 	fontNums []int
+
+	// Tagged PDF structure tree state (ISO 32000-1 §14.7).
+	docLang     string
+	structElems []docStructElem
+
+	// mediaSpool stores encoded image streams on disk when EnableMediaSpool
+	// has been called, keeping image RAM O(1) across large documents.
+	mediaSpool *mediaSpooler
+}
+
+// mediaSpooler holds a temporary disk file that stores encoded image and soft
+// mask streams so multi-thousand-page documents do not retain all image bytes
+// in RAM simultaneously.
+type mediaSpooler struct {
+	file   *os.File
+	path   string
+	offset int64
+}
+
+// write appends data to the spool file at the current offset and returns its
+// byte offset and length. If writing fails, offset is left unchanged so callers
+// can safely fall back to keeping the image in memory.
+func (s *mediaSpooler) write(data []byte) (off, length int64, err error) {
+	if s == nil || s.file == nil {
+		return 0, 0, errors.New("gopdf: media spool is closed")
+	}
+	if len(data) == 0 {
+		return s.offset, 0, nil
+	}
+	off = s.offset
+	n, err := s.file.WriteAt(data, off)
+	if err != nil {
+		return 0, 0, err
+	}
+	if n != len(data) {
+		return 0, 0, io.ErrShortWrite
+	}
+	length = int64(n)
+	s.offset += length
+	return off, length, nil
+}
+
+type spoolAtWriter struct {
+	f   *os.File
+	pos int64
+	n   int64
+}
+
+func (w *spoolAtWriter) Write(p []byte) (int, error) {
+	n, err := w.f.WriteAt(p, w.pos)
+	w.pos += int64(n)
+	w.n += int64(n)
+	return n, err
+}
+
+// writeFlate zlib-compresses data (matching FlateDecode / offsetWriter.writeStream)
+// directly into the spool file and returns the compressed byte offset and length.
+func (s *mediaSpooler) writeFlate(data []byte) (off, length int64, err error) {
+	if s == nil || s.file == nil {
+		return 0, 0, errors.New("gopdf: media spool is closed")
+	}
+	off = s.offset
+	sw := &spoolAtWriter{f: s.file, pos: off}
+	bw := bufio.NewWriterSize(sw, 32*1024)
+	zw := zlib.NewWriter(bw)
+	if _, err := zw.Write(data); err != nil {
+		return 0, 0, err
+	}
+	if err := zw.Close(); err != nil {
+		return 0, 0, err
+	}
+	if err := bw.Flush(); err != nil {
+		return 0, 0, err
+	}
+	length = sw.n
+	s.offset += length
+	return off, length, nil
+}
+
+// docStructElem is a logical structure element belonging to a page's marked
+// content (MCID) or grouping child structure elements (e.g. Table -> TR ->
+// TH/TD, L -> LI, Sect) for Tagged PDF output (ISO 32000-1 §14.7).
+//
+// When len(children) > 0, the element is serialized as a container whose /K
+// entry is an array of child StructElem indirect references. When
+// len(children) == 0, it is serialized as a leaf bound to page and mcid and
+// registered in /StructTreeRoot /ParentTree.
+type docStructElem struct {
+	role       string // e.g. "H1", "H2", "P", "L", "LI", "Table", "TR", "TH", "TD", "Sect", "Figure"
+	page       *Page
+	mcid       int
+	actualText string
+	altText    string     // non-empty emits /Alt
+	lang       string     // non-empty emits /Lang (BCP 47, ISO 32000-1 §14.9.2)
+	bbox       [4]float64 // PDF user-space [x0 y0 x1 y1] when hasBBox is true
+	hasBBox    bool       // emits /A << /O /Layout /BBox [x0 y0 x1 y1] >>
+	colSpan    int        // > 1 emits /A << /O /Table /ColSpan N >>
+	rowSpan    int        // > 1 emits /A << /O /Table /RowSpan M >>
+	children   []docStructElem
 }
 
 // alphaState is a fill/stroke opacity pair backed by an ExtGState object.
@@ -243,7 +351,58 @@ func (d *Document) AddOutline(parent *Outline, title string, page *Page, y float
 	return o
 }
 
-// Save writes the document to a file.
+// EnableMediaSpool enables disk-backed spooling for all subsequently added
+// images (AddImage, AddImageReader, AddImageFile, AddImageBitonalCCITT) so
+// large multi-thousand-page documents keep O(1) RAM for image payloads. tempDir is passed to
+// os.CreateTemp (empty uses the default system temp directory). Calling
+// EnableMediaSpool when spooling is already enabled is a no-op.
+//
+// Callers must call Close after Save or WriteTo completes to close and remove
+// the temporary spool file.
+func (d *Document) EnableMediaSpool(tempDir string) error {
+	if d.mediaSpool != nil && d.mediaSpool.file != nil {
+		return nil
+	}
+	f, err := os.CreateTemp(tempDir, "gopdf-spool-*")
+	if err != nil {
+		return err
+	}
+	d.mediaSpool = &mediaSpooler{
+		file: f,
+		path: f.Name(),
+	}
+	return nil
+}
+
+// Close closes and removes any temporary media spool file created by
+// EnableMediaSpool. It is safe to call multiple times and is a no-op when
+// spooling was not enabled. Call Close only after all Save or WriteTo calls on
+// the document have completed.
+func (d *Document) Close() error {
+	if d.mediaSpool == nil {
+		return nil
+	}
+	s := d.mediaSpool
+	d.mediaSpool = nil
+	var firstErr error
+	if s.file != nil {
+		if err := s.file.Close(); err != nil {
+			firstErr = err
+		}
+		s.file = nil
+	}
+	if s.path != "" {
+		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+		s.path = ""
+	}
+	return firstErr
+}
+
+// Save writes the document to a file. If EnableMediaSpool was called, call
+// Close after Save (and any additional WriteTo calls) to delete the temporary
+// spool file.
 func (d *Document) Save(path string) error {
 	f, err := os.Create(path)
 	if err != nil {

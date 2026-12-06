@@ -93,6 +93,11 @@ type Page struct {
 	prelude      []byte
 	ownResources Dict
 	mediaBox     *[4]float64
+	cropBox      *Box
+	bleedBox     *Box
+	trimBox      *Box
+	artBox       *Box
+	userUnit     float64
 	resPrefix    string
 
 	// Known graphics state, used to skip operators that would not change
@@ -100,6 +105,9 @@ type Page struct {
 	// PDF q/Q semantics.
 	state gstate
 	stack []gstate
+
+	// nextMCID tracks marked-content IDs emitted on this page when tagging.
+	nextMCID int
 }
 
 // gstate tracks the graphics-state parameters this API can set. Unset

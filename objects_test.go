@@ -492,3 +492,42 @@ func TestWriteIntegerKinds(t *testing.T) {
 		t.Errorf("an integer nested two deep was not written: %v", inner)
 	}
 }
+
+func TestDecodeTextString(t *testing.T) {
+	// PDFDocEncoding (ISO 32000-1 Annex D.2): non-BOM bytes in 0x18..0x1F
+	// and 0x80..0xA0 carry specific Unicode characters, not raw Latin-1.
+	pdfDoc := String([]byte{
+		'A', 0x84, 'B', // em dash
+		0x85,       // en dash
+		0x80,       // bullet
+		0x8D, 0x8E, // curly double quotes
+		0xA0,       // Euro sign
+		0x96, 0x9C, // OE, oe
+		0x97, 0x9E, // Scaron, zcaron
+		0x18, 0x19, // breve, caron
+		0xE9, // é (Latin-1 range 0xA1..0xFF)
+	})
+	want := "A—B–•“”€ŒœŠž˘ˇé"
+	if got := decodeTextString(pdfDoc); got != want {
+		t.Errorf("PDFDocEncoding: got %q, want %q", got, want)
+	}
+
+	// PDF 2.0 UTF-8 text string (EF BB BF BOM).
+	utf8Str := String(append([]byte{0xEF, 0xBB, 0xBF}, []byte("PDF 2.0 — € 日本語")...))
+	if got := decodeTextString(utf8Str); got != "PDF 2.0 — € 日本語" {
+		t.Errorf("UTF-8 BOM: got %q", got)
+	}
+
+	// UTF-16BE (FE FF BOM) including surrogate pair (emoji).
+	for _, s := range []string{
+		"plain ASCII",
+		"Café — €100",
+		"日本語テスト",
+		"emoji \U0001F4C4 page",
+		"ctrl \x18\x1f edge",
+	} {
+		if got := decodeTextString(String(textStringBytes(s))); got != s {
+			t.Errorf("round-trip %q -> %q", s, got)
+		}
+	}
+}

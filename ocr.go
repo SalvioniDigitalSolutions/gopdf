@@ -1,6 +1,7 @@
 package gopdf
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"strings"
@@ -46,6 +47,152 @@ type OCRWord struct {
 // words are gone, so it should be safe to call more than once.
 type OCREngine interface {
 	Recognize(img image.Image) ([]OCRWord, error)
+}
+
+// OCRLayoutWord extends OCRWord with structural layout hierarchy (block,
+// paragraph, line, and word numbers) plus optional baseline and typography
+// hints when an OCR engine provides them.
+type OCRLayoutWord struct {
+	OCRWord
+	Block     int
+	Paragraph int
+	Line      int
+	WordNum   int
+	Baseline  int     // baseline Y in pixels, or 0 if not reported
+	PointSize float64 // font size hint in points, or 0 if not reported
+	Bold      bool
+	Italic    bool
+	Serif     bool
+	Monospace bool
+}
+
+// OCRPageLayout is the structured recognition result for one scanned image.
+type OCRPageLayout struct {
+	Words       []OCRLayoutWord
+	RotationDeg int     // clockwise degrees (0, 90, 180, 270) needed to upright
+	SkewDeg     float64 // fine deskew angle in degrees, if reported
+	DPI         float64 // effective DPI, if reported
+}
+
+// LayoutOCREngine is an optional extension of OCREngine that returns block,
+// paragraph, and line hierarchy alongside word boxes.
+type LayoutOCREngine interface {
+	OCREngine
+	RecognizeLayout(img image.Image) (OCRPageLayout, error)
+}
+
+// OrientationOCREngine is an optional extension of OCREngine that detects
+// coarse 90-degree page rotation (0, 90, 180, or 270 clockwise degrees to
+// make the page upright) before full text recognition.
+type OrientationOCREngine interface {
+	DetectOrientation(img image.Image) (int, error)
+}
+
+// OCRScriptInfo reports coarse page orientation and dominant writing script
+// detected before full text recognition.
+type OCRScriptInfo struct {
+	RotationDeg      int    // 0, 90, 180, or 270 clockwise correction
+	Script           string // e.g. "Latin", "Cyrillic", "Arabic", "Greek", "Han", "Japanese", "Korean", "Devanagari", "Hebrew"
+	ScriptConfidence float64
+}
+
+// ScriptOCREngine is an optional extension of OCREngine capable of detecting
+// page script/orientation and automatically selecting matching local models.
+type ScriptOCREngine interface {
+	DetectScript(img image.Image) (OCRScriptInfo, error)
+	RecognizeWithLanguages(img image.Image, langs []string) (OCRPageLayout, error)
+}
+
+// ContextOCREngine is an optional extension of OCREngine that honors
+// caller-provided context cancellation and deadlines.
+type ContextOCREngine interface {
+	RecognizeLayoutContext(ctx context.Context, img image.Image) (OCRPageLayout, error)
+}
+
+// ContextOrientationOCREngine is an optional extension of OrientationOCREngine
+// that honors caller-provided context cancellation and deadlines.
+type ContextOrientationOCREngine interface {
+	DetectOrientationContext(ctx context.Context, img image.Image) (int, error)
+}
+
+// ContextScriptOCREngine is an optional extension of ScriptOCREngine that
+// honors caller-provided context cancellation and deadlines.
+type ContextScriptOCREngine interface {
+	DetectScriptContext(ctx context.Context, img image.Image) (OCRScriptInfo, error)
+	RecognizeWithLanguagesContext(ctx context.Context, img image.Image, langs []string) (OCRPageLayout, error)
+}
+
+// recognizeLayoutContext runs OCR recognition honoring ctx when engine
+// implements ContextOCREngine, falling back to LayoutOCREngine or OCREngine.
+func recognizeLayoutContext(ctx context.Context, engine OCREngine, img image.Image) (OCRPageLayout, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return OCRPageLayout{}, err
+	}
+	if engine == nil {
+		return OCRPageLayout{}, nil
+	}
+	if ce, ok := engine.(ContextOCREngine); ok {
+		return ce.RecognizeLayoutContext(ctx, img)
+	}
+	if le, ok := engine.(LayoutOCREngine); ok {
+		return le.RecognizeLayout(img)
+	}
+	words, err := engine.Recognize(img)
+	if err != nil {
+		return OCRPageLayout{}, err
+	}
+	out := make([]OCRLayoutWord, len(words))
+	for i, w := range words {
+		out[i] = OCRLayoutWord{OCRWord: w}
+	}
+	return OCRPageLayout{Words: out}, nil
+}
+
+// detectScriptContext detects coarse orientation and writing script honoring
+// ctx when engine implements ContextScriptOCREngine, falling back to
+// ScriptOCREngine otherwise. The returned bool reports whether engine supports
+// script detection.
+func detectScriptContext(ctx context.Context, engine OCREngine, img image.Image) (OCRScriptInfo, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return OCRScriptInfo{}, false, err
+	}
+	if cs, ok := engine.(ContextScriptOCREngine); ok {
+		info, err := cs.DetectScriptContext(ctx, img)
+		return info, true, err
+	}
+	if se, ok := engine.(ScriptOCREngine); ok {
+		info, err := se.DetectScript(img)
+		return info, true, err
+	}
+	return OCRScriptInfo{}, false, nil
+}
+
+// detectOrientationContext detects coarse 90-degree page rotation honoring ctx
+// when engine implements ContextOrientationOCREngine, falling back to
+// OrientationOCREngine otherwise. The returned bool reports whether engine
+// supports orientation detection.
+func detectOrientationContext(ctx context.Context, engine OCREngine, img image.Image) (int, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if co, ok := engine.(ContextOrientationOCREngine); ok {
+		deg, err := co.DetectOrientationContext(ctx, img)
+		return deg, true, err
+	}
+	if oe, ok := engine.(OrientationOCREngine); ok {
+		deg, err := oe.DetectOrientation(img)
+		return deg, true, err
+	}
+	return 0, false, nil
 }
 
 // SetOCR supplies an engine that reads text in images, so that Text and

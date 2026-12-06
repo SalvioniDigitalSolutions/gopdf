@@ -34,7 +34,17 @@ func (rn *renderer) applySoftMask(gs *renderState, v any) {
 			return
 		}
 		luminosity := rn.r.resolve(t["S"]) != Name("Alpha")
-		mask := rn.renderMaskGroup(group, gs, luminosity)
+		var tr pdfFunction
+		if trObj, has := t["TR"]; has {
+			if n, ok := rn.r.resolve(trObj).(Name); !ok || n != "Identity" {
+				tr = loadFunction(rn.r, trObj)
+			}
+		}
+		var bc []float64
+		if luminosity {
+			bc = floatArray(rn.r, t["BC"])
+		}
+		mask := rn.renderMaskGroup(group, gs, luminosity, bc, tr)
 		if mask == nil {
 			return
 		}
@@ -46,7 +56,7 @@ func (rn *renderer) applySoftMask(gs *renderState, v any) {
 // renderMaskGroup draws the mask's form to a canvas of its own and
 // returns what it says about every pixel.
 func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
-	luminosity bool) *clipMask {
+	luminosity bool, bc []float64, tr pdfFunction) *clipMask {
 	if rn.maskDepth >= 4 {
 		return nil // a mask that masks itself is not worth chasing
 	}
@@ -54,11 +64,25 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 	if err != nil {
 		return nil
 	}
-	// A luminosity mask starts black, since anything the group does not
-	// paint contributes nothing; an alpha mask starts clear.
+	// A luminosity mask starts black (or /BC when provided), since anything
+	// the group does not paint contributes nothing; an alpha mask starts clear.
+	canvas := newCanvas(rn.w, rn.h, luminosity)
+	if luminosity && len(bc) > 0 {
+		var cs *colorSpace
+		if grp, ok := rn.r.resolve(group.dict["Group"]).(Dict); ok {
+			cs = rn.readSpace(grp["CS"], 0)
+		}
+		rgb := cs.toRGB(bc, [3]float64{0, 0, 0})
+		br := uint8(clamp01(rgb[0])*255 + 0.5)
+		bg := uint8(clamp01(rgb[1])*255 + 0.5)
+		bb := uint8(clamp01(rgb[2])*255 + 0.5)
+		for i := 0; i < len(canvas.Pix); i += 4 {
+			canvas.Pix[i], canvas.Pix[i+1], canvas.Pix[i+2], canvas.Pix[i+3] = br, bg, bb, 0xFF
+		}
+	}
 	sub := &renderer{
 		r: rn.r, w: rn.w, h: rn.h, opts: rn.opts,
-		dst:       newCanvas(rn.w, rn.h, luminosity),
+		dst:       canvas,
 		maskDepth: rn.maskDepth + 1,
 	}
 	inner := gs.ctm
@@ -72,16 +96,21 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 	out := &clipMask{w: rn.w, h: rn.h, a: make([]float32, rn.w*rn.h)}
 	pix := sub.dst.Pix
 	for i, j := 0, 0; j < len(out.a); i, j = i+4, j+1 {
+		var v float64
 		if luminosity {
 			// Rec. 601 luminance, which is what a viewer uses.
 			lum := (0.299*float64(pix[i]) + 0.587*float64(pix[i+1]) +
 				0.114*float64(pix[i+2])) / 255
 			// An unpainted pixel of a luminosity mask is black, and black
 			// hides; the alpha channel says which those were.
-			out.a[j] = float32(lum * float64(pix[i+3]) / 255)
+			v = lum * float64(pix[i+3]) / 255
 		} else {
-			out.a[j] = float32(float64(pix[i+3]) / 255)
+			v = float64(pix[i+3]) / 255
 		}
+		if tr != nil {
+			v = clamp01(evalScalarFunction(tr, v))
+		}
+		out.a[j] = float32(v)
 	}
 	return out
 }
@@ -172,6 +201,11 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	sub.clip = clip
 	sub.baseClip = clip
 	sub.fillAlpha, sub.strokeAlpha = gs.fillAlpha, gs.strokeAlpha
+	// PaintType 2 (uncolored tiling pattern) paints using the colour passed to scn.
+	if pt, _ := toInt(rn.r.resolve(stm.dict["PaintType"])); pt == 2 {
+		sub.fill = gs.fill
+		sub.stroke = gs.fill
+	}
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
@@ -196,7 +230,7 @@ func (rn *renderer) fillWithShadingPattern(path *rasterPath, gs *renderState,
 	if m := floatArray(rn.r, d["Matrix"]); len(m) == 6 {
 		st.ctm = matrix{m[0], m[1], m[2], m[3], m[4], m[5]}.mul(rn.baseCTM)
 	}
-	rn.shadeDict(sh, &st)
+	rn.shadeDict(sh, &st, true)
 	return true
 }
 

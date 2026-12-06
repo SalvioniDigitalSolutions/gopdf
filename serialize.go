@@ -32,6 +32,31 @@ type flatOutline struct {
 	count       int
 }
 
+// flatStructNode is a logical structure tree node with its pre-allocated
+// indirect object wiring for Tagged PDF serialization.
+type flatStructNode struct {
+	el        docStructElem
+	num       int
+	parentNum int
+	childNums []int
+	pageIdx   int // >= 0 for leaf nodes bound to a page MCID; -1 for containers
+}
+
+// hasValidStructElem reports whether el contains at least one valid leaf bound
+// to a page in pageIndex, so serialization never allocates dangling objects.
+func hasValidStructElem(el docStructElem, pageIndex map[*Page]int) bool {
+	if len(el.children) == 0 {
+		_, ok := pageIndex[el.page]
+		return ok && el.mcid >= 0
+	}
+	for _, ch := range el.children {
+		if hasValidStructElem(ch, pageIndex) {
+			return true
+		}
+	}
+	return false
+}
+
 // WriteTo serializes the document as a complete PDF file.
 func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	if len(d.pages) == 0 {
@@ -76,10 +101,10 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 
 	// Attachments become objects before the numbers are handed out,
 	// since they go into the same pool as everything else copied in.
-	attachTree := d.buildAttachments()
+	attachTree, afRefs := d.buildAttachmentsWithAF()
 	labelTree := d.buildPageLabels()
 	layerProps := d.buildLayers()
-	xmpRef := d.buildXMP()
+	xmpRef := d.buildDocumentXMP()
 	intentRef := d.buildPDFAExtras()
 
 	rawNums := make([]int, len(d.raw))
@@ -166,10 +191,55 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		pageIndex[p] = i
 	}
+	var structRootNum, structDocNum, structParentTreeNum int
+	var structTopNums []int
+	var flatStructNodes []*flatStructNode
+	pageHasStructLeaf := make([]bool, len(d.pages))
+	if len(d.structElems) > 0 {
+		anyValid := false
+		for _, el := range d.structElems {
+			if hasValidStructElem(el, pageIndex) {
+				anyValid = true
+				break
+			}
+		}
+		if anyValid {
+			structRootNum = alloc()
+			structDocNum = alloc()
+			structParentTreeNum = alloc()
+			var walkStruct func(elems []docStructElem, parentNum int) []int
+			walkStruct = func(elems []docStructElem, parentNum int) []int {
+				var nums []int
+				for _, el := range elems {
+					if !hasValidStructElem(el, pageIndex) {
+						continue
+					}
+					num := alloc()
+					node := &flatStructNode{
+						el:        el,
+						num:       num,
+						parentNum: parentNum,
+						pageIdx:   -1,
+					}
+					flatStructNodes = append(flatStructNodes, node)
+					if len(el.children) > 0 {
+						node.childNums = walkStruct(el.children, num)
+					} else {
+						pIdx := pageIndex[el.page]
+						node.pageIdx = pIdx
+						pageHasStructLeaf[pIdx] = true
+					}
+					nums = append(nums, num)
+				}
+				return nums
+			}
+			structTopNums = walkStruct(d.structElems, structDocNum)
+		}
+	}
 	// Packing objects requires two extra objects of its own, and is not
 	// combined with encryption: strings inside an object stream are
 	// covered by the stream's encryption, not their own.
-	useObjStm := d.CompressObjects && crypt == nil
+	useObjStm := d.CompressObjects && crypt == nil && d.pdfa != PDFA1b
 	objStmNum, xrefStmNum := 0, 0
 	if useObjStm {
 		objStmNum = alloc()
@@ -181,6 +251,12 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	version := "1.4"
 	if useObjStm {
 		version = "1.5" // object and cross-reference streams
+	}
+	if d.pdfa == PDFA3b || d.pdfa == PDFA3u || d.pdfa == PDFA3a {
+		version = "1.7" // PDF/A-3 (ISO 19005-3) is based on PDF 1.7
+	}
+	if d.pdfa == PDFA4 || d.pdfa == PDFA4f || d.pdfa == PDFA4e || d.pdfua2 {
+		version = "2.0" // PDF/A-4 (ISO 19005-4) and PDF/UA-2 (ISO 14289-2) require PDF 2.0
 	}
 	if crypt != nil && crypt.r >= 6 {
 		version = "2.0" // AES-256 requires PDF 2.0
@@ -211,15 +287,18 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			return
 		}
 		ow.endCapture()
-		body := append([]byte(nil), capture.Bytes()...)
 		if ow.wroteStream {
 			// Streams stay in the file body; only their offset is recorded.
 			offsets[ow.obj] = ow.n
 			ow.printf("%d 0 obj\n", ow.obj)
-			ow.Write(body)
+			ow.Write(capture.Bytes())
 			ow.str("endobj\n")
+			if capture.Cap() > 1<<20 {
+				capture = bytes.Buffer{}
+			}
 			return
 		}
+		body := append([]byte(nil), capture.Bytes()...)
 		packed[ow.obj] = len(packedNums)
 		packedNums = append(packedNums, ow.obj)
 		packedBodies = append(packedBodies, bytes.TrimRight(body, " \r\n"))
@@ -266,6 +345,10 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		writeValue(ow, attachTree, ctx)
 		ow.str(" >>")
 	}
+	if len(afRefs) > 0 {
+		ow.str(" /AF ")
+		writeValue(ow, afRefs, ctx)
+	}
 	if labelTree != nil {
 		ow.str(" /PageLabels ")
 		writeValue(ow, labelTree, ctx)
@@ -282,6 +365,16 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /OutputIntents [")
 		writeValue(ow, intentRef, ctx)
 		ow.str("]")
+	}
+	if d.docLang != "" {
+		ow.str(" /Lang ")
+		ow.pdfString(d.docLang)
+	}
+	if d.pdfua || d.pdfua2 {
+		ow.str(" /ViewerPreferences << /DisplayDocTitle true >>")
+	}
+	if structRootNum != 0 {
+		ow.printf(" /MarkInfo << /Marked true >> /StructTreeRoot %d 0 R", structRootNum)
 	}
 	ow.str(" >>\n")
 	endObj()
@@ -318,6 +411,8 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	for i, v := range d.raw {
 		beginObj(rawNums[i])
 		if rs, ok := v.(*rawStream); ok {
+			// Stream objects may never be placed inside an /ObjStm (ISO 32000-1 §7.5.7).
+			ow.wroteStream = true
 			// Copied streams keep their original encoding; only the
 			// length is recomputed.
 			ow.str("<<")
@@ -452,12 +547,32 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if p.mediaBox != nil {
 			box = *p.mediaBox
 		}
-		ow.printf("<< /Type /Page /Parent %d 0 R /MediaBox [%s %s %s %s] /Resources ",
+		ow.printf("<< /Type /Page /Parent %d 0 R /MediaBox [%s %s %s %s]",
 			pagesNum, fl(box[0]), fl(box[1]), fl(box[2]), fl(box[3]))
+		writeOptBox := func(key string, b *Box) {
+			if b != nil {
+				n := b.Normalized()
+				ow.printf(" /%s [%s %s %s %s]", key, fl(n.LLX), fl(n.LLY), fl(n.URX), fl(n.URY))
+			}
+		}
+		writeOptBox("CropBox", p.cropBox)
+		writeOptBox("BleedBox", p.bleedBox)
+		writeOptBox("TrimBox", p.trimBox)
+		writeOptBox("ArtBox", p.artBox)
+		if p.userUnit > 0 && p.userUnit != 1 {
+			ow.printf(" /UserUnit %s", fl(p.userUnit))
+		}
+		ow.str(" /Resources ")
 		writePageResources(p)
 		ow.printf(" /Contents %d 0 R", contentNums[i])
 		if p.rotate != 0 {
 			ow.printf(" /Rotate %d", p.rotate)
+		}
+		if structRootNum != 0 && pageHasStructLeaf[i] {
+			ow.printf(" /StructParents %d", i)
+		}
+		if d.pdfua || d.pdfua2 {
+			ow.str(" /Tabs /S")
 		}
 		// Widgets of authored form fields belong to this page's /Annots.
 		var fieldWidgets []int
@@ -524,6 +639,124 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if err := d.writeAcroField(ow, ctx, f, beginObj, endObj); err != nil {
 			return ow.n, err
 		}
+	}
+
+	if structRootNum != 0 {
+		beginObj(structRootNum)
+		ow.printf("<< /Type /StructTreeRoot /K [%d 0 R] /ParentTree %d 0 R /ParentTreeNextKey %d >>\n",
+			structDocNum, structParentTreeNum, len(d.pages))
+		endObj()
+
+		beginObj(structDocNum)
+		ow.printf("<< /Type /StructElem /S /Document /P %d 0 R /K [", structRootNum)
+		for i, num := range structTopNums {
+			if i > 0 {
+				ow.str(" ")
+			}
+			ow.printf("%d 0 R", num)
+		}
+		ow.str("] >>\n")
+		endObj()
+
+		// Build per-page parent arrays mapping leaf MCID -> StructElem ref.
+		byPage := make([][]int, len(d.pages))
+		for _, node := range flatStructNodes {
+			beginObj(node.num)
+			role := node.el.role
+			if role == "" {
+				if len(node.childNums) > 0 {
+					role = "Sect"
+				} else {
+					role = "P"
+				}
+			}
+			ow.str("<< /Type /StructElem /S ")
+			writeName(ow, Name(role))
+			ow.printf(" /P %d 0 R", node.parentNum)
+			if len(node.childNums) > 0 {
+				ow.str(" /K [")
+				for i, childNum := range node.childNums {
+					if i > 0 {
+						ow.str(" ")
+					}
+					ow.printf("%d 0 R", childNum)
+				}
+				ow.str("]")
+			} else {
+				pIdx := node.pageIdx
+				for len(byPage[pIdx]) <= node.el.mcid {
+					byPage[pIdx] = append(byPage[pIdx], 0)
+				}
+				byPage[pIdx][node.el.mcid] = node.num
+				ow.printf(" /Pg %d 0 R /K %d", pageNums[pIdx], node.el.mcid)
+			}
+			hasTableSpan := node.el.colSpan > 1 || node.el.rowSpan > 1
+			hasBBox := node.el.hasBBox
+			if hasTableSpan && hasBBox {
+				ow.str(" /A [<< /O /Table")
+				if node.el.colSpan > 1 {
+					ow.printf(" /ColSpan %d", node.el.colSpan)
+				}
+				if node.el.rowSpan > 1 {
+					ow.printf(" /RowSpan %d", node.el.rowSpan)
+				}
+				ow.printf(" >> << /O /Layout /BBox [%s %s %s %s] >>]",
+					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
+			} else if hasTableSpan {
+				ow.str(" /A << /O /Table")
+				if node.el.colSpan > 1 {
+					ow.printf(" /ColSpan %d", node.el.colSpan)
+				}
+				if node.el.rowSpan > 1 {
+					ow.printf(" /RowSpan %d", node.el.rowSpan)
+				}
+				ow.str(" >>")
+			} else if hasBBox {
+				ow.printf(" /A << /O /Layout /BBox [%s %s %s %s] >>",
+					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
+			}
+			if node.el.lang != "" {
+				ow.str(" /Lang ")
+				ow.pdfString(node.el.lang)
+			}
+			if node.el.altText != "" {
+				ow.str(" /Alt ")
+				ow.pdfString(node.el.altText)
+			}
+			if node.el.actualText != "" {
+				ow.str(" /ActualText ")
+				ow.pdfString(node.el.actualText)
+			}
+			ow.str(" >>\n")
+			endObj()
+		}
+
+		beginObj(structParentTreeNum)
+		ow.str("<< /Nums [")
+		firstEntry := true
+		for pIdx, refs := range byPage {
+			if len(refs) == 0 {
+				continue
+			}
+			if !firstEntry {
+				ow.str(" ")
+			}
+			firstEntry = false
+			ow.printf("%d [", pIdx)
+			for k, refNum := range refs {
+				if k > 0 {
+					ow.str(" ")
+				}
+				if refNum > 0 {
+					ow.printf("%d 0 R", refNum)
+				} else {
+					ow.str("null")
+				}
+			}
+			ow.str("]")
+		}
+		ow.str("] >>\n")
+		endObj()
 	}
 
 	if useObjStm {
@@ -594,9 +827,13 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	}
 	base := subsetTag(f.name, gids) + "+" + f.name
 
+	encodingName := "Identity-H"
+	if f.vertical {
+		encodingName = "Identity-V"
+	}
 	beginObj(refs.font)
-	ow.printf("<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>\n",
-		base, refs.cid, refs.toUnicode)
+	ow.printf("<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /%s /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>\n",
+		base, encodingName, refs.cid, refs.toUnicode)
 	endObj()
 
 	// CFF outlines are described as CIDFontType0; TrueType as type 2.
@@ -610,6 +847,9 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	ow.str(" /Ordering ")
 	ow.pdfString("Identity")
 	ow.printf(" /Supplement 0 >> /FontDescriptor %d 0 R /DW 1000", refs.descriptor)
+	if f.vertical {
+		ow.str(" /DW2 [880 -1000]")
+	}
 	if !t.cff {
 		// CIDToGIDMap applies only to TrueType-outlined CID fonts.
 		ow.str(" /CIDToGIDMap /Identity")

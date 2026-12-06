@@ -43,7 +43,7 @@ type FontRequest struct {
 // decision is the caller's.
 func SystemFonts() func(FontRequest) []byte {
 	dirs := systemFontDirs()
-	cache := map[string][]byte{}
+	cache := map[FontRequest][]byte{}
 	var index []string
 	// The returned function is the obvious thing to share between
 	// goroutines rendering different pages, so it holds a lock rather
@@ -58,8 +58,7 @@ func SystemFonts() func(FontRequest) []byte {
 				index = []string{} // scanned and found nothing
 			}
 		}
-		key := req.BaseFont
-		if data, ok := cache[key]; ok {
+		if data, ok := cache[req]; ok {
 			return data
 		}
 		var chosen []byte
@@ -76,7 +75,7 @@ func SystemFonts() func(FontRequest) []byte {
 			chosen = data
 			break
 		}
-		cache[key] = chosen
+		cache[req] = chosen
 		return chosen
 	}
 }

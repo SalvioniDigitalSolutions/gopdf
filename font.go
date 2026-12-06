@@ -19,10 +19,23 @@ type Font struct {
 	defaultWidth int16          // width assumed for characters outside the tables
 	winAnsi      bool           // written with /Encoding /WinAnsiEncoding
 	ttf          *ttfFont       // non-nil for embedded TrueType fonts
+	vertical     bool           // Identity-V vertical writing mode for CID fonts
 }
 
 // Name returns the PostScript name of the font.
 func (f *Font) Name() string { return f.name }
+
+// Vertical returns a copy of an embedded TrueType/OpenType font configured
+// for vertical writing (Identity-V with default vertical metrics DW2).
+// For standard non-embedded fonts, it returns f unchanged.
+func (f *Font) Vertical() *Font {
+	if f == nil || f.ttf == nil || f.vertical {
+		return f
+	}
+	cp := *f
+	cp.vertical = true
+	return &cp
+}
 
 // LoadFont loads a font for embedding: TrueType (.ttf), the first font of
 // a collection (.ttc), or CFF-based OpenType (.otf). The font may be used

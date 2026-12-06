@@ -34,6 +34,18 @@ func evalFunction(fn pdfFunction, in []float64) []float64 {
 	return fn.eval(in[0])
 }
 
+// evalScalarFunction evaluates a 1-in 1-out PDF function (such as a transfer
+// function) and returns the first output component, falling back to x.
+func evalScalarFunction(fn pdfFunction, x float64) float64 {
+	if fn == nil {
+		return x
+	}
+	if out := fn.eval(x); len(out) > 0 {
+		return out[0]
+	}
+	return x
+}
+
 // loadFunction reads whatever function an object describes, or an array
 // of them, one per output component.
 func loadFunction(r *Reader, v any) pdfFunction {

@@ -36,7 +36,7 @@ moves to `yes` with the test that shows it.
 | 7.6.4 Public-key security handlers | no | no | – | All of it |
 | 7.7 Document structure: catalog, page tree, inherited attributes | yes | yes | – | |
 | 7.8 Content streams and resources | yes | yes | yes | |
-| 7.9 Common data structures: text strings, dates, name and number trees | part | yes | – | A text string without a byte-order mark is read as Latin-1, which PDFDocEncoding is not quite |
+| 7.9 Common data structures: text strings, dates, name and number trees | yes | yes | – | |
 | 7.10 Functions: sampled, exponential, stitching, calculator | yes | part | yes | Gradients are written with exponential and stitching functions only. A sampled table is read linearly whatever its `Order` |
 | 7.11 File specifications, embedded files | yes | yes | – | Related-files arrays, collection items |
 | 7.12 Extensions dictionary | no | no | – | |
@@ -61,11 +61,11 @@ moves to `yes` with the test that shows it.
 | Clause | Read | Write | Draw | Missing |
 | --- | --- | --- | --- | --- |
 | 9.2–9.4 Text state, text objects, operators | yes | yes | yes | |
-| 9.6.2 Type 1 fonts, the standard 14 | yes | yes | part | An embedded Type 1 program (`FontFile`) is not drawn without a substitute |
+| 9.6.2 Type 1 fonts, the standard 14 | yes | yes | yes | Unembedded fonts still need a substitute |
 | 9.6.2.3 Multiple master fonts | part | no | no | |
 | 9.6.3 TrueType fonts | yes | yes | yes | |
-| 9.6.5 Type 3 fonts | yes | no | no | Glyph procedures are not run when drawing |
-| 9.6.6 Character encodings | yes | yes | yes | MacExpertEncoding |
+| 9.6.5 Type 3 fonts | yes | no | yes | Writing |
+| 9.6.6 Character encodings | yes | yes | yes | |
 | 9.7 Composite fonts, CIDFontType0 and 2 | yes | yes | yes | |
 | 9.7.5 Predefined CMaps | no | no | no | Only Identity-H; the CJK maps are known by name alone |
 | 9.7.4.3 Vertical writing | no | no | no | `WMode`, `W2`, `DW2` |
@@ -110,7 +110,7 @@ moves to `yes` with the test that shows it.
 | 12.7 Interactive forms: text, button, choice | yes | yes | yes | Calculation and validation scripts are not run |
 | 12.7.5 Form actions, 12.7.7 forms data format | no | no | – | |
 | 12.7.8 XFA forms | no | no | – | Recognised, and removed by a rewrite |
-| 12.8 Digital signatures | part | part | – | A signature is not verified, only its byte range; no timestamp; `adbe.pkcs7.detached` only |
+| 12.8 Digital signatures | yes | part | – | No timestamp; writing is `adbe.pkcs7.detached` only |
 | 12.9 Measurement properties | no | no | – | |
 | 12.10 Document requirements | no | no | – | |
 
@@ -147,7 +147,7 @@ moves to `yes` with the test that shows it.
 | --- | --- | --- | --- |
 | AES-256 encryption, revision 6 | yes | yes | |
 | Unencrypted wrapper documents | no | no | |
-| UTF-8 text strings | no | no | |
+| UTF-8 text strings | yes | no | Writing (UTF-16BE is written) |
 | Page-level output intents, black point compensation | no | no | |
 | Associated files | no | no | |
 | Document parts | no | no | |
@@ -163,10 +163,11 @@ files than before, and each lands with its tests.
 
 1. **What real files do that reads or draws wrongly today.**
    Calculator functions, functions of several inputs and function-based
-   shadings (done). JPEG 2000 decoding (done). Then: embedded Type 1 font
-   programs; Type 3 glyph procedures when drawing; the predefined CJK
-   character maps; vertical writing; the JBIG2 extended template;
-   verifying a signature; public-key security handlers.
+   shadings (done). JPEG 2000 decoding (done). Embedded Type 1 font
+   programs, bare CFF simple fonts, Type 3 glyph procedures when drawing,
+   and verifying a signature (done). Then: the predefined CJK character
+   maps; vertical writing; the JBIG2 extended template; public-key
+   security handlers.
 2. **Colour as a press sees it.** ICC profiles applied; rendering
    intents; overprint and overprint mode; transfer functions; black
    generation and undercolour removal; halftone dictionaries read.

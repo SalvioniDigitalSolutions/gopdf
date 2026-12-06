@@ -3,7 +3,10 @@ package gopdf
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"fmt"
+	"hash"
 	"strings"
 )
 
@@ -175,7 +178,10 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	}
 	copy(file[at+len(sigByteRangeKey):], text.String())
 
-	digest := sha256.New()
+	var digest hash.Hash = sha256.New()
+	if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
+		digest = sha512.New()
+	}
 	digest.Write(file[:open])
 	digest.Write(file[contentsEnd:])
 

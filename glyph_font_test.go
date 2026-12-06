@@ -206,14 +206,14 @@ func TestGIDWithNoCharacterMap(t *testing.T) {
 	if _, ok := g.gid(20); ok {
 		t.Error("a code past the last glyph resolved to one")
 	}
-	// A bare CFF simple font is addressed by name, which needs the
-	// built-in encodings this package does not carry.
+	// A bare CFF simple font with no parsed charset/name map cannot be
+	// addressed and falls back to a substitute.
 	bare := &glyphFont{cff: &cffOutlines{charstrings: make([][]byte, 10)}}
 	if _, ok := bare.gid(5); ok {
-		t.Error("a bare CFF simple font resolved a code without a name")
+		t.Error("a bare CFF simple font without a name map resolved a code")
 	}
 	if bare.addressable() {
-		t.Error("a bare CFF simple font reports itself as addressable")
+		t.Error("a bare CFF simple font without a name map reports itself as addressable")
 	}
 }
 

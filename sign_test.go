@@ -3,6 +3,9 @@ package gopdf
 import (
 	"bytes"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -10,6 +13,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"math/big"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -306,8 +312,12 @@ func TestSignAfterSigningKeepsTheFirst(t *testing.T) {
 		t.Errorf("signers = %v", names)
 	}
 	// The first signature no longer covers the whole file, which is
-	// exactly how a reader detects a later revision.
+	// exactly how a reader detects a later revision — yet both signatures
+	// still verify cryptographically over the bytes they signed.
 	for _, s := range sigs {
+		if err := s.Verify(); err != nil {
+			t.Errorf("%s failed Verify(): %v", s.Field, err)
+		}
 		if s.Field == "Signature1" && s.CoversWholeFile {
 			t.Error("the first signature should no longer reach the end of the file")
 		}
@@ -362,8 +372,32 @@ func TestParsePDFDate(t *testing.T) {
 	if got.Year() != 2026 || got.Month() != 8 || got.Day() != 6 || got.Hour() != 12 {
 		t.Errorf("parsed %v", got)
 	}
+	if got.UTC().Hour() != 10 {
+		t.Errorf("+02'00' did not adjust UTC hour: got %v", got.UTC())
+	}
+	neg := parsePDFDate("D:20260806120000-05'30'")
+	if neg.UTC().Hour() != 17 || neg.UTC().Minute() != 30 {
+		t.Errorf("-05'30' UTC = %v, want 17:30 UTC", neg.UTC())
+	}
+	utc := parsePDFDate("D:20260806120000Z")
+	if utc.UTC().Hour() != 12 || utc.Location() != time.UTC {
+		t.Errorf("Z parsed as %v", utc)
+	}
+	// Partial PDF dates down to YYYY.
+	if yr := parsePDFDate("D:2026"); yr.Year() != 2026 || yr.Month() != 1 || yr.Day() != 1 {
+		t.Errorf("year-only date parsed as %v", yr)
+	}
+	// Round-trip with pdfDate.
+	want := time.Date(2026, 11, 20, 14, 35, 10, 0, time.FixedZone("", -4*3600))
+	rt := parsePDFDate(strings.Trim(pdfDate(want), "()"))
+	if !rt.Equal(want) {
+		t.Errorf("pdfDate round-trip: got %v, want %v", rt, want)
+	}
 	if !parsePDFDate("nonsense").IsZero() {
 		t.Error("a malformed date should parse to the zero time")
+	}
+	if !parsePDFDate("D:20261399").IsZero() {
+		t.Error("an out-of-range month/day should parse to the zero time")
 	}
 }
 
@@ -408,6 +442,9 @@ func TestSignEncryptedDoc(t *testing.T) {
 	// The digest must match the bytes on disk, which only holds if
 	// /Contents was left out of the encryption.
 	verifySignature(t, buf.Bytes(), sigs[0].ByteRange, cert)
+	if err := sigs[0].Verify(); err != nil {
+		t.Errorf("Verify() failed on encrypted signed PDF: %v", err)
+	}
 }
 
 // TestSignerCertificateWithZeroTailByte is the regression for a blob
@@ -438,5 +475,240 @@ func TestSignerCertificateWithZeroTailByte(t *testing.T) {
 	if got := signerCertificate(withZero); got == nil ||
 		got.Subject.CommonName != "Ada Lovelace" {
 		t.Error("a blob ending in a zero byte was not read")
+	}
+}
+
+func testECDSASigner(t *testing.T, commonName string) (*x509.Certificate, crypto.Signer) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(20260807),
+		Subject:      pkix.Name{CommonName: commonName, Organization: []string{"gopdf tests"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, key
+}
+
+func testEd25519Signer(t *testing.T, commonName string) (*x509.Certificate, crypto.Signer) {
+	t.Helper()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(20260808),
+		Subject:      pkix.Name{CommonName: commonName, Organization: []string{"gopdf tests"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, key
+}
+
+func TestSignatureVerifyAlgorithms(t *testing.T) {
+	rsaCert, rsaKey := testSigner(t, "RSA Signer")
+	ecCert, ecKey := testECDSASigner(t, "ECDSA Signer")
+	edCert, edKey := testEd25519Signer(t, "Ed25519 Signer")
+
+	for _, tc := range []struct {
+		name string
+		cert *x509.Certificate
+		key  crypto.Signer
+	}{
+		{"RSA", rsaCert, rsaKey},
+		{"ECDSA", ecCert, ecKey},
+		{"Ed25519", edCert, edKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, out := signedFixture(t, SignOptions{Certificate: tc.cert, Key: tc.key})
+			r, err := NewReader(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sigs := r.Signatures()
+			if len(sigs) != 1 {
+				t.Fatalf("got %d signatures, want 1", len(sigs))
+			}
+			if err := sigs[0].Verify(); err != nil {
+				t.Fatalf("Verify() failed on valid %s signature: %v", tc.name, err)
+			}
+			// Flip a byte in the signed content: Verify must reject it.
+			tampered := append([]byte(nil), out...)
+			idx := bytes.Index(tampered, []byte("This document is signed."))
+			if idx < 0 {
+				t.Fatal("missing text")
+			}
+			tampered[idx] = 'X'
+			rBad, err := NewReader(tampered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := rBad.Signatures()[0].Verify(); err == nil {
+				t.Fatalf("Verify() accepted tampered %s document", tc.name)
+			}
+		})
+	}
+}
+
+func TestSignatureVerifyWithChain(t *testing.T) {
+	now := time.Now()
+	makeCert := func(tmpl, parent *x509.Certificate, pub any, signer crypto.Signer) *x509.Certificate {
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, pub, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	rootKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	rootTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test Root CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	rootCert := makeCert(rootTmpl, rootTmpl, &rootKey.PublicKey, rootKey)
+
+	interKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	interTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Test Intermediate CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	interCert := makeCert(interTmpl, rootCert, &interKey.PublicKey, rootKey)
+
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "Ada Lovelace"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	leafCert := makeCert(leafTmpl, interCert, &leafKey.PublicKey, interKey)
+
+	_, out := signedFixture(t, SignOptions{
+		Certificate: leafCert,
+		Key:         leafKey,
+		Chain:       []*x509.Certificate{interCert},
+	})
+	r, err := NewReader(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := r.Signatures()[0]
+	if sig.Signer != "Ada Lovelace" {
+		t.Fatalf("signer = %q, want Ada Lovelace", sig.Signer)
+	}
+
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+	chains, err := sig.VerifyWith(x509.VerifyOptions{Roots: roots})
+	if err != nil {
+		t.Fatalf("VerifyWith trusted root failed: %v", err)
+	}
+	if len(chains) == 0 || len(chains[0]) != 3 {
+		t.Errorf("expected a 3-cert chain (leaf -> inter -> root), got %d chains", len(chains))
+	}
+
+	// Untrusted root pool must fail.
+	otherCert, _ := testSigner(t, "Unrelated Root")
+	untrusted := x509.NewCertPool()
+	untrusted.AddCert(otherCert)
+	if _, err := sig.VerifyWith(x509.VerifyOptions{Roots: untrusted}); err == nil {
+		t.Error("VerifyWith accepted an untrusted certificate chain")
+	}
+}
+
+func TestSignatureVerifyRejectsCorruptSignatureAndBadByteRange(t *testing.T) {
+	cert, key := testSigner(t, "Ada Lovelace")
+	_, out := signedFixture(t, SignOptions{Certificate: cert, Key: key})
+
+	// Corrupt a byte inside the CMS blob itself.
+	corrupt := append([]byte(nil), out...)
+	at := bytes.Index(corrupt, []byte(sigContentsKey+"<"))
+	pos := at + len(sigContentsKey) + 1 + 40 // inside DER payload
+	if corrupt[pos] == 'A' {
+		corrupt[pos] = 'B'
+	} else {
+		corrupt[pos] = 'A'
+	}
+	r, err := NewReader(corrupt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Signatures()[0].Verify(); err == nil {
+		t.Error("Verify() accepted a corrupted CMS signature blob")
+	}
+
+	// ByteRange smuggling: unsigned gap containing non-hex bytes.
+	if err := validateByteRange([]byte("0123456789/Evil 1<ABCD>end"), []int{0, 10, 23, 3}); err == nil {
+		t.Error("validateByteRange accepted non-hex bytes in the unsigned gap")
+	}
+}
+
+func TestSignatureExternalPoppler(t *testing.T) {
+	pdfsig, err := exec.LookPath("pdfsig")
+	if err != nil {
+		t.Skip("pdfsig not installed")
+	}
+	rsaCert, rsaKey := testSigner(t, "Poppler RSA")
+	ecCert, ecKey := testECDSASigner(t, "Poppler ECDSA")
+	for _, tc := range []struct {
+		name string
+		cert *x509.Certificate
+		key  crypto.Signer
+	}{
+		{"RSA", rsaCert, rsaKey},
+		{"ECDSA", ecCert, ecKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, out := signedFixture(t, SignOptions{Certificate: tc.cert, Key: tc.key})
+			p := filepath.Join(t.TempDir(), "signed.pdf")
+			if err := os.WriteFile(p, out, 0644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(pdfsig, "-nocert", p)
+			got, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("pdfsig failed on %s signature: %v\n%s", tc.name, err, got)
+			}
+			if !strings.Contains(string(got), "Signature is Valid") {
+				t.Errorf("pdfsig did not report %s signature valid:\n%s", tc.name, got)
+			}
+		})
 	}
 }

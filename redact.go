@@ -460,8 +460,47 @@ func (rd *Redactor) dropAttachments() {
 		}
 		dropTree(r, rd.rw, names["EmbeddedFiles"], 0)
 	}
-	// And the ones a page carries as a paperclip.
+	// Remove catalog-level PDF/A-3 / PDF 2.0 Associated Files (/AF) so no
+	// dangling file specification references or associated-only streams survive.
+	if af, has := r.Catalog()["AF"]; has {
+		if arr, ok := r.resolve(af).(Array); ok {
+			for _, item := range arr {
+				dropFilespec(r, rd.rw, item)
+			}
+		} else {
+			dropFilespec(r, rd.rw, af)
+		}
+		if num := refNumOr(af); num != 0 {
+			rd.rw.drop[num] = true
+		}
+		cat := rd.pendingRoot(r.Catalog())
+		delete(cat, "AF")
+		if num := refNumOr(r.trailer["Root"]); num != 0 {
+			rd.rw.replace[num] = cat
+		}
+	}
+	// And the ones a page carries as a paperclip (or page-level /AF).
 	for page := 0; page < len(r.pages); page++ {
+		if af, has := r.pages[page].dict["AF"]; has {
+			if arr, ok := r.resolve(af).(Array); ok {
+				for _, item := range arr {
+					dropFilespec(r, rd.rw, item)
+				}
+			} else {
+				dropFilespec(r, rd.rw, af)
+			}
+			if num := refNumOr(af); num != 0 {
+				rd.rw.drop[num] = true
+			}
+			if num, ok := r.pageObjectNumber(page); ok && num != 0 {
+				pd, _ := rd.rw.replace[num].(Dict)
+				if pd == nil {
+					pd = r.pages[page].dict.Clone()
+				}
+				delete(pd, "AF")
+				rd.rw.replace[num] = pd
+			}
+		}
 		annots, ok := r.resolve(r.pages[page].dict["Annots"]).(Array)
 		if !ok {
 			continue
@@ -719,6 +758,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		newContent = append(closedOff(newContent), rd.labelOps(bars, pi.mediaBox, needFont)...)
 	}
 	pageDict := cloneDict(pi.dict)
+	delete(pageDict, "AF")
 	pageDict["Contents"] = rd.newObject(compressedStream(newContent))
 	if rd.overlay && needFont {
 		pageDict["Resources"] = rd.withLabelFont(pi.resources)

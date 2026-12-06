@@ -178,7 +178,7 @@ func textStringBytes(s string) []byte {
 
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+		if s[i] >= 0x80 || (s[i] >= 0x18 && s[i] <= 0x1F) {
 			return false
 		}
 	}

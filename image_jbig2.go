@@ -690,31 +690,29 @@ func tpgdonContext(template int) int {
 }
 
 // genericContext builds a pixel's context from its already-decoded
-// neighbours, in the order the templates define.
+// neighbours, in the exact bit order ITU-T T.88 Figures 3–6 define so
+// typical prediction (TPGDON) uses the same context slot as every
+// conforming encoder and decoder.
 func genericContext(b *bitmap, x, y, template int, at [][2]int) int {
 	px := func(dx, dy int) int { return int(b.at(x+dx, y+dy)) }
 	a := func(i int) int { return int(b.at(x+at[i][0], y+at[i][1])) }
 
 	switch template {
 	case 0:
-		return px(-1, -2)<<15 | px(0, -2)<<14 | px(1, -2)<<13 |
-			px(-2, -1)<<12 | px(-1, -1)<<11 | px(0, -1)<<10 |
-			px(1, -1)<<9 | px(2, -1)<<8 |
-			px(-4, 0)<<7 | px(-3, 0)<<6 | px(-2, 0)<<5 | px(-1, 0)<<4 |
-			a(0)<<3 | a(1)<<2 | a(2)<<1 | a(3)
+		return a(3)<<15 | px(-1, -2)<<14 | px(0, -2)<<13 | px(1, -2)<<12 | a(2)<<11 |
+			a(1)<<10 | px(-2, -1)<<9 | px(-1, -1)<<8 | px(0, -1)<<7 | px(1, -1)<<6 | px(2, -1)<<5 | a(0)<<4 |
+			px(-4, 0)<<3 | px(-3, 0)<<2 | px(-2, 0)<<1 | px(-1, 0)
 	case 1:
 		return px(-1, -2)<<12 | px(0, -2)<<11 | px(1, -2)<<10 | px(2, -2)<<9 |
-			px(-2, -1)<<8 | px(-1, -1)<<7 | px(0, -1)<<6 | px(1, -1)<<5 |
-			px(2, -1)<<4 |
-			px(-3, 0)<<3 | px(-2, 0)<<2 | px(-1, 0)<<1 | a(0)
+			px(-2, -1)<<8 | px(-1, -1)<<7 | px(0, -1)<<6 | px(1, -1)<<5 | px(2, -1)<<4 | a(0)<<3 |
+			px(-3, 0)<<2 | px(-2, 0)<<1 | px(-1, 0)
 	case 2:
 		return px(-1, -2)<<9 | px(0, -2)<<8 | px(1, -2)<<7 |
-			px(-2, -1)<<6 | px(-1, -1)<<5 | px(0, -1)<<4 | px(1, -1)<<3 |
-			px(-2, 0)<<2 | px(-1, 0)<<1 | a(0)
+			px(-2, -1)<<6 | px(-1, -1)<<5 | px(0, -1)<<4 | px(1, -1)<<3 | a(0)<<2 |
+			px(-2, 0)<<1 | px(-1, 0)
 	default:
-		return px(-3, -1)<<9 | px(-2, -1)<<8 | px(-1, -1)<<7 | px(0, -1)<<6 |
-			px(1, -1)<<5 |
-			px(-4, 0)<<4 | px(-3, 0)<<3 | px(-2, 0)<<2 | px(-1, 0)<<1 | a(0)
+		return px(-3, -1)<<9 | px(-2, -1)<<8 | px(-1, -1)<<7 | px(0, -1)<<6 | px(1, -1)<<5 | a(0)<<4 |
+			px(-4, 0)<<3 | px(-3, 0)<<2 | px(-2, 0)<<1 | px(-1, 0)
 	}
 }
 

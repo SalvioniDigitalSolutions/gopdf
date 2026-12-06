@@ -2,6 +2,8 @@ package gopdf
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
@@ -25,6 +27,8 @@ type Reader struct {
 	// /Encrypt dictionary, whose own strings are never encrypted.
 	crypt      *stdCrypt
 	encryptNum int
+	pubCert    *x509.Certificate
+	pubKeyDec  crypto.Decrypter
 
 	// startXref is the offset of the most recent cross-reference section
 	// and xrefIsStream records its form, so an incremental update can
@@ -88,6 +92,8 @@ type objStm struct {
 type pageInfo struct {
 	dict      Dict
 	mediaBox  [4]float64
+	cropBox   *[4]float64
+	userUnit  float64
 	resources any
 	rotate    int
 }
@@ -157,8 +163,8 @@ func (r *Reader) load(password string) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrPasswordRequired) {
-		return err // repairing cannot supply a password
+	if errors.Is(err, ErrPasswordRequired) || errors.Is(err, ErrCertificateRequired) {
+		return err // repairing cannot supply credentials
 	}
 	if rerr := r.repair(password); rerr != nil {
 		return err
@@ -263,8 +269,57 @@ func (r *Reader) Info() Info {
 	}
 }
 
+// pdfDocEncoding maps non-ASCII/special byte codes of ISO 32000-1 Annex D.2
+// (PDFDocEncoding) to Unicode. Entries that are 0 fall through to rune(b)
+// (matching ASCII 0x00..0x7F and Latin-1 0xA1..0xFF).
+var pdfDocEncoding = [256]rune{
+	0x18: 0x02D8, // BREVE
+	0x19: 0x02C7, // CARON
+	0x1A: 0x02C6, // MODIFIER LETTER CIRCUMFLEX ACCENT
+	0x1B: 0x02D9, // DOT ABOVE
+	0x1C: 0x02DD, // DOUBLE ACUTE ACCENT
+	0x1D: 0x02DB, // OGONEK
+	0x1E: 0x02DA, // RING ABOVE
+	0x1F: 0x02DC, // SMALL TILDE
+
+	0x80: 0x2022, // BULLET
+	0x81: 0x2020, // DAGGER
+	0x82: 0x2021, // DOUBLE DAGGER
+	0x83: 0x2026, // HORIZONTAL ELLIPSIS
+	0x84: 0x2014, // EM DASH
+	0x85: 0x2013, // EN DASH
+	0x86: 0x0192, // LATIN SMALL LETTER F WITH HOOK
+	0x87: 0x2044, // FRACTION SLASH
+	0x88: 0x2039, // SINGLE LEFT-POINTING ANGLE QUOTATION MARK
+	0x89: 0x203A, // SINGLE RIGHT-POINTING ANGLE QUOTATION MARK
+	0x8A: 0x2212, // MINUS SIGN
+	0x8B: 0x2030, // PER MILLE SIGN
+	0x8C: 0x201E, // DOUBLE LOW-9 QUOTATION MARK
+	0x8D: 0x201C, // LEFT DOUBLE QUOTATION MARK
+	0x8E: 0x201D, // RIGHT DOUBLE QUOTATION MARK
+	0x8F: 0x2018, // LEFT SINGLE QUOTATION MARK
+	0x90: 0x2019, // RIGHT SINGLE QUOTATION MARK
+	0x91: 0x201A, // SINGLE LOW-9 QUOTATION MARK
+	0x92: 0x2122, // TRADE MARK SIGN
+	0x93: 0xFB01, // LATIN SMALL LIGATURE FI
+	0x94: 0xFB02, // LATIN SMALL LIGATURE FL
+	0x95: 0x0141, // LATIN CAPITAL LETTER L WITH STROKE
+	0x96: 0x0152, // LATIN CAPITAL LIGATURE OE
+	0x97: 0x0160, // LATIN CAPITAL LETTER S WITH CARON
+	0x98: 0x0178, // LATIN CAPITAL LETTER Y WITH DIAERESIS
+	0x99: 0x017D, // LATIN CAPITAL LETTER Z WITH CARON
+	0x9A: 0x0131, // LATIN SMALL LETTER DOTLESS I
+	0x9B: 0x0142, // LATIN SMALL LETTER L WITH STROKE
+	0x9C: 0x0153, // LATIN SMALL LIGATURE OE
+	0x9D: 0x0161, // LATIN SMALL LETTER S WITH CARON
+	0x9E: 0x017E, // LATIN SMALL LETTER Z WITH CARON
+	0x9F: 0xFFFD, // undefined in PDFDocEncoding
+	0xA0: 0x20AC, // EURO SIGN
+}
+
 // decodeTextString decodes a PDF text string: UTF-16BE when it carries a
-// BOM, otherwise (approximately) Latin-1.
+// FE FF BOM, UTF-8 when it carries a PDF 2.0 EF BB BF BOM, otherwise
+// PDFDocEncoding (ISO 32000-1 Annex D.2).
 func decodeTextString(s String) string {
 	if len(s) >= 2 && s[0] == 0xFE && s[1] == 0xFF {
 		units := make([]uint16, 0, len(s)/2)
@@ -273,9 +328,17 @@ func decodeTextString(s String) string {
 		}
 		return string(utf16.Decode(units))
 	}
+	if len(s) >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF {
+		return string(s[3:])
+	}
 	runes := make([]rune, len(s))
-	for i, b := range s {
-		runes[i] = rune(b)
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if r := pdfDocEncoding[b]; r != 0 {
+			runes[i] = r
+		} else {
+			runes[i] = rune(b)
+		}
 	}
 	return string(runes)
 }
@@ -722,8 +785,8 @@ func (r *Reader) loadPages() error {
 	}
 	visited := make(map[Ref]bool)
 	defaultBox := [4]float64{0, 0, Letter.W, Letter.H}
-	var walk func(node any, box [4]float64, res any, rotate int, depth int) error
-	walk = func(node any, box [4]float64, res any, rotate int, depth int) error {
+	var walk func(node any, box [4]float64, crop *[4]float64, res any, rotate int, depth int) error
+	walk = func(node any, box [4]float64, crop *[4]float64, res any, rotate int, depth int) error {
 		if depth > 64 || len(r.pages) > 1<<16 {
 			return errors.New("gopdf: page tree too deep or too large")
 		}
@@ -740,6 +803,10 @@ func (r *Reader) loadPages() error {
 		if mb := r.mediaBox(d["MediaBox"]); mb != nil {
 			box = *mb
 		}
+		if cb := r.mediaBox(d["CropBox"]); cb != nil {
+			c := *cb
+			crop = &c
+		}
 		if v, ok := d["Resources"]; ok {
 			res = v
 		}
@@ -752,14 +819,18 @@ func (r *Reader) loadPages() error {
 		kids, hasKids := r.resolve(d["Kids"]).(Array)
 		if hasKids && r.resolve(d["Type"]) != Name("Page") {
 			for _, kid := range kids {
-				if err := walk(kid, box, res, rotate, depth+1); err != nil {
+				if err := walk(kid, box, crop, res, rotate, depth+1); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
+		uu := 1.0
+		if v, ok := toFloat(r.resolve(d["UserUnit"])); ok && v > 0 {
+			uu = v
+		}
 		r.pages = append(r.pages, pageInfo{
-			dict: d, mediaBox: box, resources: res, rotate: rotate,
+			dict: d, mediaBox: box, cropBox: crop, userUnit: uu, resources: res, rotate: rotate,
 		})
 		num := 0
 		if ref, ok := node.(Ref); ok {
@@ -768,7 +839,7 @@ func (r *Reader) loadPages() error {
 		r.pageRefs = append(r.pageRefs, num)
 		return nil
 	}
-	if err := walk(root["Pages"], defaultBox, nil, 0, 0); err != nil {
+	if err := walk(root["Pages"], defaultBox, nil, nil, 0, 0); err != nil {
 		return err
 	}
 	if len(r.pages) == 0 {
