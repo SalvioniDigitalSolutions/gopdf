@@ -8,10 +8,13 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
+	"fmt"
 	"math/big"
 	"os"
 	"os/exec"
@@ -705,6 +708,203 @@ func TestSignatureVerifyRejectsCorruptSignatureAndBadByteRange(t *testing.T) {
 	// ByteRange smuggling: unsigned gap containing non-hex bytes.
 	if err := validateByteRange([]byte("0123456789/Evil 1<ABCD>end"), []int{0, 10, 23, 3}); err == nil {
 		t.Error("validateByteRange accepted non-hex bytes in the unsigned gap")
+	}
+	// Multi-span ByteRange bypass: a 6-entry ByteRange leaves a second unsigned
+	// gap where an attacker could inject an incremental revision.
+	if err := validateByteRange([]byte("01234<ABCD>56789/Evil end"), []int{0, 5, 11, 5, 22, 3}); err == nil {
+		t.Error("validateByteRange accepted a 6-entry ByteRange")
+	}
+	if err := validateByteRange([]byte("skip<ABCD>end"), []int{4, 0, 10, 3}); err == nil {
+		t.Error("validateByteRange accepted a ByteRange not starting at offset 0")
+	}
+}
+
+func TestSignatureVerifyRejectsSixSpanByteRange(t *testing.T) {
+	cert, key := testSigner(t, "SixSpan Signer")
+	_, signed := signedFixture(t, SignOptions{Certificate: cert, Key: key})
+
+	// Build a cryptographically valid CMS signature over a 6-entry ByteRange
+	// that skips an unsigned gap containing an extra comment/revision, and
+	// confirm Verify() rejects it and CoversWholeFile is false.
+	buf := append([]byte(nil), signed...)
+	injected := []byte("\n% unsigned-attacker-gap-payload\n")
+	tail := []byte("%%EOF\n")
+	origLen := len(buf)
+	buf = append(buf, injected...)
+	tailStart := len(buf)
+	buf = append(buf, tail...)
+
+	brKey := bytes.Index(buf, []byte(sigByteRangeKey))
+	contentsAt := bytes.Index(buf[brKey:], []byte(sigContentsKey+"<")) + brKey
+	open := contentsAt + len(sigContentsKey)
+	closeIdx := bytes.IndexByte(buf[open+1:], '>') + open + 1
+
+	brStr := fmt.Sprintf("[0 %d %d %d %d %d]", open, closeIdx+1, origLen-(closeIdx+1), tailStart, len(tail))
+	brEnd := bytes.IndexByte(buf[brKey:], ']') + brKey + 1
+	if len(brStr) > brEnd-(brKey+len(sigByteRangeKey)) {
+		t.Fatalf("6-span ByteRange %q does not fit in placeholder", brStr)
+	}
+	paddedBR := brStr + strings.Repeat(" ", brEnd-(brKey+len(sigByteRangeKey))-len(brStr))
+	copy(buf[brKey+len(sigByteRangeKey):brEnd], paddedBR)
+
+	// Re-sign over the 3 spans (0..open, closeIdx+1..origLen, tailStart..len(buf)).
+	h := sha256.New()
+	h.Write(buf[:open])
+	h.Write(buf[closeIdx+1 : origLen])
+	h.Write(buf[tailStart:])
+	blob, err := buildCMS(SignOptions{Certificate: cert, Key: key}, h.Sum(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hexBlob := strings.ToUpper(hex.EncodeToString(blob))
+	reserved := closeIdx - open - 1
+	if len(hexBlob) > reserved {
+		t.Fatalf("CMS blob %d > reserved %d", len(hexBlob), reserved)
+	}
+	copy(buf[open+1:closeIdx], hexBlob+strings.Repeat("0", reserved-len(hexBlob)))
+
+	r, err := NewReader(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigs := r.Signatures()
+	if len(sigs) != 1 {
+		t.Fatalf("got %d signatures, want 1", len(sigs))
+	}
+	if sigs[0].CoversWholeFile {
+		t.Error("CoversWholeFile = true for 6-span ByteRange, want false")
+	}
+	if err := sigs[0].Verify(); err == nil {
+		t.Error("Verify() accepted a 6-span ByteRange signature")
+	}
+}
+
+func TestSignatureVerifyAdbePKCS7SHA1WithSignedAttrs(t *testing.T) {
+	cert, key := testSigner(t, "PKCS7 SHA1 Signer")
+	_, signed := signedFixture(t, SignOptions{Certificate: cert, Key: key})
+
+	// Rewrite SubFilter to /adbe.pkcs7.sha1 (preserving length via trailing spaces)
+	// and build a standard adbe.pkcs7.sha1 CMS blob where EncapContentInfo.eContent
+	// holds SHA-1(ByteRange) and SignedAttributes carries messageDigest = SHA-1(eContent).
+	buf := append([]byte(nil), signed...)
+	oldSF := []byte("/adbe.pkcs7.detached")
+	newSF := []byte("/adbe.pkcs7.sha1    ")
+	sfIdx := bytes.Index(buf, oldSF)
+	if sfIdx < 0 {
+		t.Fatal("missing /adbe.pkcs7.detached")
+	}
+	copy(buf[sfIdx:sfIdx+len(oldSF)], newSF)
+
+	brKey := bytes.Index(buf, []byte(sigByteRangeKey))
+	contentsAt := bytes.Index(buf[brKey:], []byte(sigContentsKey+"<")) + brKey
+	open := contentsAt + len(sigContentsKey)
+	closeIdx := bytes.IndexByte(buf[open+1:], '>') + open + 1
+
+	// Compute SHA-1(ByteRange) -> eContent, and SHA-1(eContent) -> messageDigest attr.
+	sh1 := sha1.New()
+	sh1.Write(buf[:open])
+	sh1.Write(buf[closeIdx+1:])
+	fileSHA1 := sh1.Sum(nil)
+
+	eContentOctet, err := asn1.Marshal(fileSHA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eContentHash := sha1.Sum(fileSHA1)
+
+	ctBytes, _ := asn1.Marshal(oidData)
+	mdBytes, _ := asn1.Marshal(eContentHash[:])
+	attr1, _ := asn1.Marshal(attribute{Type: oidContentType, Values: asn1.RawValue{FullBytes: derSet(0x31, [][]byte{ctBytes})}})
+	attr2, _ := asn1.Marshal(attribute{Type: oidMessageDigest, Values: asn1.RawValue{FullBytes: derSet(0x31, [][]byte{mdBytes})}})
+	attrs := [][]byte{attr1, attr2}
+	if bytes.Compare(attrs[0], attrs[1]) > 0 {
+		attrs[0], attrs[1] = attrs[1], attrs[0]
+	}
+	signedForm := derSet(0x31, attrs)
+	signedAttrsImplicit := derSet(0xA0, attrs)
+
+	attrDigest := sha1.Sum(signedForm)
+	sigBytes, err := key.Sign(rand.Reader, attrDigest[:], crypto.SHA1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidBytes, err := asn1.Marshal(issuerAndSerial{
+		Issuer:       asn1.RawValue{FullBytes: cert.RawIssuer},
+		SerialNumber: cert.SerialNumber,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha1Alg := pkix.AlgorithmIdentifier{Algorithm: oidSHA1, Parameters: asn1.NullRawValue}
+	si := signerInfo{
+		Version:            1,
+		SID:                asn1.RawValue{FullBytes: sidBytes},
+		DigestAlgorithm:    sha1Alg,
+		SignedAttrs:        asn1.RawValue{FullBytes: signedAttrsImplicit},
+		SignatureAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidRSA, Parameters: asn1.NullRawValue},
+		Signature:          sigBytes,
+	}
+	sd := signedData{
+		Version:          1,
+		DigestAlgorithms: []pkix.AlgorithmIdentifier{sha1Alg},
+		EncapContentInfo: encapContentInfo{
+			EContentType: oidData,
+			EContent:     asn1.RawValue{Class: asn1.ClassContextSpecific, Tag: 0, IsCompound: true, Bytes: eContentOctet},
+		},
+		Certificates: asn1.RawValue{FullBytes: derSet(0xA0, [][]byte{cert.Raw})},
+		SignerInfos:  []signerInfo{si},
+	}
+	sdBytes, err := asn1.Marshal(sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := asn1.Marshal(contentInfo{
+		ContentType: oidSignedData,
+		Content:     asn1.RawValue{FullBytes: append(derHeader(0xA0, len(sdBytes)), sdBytes...)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hexBlob := strings.ToUpper(hex.EncodeToString(blob))
+	reserved := closeIdx - open - 1
+	copy(buf[open+1:closeIdx], hexBlob+strings.Repeat("0", reserved-len(hexBlob)))
+
+	r, err := NewReader(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigs := r.Signatures()
+	if len(sigs) != 1 || sigs[0].SubFilter != "adbe.pkcs7.sha1" {
+		t.Fatalf("unexpected signatures: %+v", sigs)
+	}
+	if err := sigs[0].Verify(); err != nil {
+		t.Fatalf("Verify() rejected valid adbe.pkcs7.sha1 signature: %v", err)
+	}
+	// Cross-check with Poppler's pdfsig when available.
+	if pdfsig, err := exec.LookPath("pdfsig"); err == nil {
+		p := filepath.Join(t.TempDir(), "pkcs7_sha1.pdf")
+		if err := os.WriteFile(p, buf, 0644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := exec.Command(pdfsig, "-nocert", p).CombinedOutput()
+		if err != nil {
+			t.Fatalf("pdfsig failed on adbe.pkcs7.sha1 fixture: %v\n%s", err, got)
+		}
+		if !strings.Contains(string(got), "Signature is Valid") {
+			t.Errorf("pdfsig did not accept adbe.pkcs7.sha1 fixture:\n%s", got)
+		}
+	}
+	// Tampering the document must cause Verify() to fail.
+	tampered := append([]byte(nil), buf...)
+	idx := bytes.Index(tampered, []byte("This document is signed."))
+	tampered[idx] = 'Z'
+	rt, err := NewReader(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Signatures()[0].Verify(); err == nil {
+		t.Error("Verify() accepted tampered adbe.pkcs7.sha1 document")
 	}
 }
 

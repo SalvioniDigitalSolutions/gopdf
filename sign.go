@@ -102,8 +102,9 @@ func (r *Reader) Signatures() []Signature {
 				}
 			}
 		}
-		if len(s.ByteRange) >= 4 {
-			end := s.ByteRange[len(s.ByteRange)-2] + s.ByteRange[len(s.ByteRange)-1]
+		if len(s.ByteRange) == 4 && s.ByteRange[0] == 0 &&
+			s.ByteRange[1] >= 0 && s.ByteRange[2] >= s.ByteRange[1] && s.ByteRange[3] >= 0 {
+			end := s.ByteRange[2] + s.ByteRange[3]
 			s.CoversWholeFile = end >= len(r.data)-2
 		}
 		s.blob = r.signatureBlob(sig, s.ByteRange)
@@ -377,6 +378,34 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	}
 	fileDigest := h.Sum(nil)
 
+	// When EncapContentInfo carries embedded eContent (e.g. adbe.pkcs7.sha1,
+	// where eContent holds the SHA-1 digest of the ByteRange per ISO 32000-1
+	// §12.8.3.2), verify eContent matches the document digest and then compare
+	// SignedAttributes' messageDigest against H(eContent) per RFC 5652 §5.4.
+	expectedDigest := fileDigest
+	var encap []byte
+	hasEncap := len(sd.EncapContentInfo.EContent.Bytes) > 0
+	if hasEncap {
+		if _, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &encap); err != nil {
+			return nil, nil, fmt.Errorf("gopdf: malformed encapsulated content: %w", err)
+		}
+		wantEncap := fileDigest
+		if s.subFilter == "adbe.pkcs7.sha1" && hashAlg != crypto.SHA1 {
+			sh1 := sha1.New()
+			for i := 0; i < len(s.ByteRange); i += 2 {
+				off, length := s.ByteRange[i], s.ByteRange[i+1]
+				sh1.Write(s.r.data[off : off+length])
+			}
+			wantEncap = sh1.Sum(nil)
+		}
+		if !bytes.Equal(encap, wantEncap) {
+			return nil, nil, errors.New("gopdf: encapsulated digest does not match document")
+		}
+		eh := newHash()
+		eh.Write(encap)
+		expectedDigest = eh.Sum(nil)
+	}
+
 	var signedMsg []byte    // raw message (for Ed25519)
 	var signedDigest []byte // hashed message (for RSA / ECDSA)
 
@@ -415,7 +444,7 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 		if digestCount != 1 {
 			return nil, nil, errors.New("gopdf: CMS signed attributes missing messageDigest")
 		}
-		if !bytes.Equal(gotDigest, fileDigest) {
+		if !bytes.Equal(gotDigest, expectedDigest) {
 			return nil, nil, errors.New("gopdf: document digest does not match signature")
 		}
 		signedMsg = signedForm
@@ -425,18 +454,9 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	} else {
 		// No signed attributes: either adbe.pkcs7.sha1 (digest carried in
 		// EncapContentInfo.EContent) or direct detached signing.
-		if len(sd.EncapContentInfo.EContent.Bytes) > 0 {
-			var encap []byte
-			if _, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &encap); err != nil {
-				return nil, nil, fmt.Errorf("gopdf: malformed encapsulated content: %w", err)
-			}
-			if !bytes.Equal(encap, fileDigest) {
-				return nil, nil, errors.New("gopdf: encapsulated digest does not match document")
-			}
+		if hasEncap {
 			signedMsg = encap
-			sh := newHash()
-			sh.Write(encap)
-			signedDigest = sh.Sum(nil)
+			signedDigest = expectedDigest
 		} else {
 			signedDigest = fileDigest
 			if si.SignatureAlgorithm.Algorithm.Equal(oidEd25519) {
@@ -456,32 +476,23 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	return signer, certs, nil
 }
 
-// validateByteRange checks that br is a valid, non-overlapping sequence of
-// [offset, length] pairs within data and that a standard two-span PDF
-// signature leaves only its hex-encoded /Contents blob unsigned.
+// validateByteRange checks that br has exactly two [offset, length] spans
+// starting at offset 0 within data and leaving only the hex-encoded /Contents
+// signature string in the single unsigned gap.
 func validateByteRange(data []byte, br []int) error {
-	if len(br) < 4 || len(br)%2 != 0 {
-		return errors.New("gopdf: signature has an invalid ByteRange")
+	if len(br) != 4 || br[0] != 0 {
+		return errors.New("gopdf: signature ByteRange must have exactly two spans starting at offset 0")
 	}
-	prevEnd := 0
-	for i := 0; i < len(br); i += 2 {
-		off, length := br[i], br[i+1]
-		if off < 0 || length < 0 || off > len(data) || length > len(data)-off {
-			return errors.New("gopdf: signature ByteRange is out of bounds")
-		}
-		if i > 0 && off < prevEnd {
-			return errors.New("gopdf: signature ByteRange spans overlap")
-		}
-		prevEnd = off + length
+	if br[1] < 0 || br[2] < br[1] || br[3] < 0 ||
+		br[2] > len(data) || br[3] > len(data)-br[2] {
+		return errors.New("gopdf: signature ByteRange is out of bounds")
 	}
-	if len(br) == 4 {
-		gap := bytes.TrimSpace(data[br[0]+br[1] : br[2]])
-		if len(gap) < 2 || gap[0] != '<' || gap[len(gap)-1] != '>' {
-			return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
-		}
-		if _, ok := decodeHexString(gap[1 : len(gap)-1]); !ok {
-			return errors.New("gopdf: unsigned gap in ByteRange contains non-hexadecimal data")
-		}
+	gap := bytes.TrimSpace(data[br[1]:br[2]])
+	if len(gap) < 2 || gap[0] != '<' || gap[len(gap)-1] != '>' {
+		return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
+	}
+	if _, ok := decodeHexString(gap[1 : len(gap)-1]); !ok {
+		return errors.New("gopdf: unsigned gap in ByteRange contains non-hexadecimal data")
 	}
 	return nil
 }
