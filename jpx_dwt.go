@@ -115,9 +115,9 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 					}
 					i := (y-tc.y0)*w + x - tc.x0
 					var v int32
-					if ints[ci] != nil {
+					if ints[ci] != nil && i >= 0 && i < len(ints[ci]) {
 						v = ints[ci][i]
-					} else if floats[ci] != nil {
+					} else if floats[ci] != nil && i >= 0 && i < len(floats[ci]) {
 						f := floats[ci][i]
 						if f >= 0 {
 							v = int32(f + 0.5)
@@ -242,8 +242,10 @@ func jpxInverse53(tc *jpxTileComp) []int32 {
 		if w > 0 && h > 0 {
 			jpxInterleave(res, below, func(i int, b *jpxBand, j int) {
 				if b == nil {
-					out[i] = low[j]
-				} else {
+					if j >= 0 && j < len(low) {
+						out[i] = low[j]
+					}
+				} else if j >= 0 && j < len(b.ints) {
 					out[i] = b.ints[j]
 				}
 			})
@@ -332,8 +334,10 @@ func jpxInverse97(tc *jpxTileComp) []float32 {
 		if w > 0 && h > 0 {
 			jpxInterleave(res, below, func(i int, b *jpxBand, j int) {
 				if b == nil {
-					out[i] = low[j]
-				} else {
+					if j >= 0 && j < len(low) {
+						out[i] = low[j]
+					}
+				} else if j >= 0 && j < len(b.floats) {
 					out[i] = b.floats[j]
 				}
 			})
@@ -453,19 +457,32 @@ func jpxPart2MCTTransform(t *jpxTile, ints [][]int32, floats [][]float32) {
 			if mat == nil && off == nil {
 				continue
 			}
-			// Determine common sample length across referenced input/output components.
+			// Determine common sample length across all referenced input and
+			// output components so no output buffer is sized smaller than its
+			// destination tile-component.
 			nSamp := -1
 			valid := true
-			for _, ci := range st.inputs {
+			checkComp := func(ci int) bool {
 				if ci < 0 || ci >= len(t.comps) {
-					valid = false
-					break
+					return false
 				}
 				tc := t.comps[ci]
 				l := (tc.x1 - tc.x0) * (tc.y1 - tc.y0)
 				if nSamp < 0 {
 					nSamp = l
 				} else if l != nSamp {
+					return false
+				}
+				return true
+			}
+			for _, ci := range st.inputs {
+				if !checkComp(ci) {
+					valid = false
+					break
+				}
+			}
+			for _, co := range st.outputs {
+				if !valid || !checkComp(co) {
 					valid = false
 					break
 				}

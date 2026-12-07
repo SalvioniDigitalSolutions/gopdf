@@ -789,6 +789,15 @@ func (r *Reader) resolveShallow(v any) any {
 	return v
 }
 
+// refFor returns an indirect reference to object num carrying its current
+// generation number from the cross-reference table.
+func (r *Reader) refFor(num int) Ref {
+	if e, ok := r.xref[num]; ok && !e.inObjStm && e.offset >= 0 {
+		return Ref{Num: num, Gen: e.gen}
+	}
+	return Ref{Num: num}
+}
+
 // resolve follows indirect references until a direct value is reached.
 func (r *Reader) resolve(v any) any {
 	for i := 0; i < 32; i++ {

@@ -158,7 +158,8 @@ type jpxDecoder struct {
 	haveCOD, haveQCD   bool
 	tilesX, tilesY     int
 	tiles              map[int]*jpxTile
-	budget             int // code-blocks and precincts still allowed
+	budget             int // approximate bytes still allowed for precincts/blocks/tag-trees
+	packetSteps        int // packet progression iterations still allowed
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -176,10 +177,11 @@ type jpxDecoder struct {
 // decoded under: a picture stored as plain samples could not be larger
 // than this either.
 const (
-	jpxMaxDim     = 1 << 16
-	jpxMaxSamples = maxDecodedStream
-	jpxMaxComps   = 32
-	jpxMaxParts   = 1 << 23 // precincts and code-blocks, all tiles together
+	jpxMaxDim         = 1 << 16
+	jpxMaxSamples     = maxDecodedStream
+	jpxMaxComps       = 32
+	jpxMaxPartBytes   = 32 << 20  // weighted byte cap for precincts, code-blocks, and tag-trees across all tiles
+	jpxMaxPacketSteps = 2_000_000 // cap on packet progression iterations across all POC stretches
 )
 
 // decodeJPX decodes a JPEG 2000 picture, bare or wrapped in its file
@@ -190,7 +192,7 @@ func decodeJPX(data []byte) (*jpxImage, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxParts}
+	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: jpxMaxPacketSteps}
 	if err := d.parse(cs); err != nil {
 		return nil, err
 	}

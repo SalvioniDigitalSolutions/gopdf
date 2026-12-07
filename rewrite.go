@@ -144,7 +144,7 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 	// A comment of high bytes marks the file as binary for transfer tools.
 	ow.Write([]byte{'%', 0xE2, 0xE3, 0xCF, 0xD3, '\n'})
 
-	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
+	ctx := &writeCtx{refsAreLiteral: true, exactReals: true, zeroRefGen: true}
 	offsets := make(map[int]int64, len(nums)+1)
 	for _, num := range nums {
 		obj, err := rw.object(num)

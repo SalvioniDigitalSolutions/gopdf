@@ -142,6 +142,9 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, img := range d.images {
 		beginObj(rs.imageNums[i])
+		// Images are always streams and stay top-level (never packed into /ObjStm),
+		// so any strings in their dictionaries use normal per-object encryption.
+		ow.skipStrEncrypt = false
 		bpc := 8
 		if img.ccittG4 || img.jbig2 {
 			bpc = 1
@@ -178,29 +181,25 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 			// JPEG data is embedded as-is and must not be
 			// double-compressed (but is still encrypted).
 			extra += "/Filter /DCTDecode "
-			data := ow.encryptBytes(img.data, ow.stmMethod())
-			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
-			ow.Write(data)
-			ow.str("\nendstream\n")
+			if err := ow.writeStream(extra, img.data, false); err != nil {
+				return err
+			}
 		} else if img.ccittG4 {
 			extra += fmt.Sprintf("/Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns %d /Rows %d /EndOfBlock true >> ",
 				img.width, img.height)
-			data := ow.encryptBytes(img.data, ow.stmMethod())
-			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
-			ow.Write(data)
-			ow.str("\nendstream\n")
+			if err := ow.writeStream(extra, img.data, false); err != nil {
+				return err
+			}
 		} else if img.jbig2 {
 			extra += "/Filter /JBIG2Decode "
-			data := ow.encryptBytes(img.data, ow.stmMethod())
-			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
-			ow.Write(data)
-			ow.str("\nendstream\n")
+			if err := ow.writeStream(extra, img.data, false); err != nil {
+				return err
+			}
 		} else if img.jpx {
 			extra += "/Filter /JPXDecode "
-			data := ow.encryptBytes(img.data, ow.stmMethod())
-			ow.printf("<< %s/Length %d >>\nstream\n", extra, len(data))
-			ow.Write(data)
-			ow.str("\nendstream\n")
+			if err := ow.writeStream(extra, img.data, false); err != nil {
+				return err
+			}
 		} else if err := ow.writeStream(extra, img.data, d.Compress); err != nil {
 			return err
 		}
@@ -369,6 +368,7 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, xo := range d.xobjects {
 		beginObj(rs.xobjNums[i])
+		ow.skipStrEncrypt = false
 		var extra strings.Builder
 		fmt.Fprintf(&extra, "/Type /XObject /Subtype /Form /BBox [%s %s %s %s] ",
 			fl(xo.bbox[0]), fl(xo.bbox[1]), fl(xo.bbox[2]), fl(xo.bbox[3]))

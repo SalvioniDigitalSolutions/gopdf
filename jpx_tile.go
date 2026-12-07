@@ -111,6 +111,9 @@ func (d *jpxDecoder) layout(t *jpxTile) error {
 
 	for ci, c := range d.comps {
 		cod, quant := t.params.cod[ci], t.params.qcd[ci]
+		if cod.atkIndex > 0 && t.params.atk != nil && t.params.atk[cod.atkIndex] != nil {
+			cod.reversible = t.params.atk[cod.atkIndex].reversible
+		}
 		tc := &jpxTileComp{
 			x0: jpxCeilDiv(t.x0, c.dx), y0: jpxCeilDiv(t.y0, c.dy),
 			x1: jpxCeilDiv(t.x1, c.dx), y1: jpxCeilDiv(t.y1, c.dy),
@@ -209,11 +212,15 @@ func jpxQuantize(b *jpxBand, r, depth int, cod jpxCoding, q jpxQuant) error {
 // layoutPrecincts cuts a resolution into precincts and each precinct's
 // share of each sub-band into code-blocks.
 func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int, res *jpxRes) error {
-	n := res.pw * res.ph
-	if n == 0 {
+	if res.pw <= 0 || res.ph <= 0 {
 		return nil
 	}
-	if d.budget -= n; d.budget < 0 {
+	perPrecinct := 64 + len(res.bands)*96
+	if res.pw > d.budget/perPrecinct/res.ph {
+		return errJPX
+	}
+	n := res.pw * res.ph
+	if d.budget -= n * perPrecinct; d.budget < 0 {
 		return errJPX
 	}
 	// A precinct is a square of the resolution; in a sub-band above the
@@ -241,10 +248,15 @@ func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int
 				bx0, by0 := jpxFloorPow2(x0, cbx), jpxFloorPow2(y0, cby)
 				pb.cw = jpxCeilPow2(x1, cbx) - bx0
 				pb.ch = jpxCeilPow2(y1, cby) - by0
-				if d.budget -= pb.cw * pb.ch; d.budget < 0 {
+				const perBlock = 128 // jpxBlock + tag-tree nodes
+				if pb.cw <= 0 || pb.ch <= 0 || d.budget < 128 || pb.cw > (d.budget-128)/perBlock/pb.ch {
 					return errJPX
 				}
-				pb.blocks = make([]jpxBlock, pb.cw*pb.ch)
+				nb := pb.cw * pb.ch
+				if d.budget -= 128 + nb*perBlock; d.budget < 0 {
+					return errJPX
+				}
+				pb.blocks = make([]jpxBlock, nb)
 				for k := range pb.blocks {
 					bx, by := bx0+k%pb.cw, by0+k/pb.cw
 					pb.blocks[k] = jpxBlock{
@@ -390,6 +402,9 @@ func (d *jpxDecoder) readPackets(t *jpxTile) {
 		}}
 	}
 	for _, s := range stretches {
+		if d.packetSteps <= 0 {
+			return
+		}
 		s.res1 = min(s.res1, maxRes)
 		s.comp1 = min(s.comp1, len(t.comps))
 		s.layers = min(s.layers, t.params.layers)
@@ -405,6 +420,12 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 	// A packet is read once: a precinct's layers come in order, and a
 	// stretch takes only the ones no earlier stretch took.
 	packet := func(l, r, c, p int) bool {
+		if d.packetSteps--; d.packetSteps < 0 {
+			return false
+		}
+		if br.eof && t.hdr.eof {
+			return false
+		}
 		tc := t.comps[c]
 		if r >= len(tc.res) || p >= len(tc.res[r].precincts) {
 			return true
@@ -456,6 +477,9 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		for c := s.comp0; c < s.comp1; c++ {
 			for r := s.res0; r < s.res1 && r < len(t.comps[c].res); r++ {
 				for p, pr := range t.comps[c].res[r].precincts {
+					if d.packetSteps--; d.packetSteps < 0 {
+						return false
+					}
 					slots = append(slots, slot{r, c, p, pr.refX, pr.refY})
 				}
 			}

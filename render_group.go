@@ -95,16 +95,18 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		// An isolated group starts from nothing. A knockout group that
 		// is not isolated starts from the page, which is what it knocks
 		// out of; the copy is what lets each operation cover the last.
-		dst:        rn.groupCanvas(kind),
-		baseCTM:    rn.baseCTM,
-		maskDepth:  rn.maskDepth,
-		groupDepth: rn.groupDepth + 1,
-		blendSpace: kind.blendCS,
-		oiGray:     rn.oiGray,
-		oiRGB:      rn.oiRGB,
-		oiCMYK:     rn.oiCMYK,
-		hidden:     rn.hidden,
-		text:       textRenderer{fonts: rn.text.fonts, info: rn.text.info},
+		dst:            rn.groupCanvas(kind),
+		baseCTM:        rn.baseCTM,
+		maskDepth:      rn.maskDepth,
+		patternDepth:   rn.patternDepth,
+		activePatterns: rn.activePatterns,
+		groupDepth:     rn.groupDepth + 1,
+		blendSpace:     kind.blendCS,
+		oiGray:         rn.oiGray,
+		oiRGB:          rn.oiRGB,
+		oiCMYK:         rn.oiCMYK,
+		hidden:         rn.hidden,
+		text:           textRenderer{fonts: rn.text.fonts, info: rn.text.info},
 	}
 	if !kind.isolated {
 		sub.groupShape = make([]float32, rn.w*rn.h)

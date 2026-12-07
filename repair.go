@@ -38,8 +38,8 @@ func (r *Reader) patchXref() bool {
 	}
 	found := r.scanObjects()
 	for _, num := range bad {
-		if off, ok := found[num]; ok {
-			r.xref[num] = xrefEntry{offset: off}
+		if s, ok := found[num]; ok {
+			r.xref[num] = xrefEntry{offset: s.offset, gen: s.gen}
 		} else {
 			// Nothing of that number is in the file; it reads as null.
 			r.xref[num] = xrefEntry{offset: -1}
@@ -47,9 +47,9 @@ func (r *Reader) patchXref() bool {
 	}
 	// An object the table never mentioned is still worth having, so long
 	// as it does not displace one the table located correctly.
-	for num, off := range found {
+	for num, s := range found {
 		if _, ok := r.xref[num]; !ok {
-			r.xref[num] = xrefEntry{offset: off}
+			r.xref[num] = xrefEntry{offset: s.offset, gen: s.gen}
 		}
 	}
 	return true
@@ -82,8 +82,8 @@ func (r *Reader) reconstructXref() error {
 	}
 
 	r.xref = make(map[int]xrefEntry, len(found))
-	for num, off := range found {
-		r.xref[num] = xrefEntry{offset: off}
+	for num, s := range found {
+		r.xref[num] = xrefEntry{offset: s.offset, gen: s.gen}
 	}
 	var objStmNums []int
 	r.cache = make(map[int]any)
@@ -118,11 +118,16 @@ func (r *Reader) reconstructXref() error {
 	return nil
 }
 
+type scannedObj struct {
+	offset int64
+	gen    int
+}
+
 // scanObjects finds every "N G obj" header in the file and maps the
-// object number to where its header starts. A later definition wins,
-// which is what an incremental update means.
-func (r *Reader) scanObjects() map[int]int64 {
-	found := make(map[int]int64)
+// object number to its offset and generation number. A later definition
+// wins, which is what an incremental update means.
+func (r *Reader) scanObjects() map[int]scannedObj {
+	found := make(map[int]scannedObj)
 	for pos := 0; pos < len(r.data); {
 		i := bytes.Index(r.data[pos:], []byte("obj"))
 		if i < 0 {
@@ -130,20 +135,20 @@ func (r *Reader) scanObjects() map[int]int64 {
 		}
 		at := pos + i
 		pos = at + 3
-		if num, off, ok := objectHeaderBefore(r.data, at); ok {
-			found[num] = off
+		if num, gen, off, ok := objectHeaderBefore(r.data, at); ok {
+			found[num] = scannedObj{offset: off, gen: gen}
 		}
 	}
 	return found
 }
 
 // objectHeaderBefore reads the "N G" preceding an "obj" keyword at at,
-// returning the object number and the offset the header starts at.
-func objectHeaderBefore(data []byte, at int) (num int, off int64, ok bool) {
+// returning the object number, generation number, and the offset the header starts at.
+func objectHeaderBefore(data []byte, at int) (num int, gen int, off int64, ok bool) {
 	// Only whitespace may separate the generation number from "obj".
 	i := at - 1
 	if i < 0 || !isWS(data[i]) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	for i >= 0 && isWS(data[i]) {
 		i--
@@ -153,11 +158,18 @@ func objectHeaderBefore(data []byte, at int) (num int, off int64, ok bool) {
 		i--
 	}
 	genStart := i + 1
-	if genStart == genEnd {
-		return 0, 0, false
+	if genStart == genEnd || genEnd-genStart > 5 {
+		return 0, 0, 0, false
+	}
+	g := 0
+	for _, c := range data[genStart:genEnd] {
+		g = g*10 + int(c-'0')
+	}
+	if g > 65535 {
+		return 0, 0, 0, false
 	}
 	if i < 0 || !isWS(data[i]) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	for i >= 0 && isWS(data[i]) {
 		i--
@@ -168,20 +180,20 @@ func objectHeaderBefore(data []byte, at int) (num int, off int64, ok bool) {
 	}
 	numStart := i + 1
 	if numStart == numEnd || numEnd-numStart > 10 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	// The number must start a token, not end a longer one.
 	if numStart > 0 && !isWS(data[numStart-1]) && !isDelim(data[numStart-1]) {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	n := 0
 	for _, c := range data[numStart:numEnd] {
 		n = n*10 + int(c-'0')
 	}
 	if n <= 0 || n > maxObjects {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return n, int64(numStart), true
+	return n, g, int64(numStart), true
 }
 
 // objectIsType reports whether an object is a dictionary or stream with
@@ -242,7 +254,7 @@ func (r *Reader) recoverTrailer() {
 			if !r.objectIsType(num, "XRef") {
 				continue
 			}
-			if s, ok := r.resolve(Ref{Num: num}).(*rawStream); ok {
+			if s, ok := r.resolve(r.refFor(num)).(*rawStream); ok {
 				r.mergeTrailer(s.dict)
 			}
 		}
@@ -250,7 +262,7 @@ func (r *Reader) recoverTrailer() {
 	if r.trailer["Root"] == nil {
 		for _, num := range r.newestFirst() {
 			if r.objectIsType(num, "Catalog") {
-				r.trailer["Root"] = Ref{Num: num}
+				r.trailer["Root"] = r.refFor(num)
 				break
 			}
 		}

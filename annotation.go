@@ -555,14 +555,54 @@ func (p *Page) AddFreeText(x, y, w, h float64, text string, opts NoteOptions) {
 		c = RGB(255, 250, 220)
 	}
 	d := annotBase(AnnotFreeText, rect, text, opts, c)
+	const fontSize = 10.0
 	d["DA"] = String("/Helv 10 Tf 0 0 0 rg")
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s rg 0 0 %s %s re f 0 0 0 RG 0.5 w 0.25 0.25 %s %s re S\n",
 		c.components(), fl(w), fl(h), fl(w-0.5), fl(h-0.5))
+	if text != "" {
+		pad := 3.0
+		maxW := w - 2*pad
+		if maxW < 4 {
+			maxW = 4
+		}
+		lines := wrapFormLines(text, maxW, func(s string) float64 {
+			return Helvetica.TextWidth(s, fontSize)
+		})
+		leading := fontSize * 1.2
+		b.WriteString("q\n")
+		fmt.Fprintf(&b, "0 0 %s %s re W n\n", fl(w), fl(h))
+		fmt.Fprintf(&b, "BT\n/Helv %s Tf\n0 0 0 rg\n", fl(fontSize))
+		ty := h - pad - fontSize*0.85
+		for i, line := range lines {
+			if ty < -fontSize {
+				break
+			}
+			if i == 0 {
+				fmt.Fprintf(&b, "%s %s Td\n", fl(pad), fl(ty))
+			} else {
+				fmt.Fprintf(&b, "0 %s Td\n", fl(-leading))
+			}
+			fmt.Fprintf(&b, "(%s) Tj\n", escapeString(winAnsiEncode(line)))
+			ty -= leading
+		}
+		b.WriteString("ET\nQ\n")
+	}
+	res := Dict{
+		"Font": Dict{
+			"Helv": Dict{
+				"Type":     Name("Font"),
+				"Subtype":  Name("Type1"),
+				"BaseFont": Name("Helvetica"),
+				"Encoding": Name("WinAnsiEncoding"),
+			},
+		},
+	}
 	p.annots = append(p.annots, &pendingAnnot{
-		dict: d,
-		ap:   []byte(b.String()),
-		bbox: [4]float64{0, 0, w, h},
+		dict:        d,
+		ap:          []byte(b.String()),
+		bbox:        [4]float64{0, 0, w, h},
+		apResources: res,
 	})
 }
 
@@ -715,11 +755,47 @@ func (p *Page) AddStamp(x, y, w, h float64, stampName, contents string, opts Not
 	d["Name"] = Name(stampName)
 	var b strings.Builder
 	fmt.Fprintf(&b, "/GS gs\n%s RG 2 w 2 2 %s %s re S\n", c.components(), fl(w-4), fl(h-4))
+	label := strings.ToUpper(stampName)
+	fontSize := h * 0.55
+	if fontSize > 24 {
+		fontSize = 24
+	}
+	if fontSize < 6 {
+		fontSize = 6
+	}
+	availW := w - 10
+	if availW > 4 {
+		if tw := HelveticaBold.TextWidth(label, fontSize); tw > availW && tw > 0 {
+			fontSize = fontSize * availW / tw
+		}
+	}
+	if fontSize < 4 {
+		fontSize = 4
+	}
+	tw := HelveticaBold.TextWidth(label, fontSize)
+	tx := (w - tw) / 2
+	if tx < 3 {
+		tx = 3
+	}
+	ty := (h - fontSize*0.72) / 2
+	b.WriteString("q\n")
+	fmt.Fprintf(&b, "0 0 %s %s re W n\n", fl(w), fl(h))
+	fmt.Fprintf(&b, "BT\n/HelvB %s Tf\n%s rg\n%s %s Td\n(%s) Tj\nET\nQ\n",
+		fl(fontSize), c.components(), fl(tx), fl(ty), escapeString(winAnsiEncode(label)))
+	res := markupResources(AnnotStamp, alpha)
+	res["Font"] = Dict{
+		"HelvB": Dict{
+			"Type":     Name("Font"),
+			"Subtype":  Name("Type1"),
+			"BaseFont": Name("Helvetica-Bold"),
+			"Encoding": Name("WinAnsiEncoding"),
+		},
+	}
 	p.annots = append(p.annots, &pendingAnnot{
 		dict:        d,
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, w, h},
-		apResources: markupResources(AnnotStamp, alpha),
+		apResources: res,
 	})
 }
 
@@ -889,6 +965,7 @@ func writeAnnotation(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot,
 		return nil
 	}
 	beginObj(a.apNum)
+	ow.skipStrEncrypt = false
 	var extra strings.Builder
 	fmt.Fprintf(&extra, "/Type /XObject /Subtype /Form /BBox [%s %s %s %s] ",
 		fl(a.bbox[0]), fl(a.bbox[1]), fl(a.bbox[2]), fl(a.bbox[3]))

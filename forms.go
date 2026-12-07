@@ -73,6 +73,7 @@ type widget struct {
 	da         string     // default appearance string
 	quad       int        // 0 left, 1 centre, 2 right
 	onState    Name       // the "on" state of a checkbox or radio button
+	richText   bool       // Ff bit 26 (1 << 25): ISO 32000-1 Table 228 RichText
 }
 
 // HasForm reports whether the document has an interactive form.
@@ -297,6 +298,7 @@ func (r *Reader) formWidgets() []*widget {
 				da:         da,
 				quad:       inh.quad,
 				onState:    onStateOf(r, ad),
+				richText:   inh.flags&(1<<25) != 0,
 			})
 		}
 	}

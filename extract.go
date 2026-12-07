@@ -247,16 +247,32 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		dst, hasDst := targetBuf()
 		mcStack = mcStack[:n-1]
 		if top.hasActual && top.spanCodes > 0 && hasDst && dst.Len() <= maxExtractedText {
-			text := top.spanGlyphs.String()
-			if top.isAbbrev || replacementReads(top.actualText, text) {
+			glyphText := top.spanGlyphs.String()
+			rev := activeReversed()
+			usedActual := top.isAbbrev || replacementReads(top.actualText, glyphText)
+			if rev != nil && !usedActual && saysSomething(top.actualText) {
+				usedActual = true
+			}
+			text := glyphText
+			if usedActual {
 				text = top.actualText
 			}
 			if text != "" {
-				if rev := activeReversed(); rev != nil {
+				if rev != nil {
 					if rev.revBuf.Len() == 0 && len(top.spanLead) == 1 {
 						rev.revSep = top.spanLead[0]
+					} else if rev.revBuf.Len() > 0 && top.spanLead != "" {
+						rev.revBuf.WriteString(top.spanLead)
 					}
-					rev.revBuf.WriteString(text)
+					if usedActual {
+						// ISO 32000-1 §14.9.4 & §14.8.2.3.3: /ActualText and /E
+						// are already in logical reading order, so pre-reverse
+						// them before appending to revBuf so the enclosing
+						// /ReversedChars reversal restores the logical string.
+						rev.revBuf.WriteString(reverseRunes(text))
+					} else {
+						rev.revBuf.WriteString(text)
+					}
 				} else {
 					dst.WriteString(top.spanLead)
 					dst.WriteString(text)

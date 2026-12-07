@@ -695,13 +695,13 @@ func TestFinal2OpenTypeHVARVVARMVARAndGSUBGPOS(t *testing.T) {
 	chainFmt2.Write(rs6.Bytes())
 
 	lk0 := gsubLookup{typ: 1}
-	parseGSUBSingleInto(buildSingleSub(10, 20), 0, &lk0)
+	parseGSUBSingleInto(buildSingleSub(10, 20), 0, &lk0, &otParseBudget{rem: maxOTLayoutEntries})
 	lk1 := gsubLookup{typ: 5}
-	parseGSUBContextSubtable(ctxFmt2.Bytes(), 0, &lk1)
+	parseGSUBContextSubtable(ctxFmt2.Bytes(), 0, &lk1, &otParseBudget{rem: maxOTLayoutEntries})
 	lk2 := gsubLookup{typ: 6}
-	parseGSUBChainContextSubtable(chainFmt2.Bytes(), 0, &lk2)
+	parseGSUBChainContextSubtable(chainFmt2.Bytes(), 0, &lk2, &otParseBudget{rem: maxOTLayoutEntries})
 	lk3 := gsubLookup{typ: 1}
-	parseGSUBSingleInto(buildSingleSub(30, 40), 0, &lk3)
+	parseGSUBSingleInto(buildSingleSub(30, 40), 0, &lk3, &otParseBudget{rem: maxOTLayoutEntries})
 
 	tfLayout := &ttfFont{
 		numGlyphs: 100,
@@ -855,7 +855,7 @@ func TestFinal2OpenTypeHVARVVARMVARAndGSUBGPOS(t *testing.T) {
 	gpos.Write(lkList.Bytes())
 
 	tfGPOS := &ttfFont{numGlyphs: 100, tables: map[string][]byte{"GPOS": gpos.Bytes()}}
-	tfGPOS.parseGPOSAllLookups()
+	tfGPOS.parseGPOSAllLookups(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tfGPOS.numGlyphs})
 	adj := tfGPOS.applyGPOS([]uint16{6, 5, 10, 11, 50, 51})
 	// gid 6: SinglePos2 xAdv=-30; gid 5: SinglePos1 xAdv=+40 + ContextPos(+40) = +80, xPlace=+20
 	if adj[0].xAdv != -30 || adj[1].xAdv != 80 || adj[1].xPlace != 20 {
@@ -1457,7 +1457,7 @@ func TestFinal2EdgeCases(t *testing.T) {
 	gposExt.Write(lList.Bytes())
 
 	tfExt := &ttfFont{numGlyphs: 10, unitsPerEm: 1000, tables: map[string][]byte{"GPOS": gposExt.Bytes()}}
-	tfExt.parseGPOSAllLookups()
+	tfExt.parseGPOSAllLookups(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tfExt.numGlyphs})
 	adjExt := tfExt.applyGPOS([]uint16{1, 2})
 	if adjExt[0].xAdv != -25 || adjExt[1].xPlace != 5 {
 		t.Errorf("GPOS Extension->PairPos = %+v, want [0].xAdv=-25 [1].xPlace=5", adjExt)

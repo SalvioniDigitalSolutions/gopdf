@@ -5,6 +5,7 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
@@ -46,6 +47,8 @@ type TimestampInfo struct {
 	Certificates []*x509.Certificate
 	// Raw is the DER-encoded RFC 3161 TimeStampToken (CMS ContentInfo).
 	Raw []byte
+
+	imprintAlgOID asn1.ObjectIdentifier
 }
 
 type messageImprintASN1 struct {
@@ -85,6 +88,8 @@ type LocalTimestampOptions struct {
 
 func newHashForCrypto(h crypto.Hash) hash.Hash {
 	switch h {
+	case crypto.SHA1:
+		return sha1.New()
 	case crypto.SHA384:
 		return sha512.New384()
 	case crypto.SHA512:
@@ -130,7 +135,7 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 
 	hAlg := opts.Hash
 	switch hAlg {
-	case crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_384, crypto.SHA3_512:
+	case crypto.SHA1, crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_384, crypto.SHA3_512:
 	default:
 		hAlg = crypto.SHA256
 	}
@@ -401,6 +406,7 @@ func parseTimestampToken(raw []byte) (*TimestampInfo, *signedData, error) {
 		TSA:             tsa,
 		Certificates:    certs,
 		Raw:             append([]byte(nil), raw...),
+		imprintAlgOID:   tst.MessageImprint.HashAlgorithm.Algorithm,
 	}, sd, nil
 }
 
@@ -533,7 +539,18 @@ func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate,
 	}
 
 	// 2. Verify MessageImprint binds the outer signature bytes (or document ByteRange).
-	impHash := newHashForCrypto(ts.DigestAlgorithm)
+	// Resolve the exact hash constructor from the TSTInfo OID so SHA-1, SHA-2,
+	// SHA-3, and SHAKE256 are all hashed with their true algorithm.
+	var impHash hash.Hash
+	if len(ts.imprintAlgOID) > 0 {
+		_, impNewHash, err := cmsDigestHash(ts.imprintAlgOID)
+		if err != nil {
+			return nil, nil, err
+		}
+		impHash = impNewHash()
+	} else {
+		impHash = newHashForCrypto(ts.DigestAlgorithm)
+	}
 	if s.subFilter == "ETSI.RFC3161" {
 		if s.r == nil {
 			return nil, nil, errors.New("gopdf: signature not bound to document")

@@ -453,6 +453,13 @@ func (c *cffOutlines) outlineWithSeac(gid uint16, allowSeac bool) *glyphOutline 
 				vsIdx = c.fdVSIndex[fd]
 			}
 		}
+	} else {
+		if local == nil && len(c.fdSubrs) > 0 {
+			local = c.fdSubrs[0]
+		}
+		if len(c.fdVSIndex) > 0 {
+			vsIdx = c.fdVSIndex[0]
+		}
 	}
 	r := &type2Run{font: c, local: local, inSeac: !allowSeac, haveW: c.isCFF2, vsIndex: vsIdx}
 	r.exec(c.charstrings[gid], 0)

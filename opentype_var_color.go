@@ -802,22 +802,24 @@ func (f *ttfFont) addColorGlyphComponents(glyphs map[uint16]bool) {
 	for gid := range glyphs {
 		snapshot = append(snapshot, gid)
 	}
+	visited := make(map[int]bool)
 	for _, gid := range snapshot {
 		for _, lr := range f.colorGlyphLayers(gid) {
 			glyphs[lr.GlyphID] = true
 		}
 		if pOff, ok := f.colorData.v1Bases[gid]; ok {
-			f.collectColrV1Glyphs(pOff, glyphs, 0)
+			f.collectColrV1Glyphs(pOff, glyphs, visited, 0)
 		}
 	}
 	f.addComponents(glyphs)
 }
 
-func (f *ttfFont) collectColrV1Glyphs(off int, glyphs map[uint16]bool, depth int) {
+func (f *ttfFont) collectColrV1Glyphs(off int, glyphs map[uint16]bool, visited map[int]bool, depth int) {
 	cd := f.colorData
-	if cd == nil || off < 0 || off >= len(cd.v1Raw) || depth > 32 {
+	if cd == nil || off < 0 || off >= len(cd.v1Raw) || depth > 32 || visited[off] {
 		return
 	}
+	visited[off] = true
 	d := cd.v1Raw
 	fmtByte := d[off]
 	switch fmtByte {
@@ -828,7 +830,7 @@ func (f *ttfFont) collectColrV1Glyphs(off int, glyphs map[uint16]bool, depth int
 		n := int(d[off+1])
 		first := int(be32(d, off+2))
 		for i := 0; i < n && first+i < len(cd.v1Layers); i++ {
-			f.collectColrV1Glyphs(cd.v1Layers[first+i], glyphs, depth+1)
+			f.collectColrV1Glyphs(cd.v1Layers[first+i], glyphs, visited, depth+1)
 		}
 	case 10: // PaintGlyph
 		if off+6 > len(d) {
@@ -836,26 +838,30 @@ func (f *ttfFont) collectColrV1Glyphs(off int, glyphs map[uint16]bool, depth int
 		}
 		gid := be16(d, off+4)
 		glyphs[gid] = true
-		f.collectColrV1Glyphs(off+be24(d, off+1), glyphs, depth+1)
+		f.collectColrV1Glyphs(off+be24(d, off+1), glyphs, visited, depth+1)
 	case 11: // PaintColrGlyph
 		if off+3 > len(d) {
 			return
 		}
 		gid := be16(d, off+1)
 		if pOff, ok := cd.v1Bases[gid]; ok {
-			f.collectColrV1Glyphs(pOff, glyphs, depth+1)
+			f.collectColrV1Glyphs(pOff, glyphs, visited, depth+1)
 		}
 	case 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31:
 		if off+4 <= len(d) {
-			f.collectColrV1Glyphs(off+be24(d, off+1), glyphs, depth+1)
+			f.collectColrV1Glyphs(off+be24(d, off+1), glyphs, visited, depth+1)
 		}
 	case 32: // PaintComposite
 		if off+8 <= len(d) {
-			f.collectColrV1Glyphs(off+be24(d, off+5), glyphs, depth+1)
-			f.collectColrV1Glyphs(off+be24(d, off+1), glyphs, depth+1)
+			f.collectColrV1Glyphs(off+be24(d, off+5), glyphs, visited, depth+1)
+			f.collectColrV1Glyphs(off+be24(d, off+1), glyphs, visited, depth+1)
 		}
 	}
 }
+
+// maxColrV1Visits caps total paint-graph node visits while evaluating one
+// COLR v1 glyph so a crafted deep DAG cannot blow up exponentially (e.g. 255^32).
+const maxColrV1Visits = 4096
 
 // evalColrV1 walks a COLR v1 paint graph starting at gid and emits flattened
 // solid/gradient draw commands in back-to-front painting order.
@@ -864,7 +870,9 @@ func (f *ttfFont) evalColrV1(gid uint16, fg [3]float64, fgAlpha float64) []colrV
 		return nil
 	}
 	var out []colrV1Command
-	f.walkColrV1(f.colorData.v1Bases[gid], identityMatrix, blendNormal, fg, fgAlpha, &out, 0)
+	onStack := make(map[int]bool)
+	budget := maxColrV1Visits
+	f.walkColrV1(f.colorData.v1Bases[gid], identityMatrix, blendNormal, fg, fgAlpha, &out, onStack, &budget, 0)
 	return out
 }
 
@@ -943,11 +951,14 @@ func colrCompositeToBlend(mode uint8) blendMode {
 	}
 }
 
-func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float64, fgAlpha float64, out *[]colrV1Command, depth int) {
+func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float64, fgAlpha float64, out *[]colrV1Command, onStack map[int]bool, budget *int, depth int) {
 	cd := f.colorData
-	if cd == nil || off < 0 || off >= len(cd.v1Raw) || depth > 32 {
+	if cd == nil || off < 0 || off >= len(cd.v1Raw) || depth > 32 || onStack[off] || *budget <= 0 {
 		return
 	}
+	*budget--
+	onStack[off] = true
+	defer delete(onStack, off)
 	d := cd.v1Raw
 	fmtByte := d[off]
 	switch fmtByte {
@@ -957,8 +968,8 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		}
 		n := int(d[off+1])
 		first := int(be32(d, off+2))
-		for i := 0; i < n && first+i < len(cd.v1Layers); i++ {
-			f.walkColrV1(cd.v1Layers[first+i], curMat, mode, fg, fgAlpha, out, depth+1)
+		for i := 0; i < n && first+i < len(cd.v1Layers) && *budget > 0; i++ {
+			f.walkColrV1(cd.v1Layers[first+i], curMat, mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
 	case 10: // PaintGlyph
 		if off+6 > len(d) {
@@ -966,14 +977,14 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		}
 		paintOff := off + be24(d, off+1)
 		gid := be16(d, off+4)
-		f.emitColrV1GlyphPaint(gid, curMat, paintOff, curMat, mode, fg, fgAlpha, out, depth+1)
+		f.emitColrV1GlyphPaint(gid, curMat, paintOff, curMat, mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 11: // PaintColrGlyph
 		if off+3 > len(d) {
 			return
 		}
 		gid := be16(d, off+1)
 		if pOff, ok := cd.v1Bases[gid]; ok {
-			f.walkColrV1(pOff, curMat, mode, fg, fgAlpha, out, depth+1)
+			f.walkColrV1(pOff, curMat, mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
 	case 12, 13: // PaintTransform / PaintVarTransform
 		if off+7 > len(d) {
@@ -987,7 +998,7 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 				fixed1616(d, tOff+8), fixed1616(d, tOff+12),
 				fixed1616(d, tOff+16), fixed1616(d, tOff+20),
 			}
-			f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+			f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
 	case 14, 15: // PaintTranslate / PaintVarTranslate
 		if off+8 > len(d) {
@@ -996,14 +1007,14 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		child := off + be24(d, off+1)
 		dx := float64(int16(be16(d, off+4)))
 		dy := float64(int16(be16(d, off+6)))
-		f.walkColrV1(child, matrix{1, 0, 0, 1, dx, dy}.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, matrix{1, 0, 0, 1, dx, dy}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 16, 17: // PaintScale / PaintVarScale
 		if off+8 > len(d) {
 			return
 		}
 		child := off + be24(d, off+1)
 		sx, sy := f2dot14(d, off+4), f2dot14(d, off+6)
-		f.walkColrV1(child, matrix{sx, 0, 0, sy, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, matrix{sx, 0, 0, sy, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 18, 19: // PaintScaleAroundCenter
 		if off+12 > len(d) {
 			return
@@ -1012,14 +1023,14 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		sx, sy := f2dot14(d, off+4), f2dot14(d, off+6)
 		cx, cy := float64(int16(be16(d, off+8))), float64(int16(be16(d, off+10)))
 		m := matrix{sx, 0, 0, sy, cx - sx*cx, cy - sy*cy}
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 20, 21: // PaintScaleUniform
 		if off+6 > len(d) {
 			return
 		}
 		child := off + be24(d, off+1)
 		s := f2dot14(d, off+4)
-		f.walkColrV1(child, matrix{s, 0, 0, s, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, matrix{s, 0, 0, s, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 22, 23: // PaintScaleUniformAroundCenter
 		if off+10 > len(d) {
 			return
@@ -1028,7 +1039,7 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		s := f2dot14(d, off+4)
 		cx, cy := float64(int16(be16(d, off+6))), float64(int16(be16(d, off+8)))
 		m := matrix{s, 0, 0, s, cx - s*cx, cy - s*cy}
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 24, 25: // PaintRotate
 		if off+6 > len(d) {
 			return
@@ -1036,7 +1047,7 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		child := off + be24(d, off+1)
 		rad := f2dot14(d, off+4) * math.Pi
 		c, s := math.Cos(rad), math.Sin(rad)
-		f.walkColrV1(child, matrix{c, s, -s, c, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, matrix{c, s, -s, c, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 26, 27: // PaintRotateAroundCenter
 		if off+10 > len(d) {
 			return
@@ -1046,7 +1057,7 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		cx, cy := float64(int16(be16(d, off+6))), float64(int16(be16(d, off+8)))
 		c, s := math.Cos(rad), math.Sin(rad)
 		m := matrix{1, 0, 0, 1, -cx, -cy}.mul(matrix{c, s, -s, c, 0, 0}).mul(matrix{1, 0, 0, 1, cx, cy})
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 28, 29: // PaintSkew
 		if off+8 > len(d) {
 			return
@@ -1054,7 +1065,7 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		child := off + be24(d, off+1)
 		tx := math.Tan(-f2dot14(d, off+4) * math.Pi)
 		ty := math.Tan(f2dot14(d, off+6) * math.Pi)
-		f.walkColrV1(child, matrix{1, ty, tx, 1, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, matrix{1, ty, tx, 1, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 30, 31: // PaintSkewAroundCenter
 		if off+12 > len(d) {
 			return
@@ -1064,7 +1075,7 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		ty := math.Tan(f2dot14(d, off+6) * math.Pi)
 		cx, cy := float64(int16(be16(d, off+8))), float64(int16(be16(d, off+10)))
 		m := matrix{1, 0, 0, 1, -cx, -cy}.mul(matrix{1, ty, tx, 1, 0, 0}).mul(matrix{1, 0, 0, 1, cx, cy})
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, depth+1)
+		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 32: // PaintComposite
 		if off+8 > len(d) {
 			return
@@ -1072,16 +1083,19 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		srcOff := off + be24(d, off+1)
 		compMode := d[off+4]
 		bgOff := off + be24(d, off+5)
-		f.walkColrV1(bgOff, curMat, mode, fg, fgAlpha, out, depth+1)
-		f.walkColrV1(srcOff, curMat, colrCompositeToBlend(compMode), fg, fgAlpha, out, depth+1)
+		f.walkColrV1(bgOff, curMat, mode, fg, fgAlpha, out, onStack, budget, depth+1)
+		f.walkColrV1(srcOff, curMat, colrCompositeToBlend(compMode), fg, fgAlpha, out, onStack, budget, depth+1)
 	}
 }
 
-func (f *ttfFont) emitColrV1GlyphPaint(gid uint16, glyphMat matrix, paintOff int, paintMat matrix, mode blendMode, fg [3]float64, fgAlpha float64, out *[]colrV1Command, depth int) {
+func (f *ttfFont) emitColrV1GlyphPaint(gid uint16, glyphMat matrix, paintOff int, paintMat matrix, mode blendMode, fg [3]float64, fgAlpha float64, out *[]colrV1Command, onStack map[int]bool, budget *int, depth int) {
 	cd := f.colorData
-	if cd == nil || paintOff < 0 || paintOff >= len(cd.v1Raw) || depth > 32 {
+	if cd == nil || paintOff < 0 || paintOff >= len(cd.v1Raw) || depth > 32 || onStack[paintOff] || *budget <= 0 {
 		return
 	}
+	*budget--
+	onStack[paintOff] = true
+	defer delete(onStack, paintOff)
 	d := cd.v1Raw
 	switch d[paintOff] {
 	case 2, 3: // PaintSolid / PaintVarSolid
@@ -1159,14 +1173,14 @@ func (f *ttfFont) emitColrV1GlyphPaint(gid uint16, glyphMat matrix, paintOff int
 					fixed1616(d, tOff+8), fixed1616(d, tOff+12),
 					fixed1616(d, tOff+16), fixed1616(d, tOff+20),
 				}
-				f.emitColrV1GlyphPaint(gid, glyphMat, child, m.mul(paintMat), mode, fg, fgAlpha, out, depth+1)
+				f.emitColrV1GlyphPaint(gid, glyphMat, child, m.mul(paintMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 			}
 		}
 	case 14, 15: // Translate nested under PaintGlyph
 		if paintOff+8 <= len(d) {
 			child := paintOff + be24(d, paintOff+1)
 			dx, dy := float64(int16(be16(d, paintOff+4))), float64(int16(be16(d, paintOff+6)))
-			f.emitColrV1GlyphPaint(gid, glyphMat, child, matrix{1, 0, 0, 1, dx, dy}.mul(paintMat), mode, fg, fgAlpha, out, depth+1)
+			f.emitColrV1GlyphPaint(gid, glyphMat, child, matrix{1, 0, 0, 1, dx, dy}.mul(paintMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
 	}
 }

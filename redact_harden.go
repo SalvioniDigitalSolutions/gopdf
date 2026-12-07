@@ -55,7 +55,8 @@ func allImageRefs(r *Reader) []ImageRef {
 	}
 	var out []ImageRef
 	for num := range live {
-		stm, ok := r.resolve(Ref{Num: num}).(*rawStream)
+		ref := r.refFor(num)
+		stm, ok := r.resolve(ref).(*rawStream)
 		if !ok {
 			continue
 		}
@@ -65,7 +66,7 @@ func allImageRefs(r *Reader) []ImageRef {
 		// Described in full: the check that reads these images for a
 		// name that should be gone has to see the picture a viewer
 		// shows, and at the wrong bit depth it sees noise and passes.
-		img := r.describeImage(stm, Ref{Num: num})
+		img := r.describeImage(stm, ref)
 		if img.Width > 0 && img.Height > 0 {
 			out = append(out, img)
 		}

@@ -577,7 +577,16 @@ func (fi *fontInfo) verticalMetrics(code uint32) (w1y, vx, vy float64) {
 	if m, ok := fi.w2[cid]; ok {
 		return m[0], m[1], m[2]
 	}
-	return fi.dw2[1], fi.codeWidth(cid) / 2, fi.dw2[0]
+	return fi.dw2[1], fi.cidWidth(cid) / 2, fi.dw2[0]
+}
+
+// cidWidth returns the horizontal advance width for a mapped CID (or simple
+// character code when no CMap is attached), in 1/1000 em.
+func (fi *fontInfo) cidWidth(cid uint32) float64 {
+	if w, ok := fi.widths[cid]; ok {
+		return w
+	}
+	return fi.defWidth
 }
 
 // codeWidth returns the advance width of one character code, in 1/1000 em.
@@ -586,10 +595,7 @@ func (fi *fontInfo) codeWidth(code uint32) float64 {
 	if fi.cmap != nil {
 		cid = fi.cmap.mapCID(code)
 	}
-	if w, ok := fi.widths[cid]; ok {
-		return w
-	}
-	return fi.defWidth
+	return fi.cidWidth(cid)
 }
 
 // codes splits an encoded string into its character codes.

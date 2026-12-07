@@ -18,6 +18,7 @@ type colorSpace struct {
 	family Name
 	// indexed holds a palette, when the space is one.
 	indexed []byte
+	hival   int
 	// base is the palette's own space.
 	base *colorSpace
 	// separation converts a tint through a function into its alternate.
@@ -163,6 +164,15 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 			if base == nil {
 				return nil
 			}
+			hival := 255
+			if hv, ok := toInt(r.resolve(t[2])); ok {
+				if hv < 0 {
+					hv = 0
+				} else if hv > 255 {
+					hv = 255
+				}
+				hival = hv
+			}
 			var table []byte
 			switch lookup := r.resolve(t[3]).(type) {
 			case String:
@@ -172,7 +182,7 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 					table = data
 				}
 			}
-			return &colorSpace{n: 1, family: "Indexed", indexed: table, base: base}
+			return &colorSpace{n: 1, family: "Indexed", indexed: table, hival: hival, base: base}
 		case "Separation", "DeviceN":
 			// The tint runs through a function into an alternate space.
 			at := 2
@@ -236,6 +246,21 @@ func (c *colorSpace) initial() [3]float64 {
 	return [3]float64{0, 0, 0}
 }
 
+// isNone reports whether this colour space is /Separation /None (or a /DeviceN
+// space whose colorants are all /None), which produces no visible output per
+// ISO 32000-1 §8.6.6.4-5.
+func (c *colorSpace) isNone() bool {
+	if c == nil || (c.family != "Separation" && c.family != "DeviceN") || len(c.names) == 0 {
+		return false
+	}
+	for _, nm := range c.names {
+		if nm != "None" {
+			return false
+		}
+	}
+	return true
+}
+
 // isCalibrated reports whether this space performs a calibrated, ICC, or
 // tint conversion beyond plain device component mapping.
 func (c *colorSpace) isCalibrated() bool {
@@ -274,10 +299,23 @@ func (c *colorSpace) toRGBWithOptions(v []float64, prev [3]float64, intent, bpc 
 		return componentsToRGB(v, prev)
 	}
 	if c.indexed != nil && c.base != nil {
-		i := int(v[len(v)-1])
 		n := c.base.components()
-		if i < 0 || (i+1)*n > len(c.indexed) {
+		if n <= 0 || len(c.indexed) < n {
 			return prev
+		}
+		maxIdx := len(c.indexed)/n - 1
+		if c.hival >= 0 && c.hival < maxIdx {
+			maxIdx = c.hival
+		}
+		raw := v[len(v)-1]
+		var i int
+		switch {
+		case math.IsNaN(raw) || raw <= 0:
+			i = 0
+		case raw >= float64(maxIdx):
+			i = maxIdx
+		default:
+			i = int(raw)
 		}
 		comps := make([]float64, n)
 		for k := 0; k < n; k++ {
@@ -314,6 +352,9 @@ func (c *colorSpace) toRGBWithOptions(v []float64, prev [3]float64, intent, bpc 
 		if rgb, ok := c.evalNChannel(v, intent, bpc); ok {
 			return rgb
 		}
+	}
+	if c.isNone() {
+		return [3]float64{1, 1, 1}
 	}
 	if c.tint != nil && c.alt != nil {
 		return c.alt.toRGBWithOptions(evalFunction(c.tint, v), prev, intent, bpc)
@@ -472,6 +513,9 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 		}
 	}
 
+	if space.isNone() {
+		return
+	}
 	if kind >= 4 && kind <= 7 {
 		stm, _ := rn.r.resolve(v).(*rawStream)
 		if rn.shadeMesh(&localGS, d, stm, kind, space, fn) {
@@ -536,7 +580,19 @@ func buildRamp(space *colorSpace, fn pdfFunction, t0, t1 float64) *shadeRamp {
 }
 
 func (r *shadeRamp) at(s float64) [3]float64 {
-	return r[int(s*float64(len(r)-1)+0.5)]
+	if math.IsNaN(s) || s <= 0 {
+		return r[0]
+	}
+	if s >= 1 {
+		return r[len(r)-1]
+	}
+	idx := int(s*float64(len(r)-1) + 0.5)
+	if idx < 0 {
+		idx = 0
+	} else if idx >= len(r) {
+		idx = len(r) - 1
+	}
+	return r[idx]
 }
 
 // shadeRadial paints a gradient between two circles, which is how a page

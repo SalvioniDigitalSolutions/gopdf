@@ -1366,6 +1366,8 @@ func (o SignOptions) effectiveHash() crypto.Hash {
 
 func hashOIDAndFunc(h crypto.Hash) (asn1.ObjectIdentifier, func([]byte) []byte) {
 	switch h {
+	case crypto.SHA1:
+		return oidSHA1, func(b []byte) []byte { s := sha1.Sum(b); return s[:] }
 	case crypto.SHA384:
 		return oidSHA384, func(b []byte) []byte { s := sha512.Sum384(b); return s[:] }
 	case crypto.SHA512:
@@ -1383,6 +1385,8 @@ func hashOIDAndFunc(h crypto.Hash) (asn1.ObjectIdentifier, func([]byte) []byte) 
 
 func ecdsaSigOID(h crypto.Hash) asn1.ObjectIdentifier {
 	switch h {
+	case crypto.SHA1:
+		return oidECDSAWithSHA1
 	case crypto.SHA384:
 		return oidECDSAWithSHA384
 	case crypto.SHA512:

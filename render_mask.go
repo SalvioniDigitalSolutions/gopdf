@@ -82,8 +82,10 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 	}
 	sub := &renderer{
 		r: rn.r, w: rn.w, h: rn.h, opts: rn.opts,
-		dst:       canvas,
-		maskDepth: rn.maskDepth + 1,
+		dst:            canvas,
+		maskDepth:      rn.maskDepth + 1,
+		patternDepth:   rn.patternDepth,
+		activePatterns: rn.activePatterns,
 	}
 	inner := gs.ctm
 	if m := floatArray(rn.r, group.dict["Matrix"]); len(m) == 6 {
@@ -164,6 +166,9 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if kind, _ := toInt(rn.r.resolve(stm.dict["PatternType"])); kind != 1 {
 		return false
 	}
+	if rn.patternDepth >= maxFormDepth || rn.activePatterns[stm] {
+		return false
+	}
 	content, err := rn.r.decodeStream(stm.dict, stm.data)
 	if err != nil {
 		return false
@@ -217,19 +222,28 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		sub.fill = patRGB
 		sub.stroke = patRGB
 	}
+	if rn.activePatterns == nil {
+		rn.activePatterns = make(map[*rawStream]bool)
+	}
+	rn.activePatterns[stm] = true
+	rn.patternDepth++
 	prevIgnore := rn.ignoreColor
 	if uncolored {
 		rn.ignoreColor = true
 	}
+	defer func() {
+		rn.ignoreColor = prevIgnore
+		rn.patternDepth--
+		delete(rn.activePatterns, stm)
+	}()
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
 			st := sub
 			st.ctm = cell
-			rn.run(content, stm.dict["Resources"], cell, st, rn.maskDepth+1)
+			rn.run(content, stm.dict["Resources"], cell, st, rn.patternDepth)
 		}
 	}
-	rn.ignoreColor = prevIgnore
 	return true
 }
 

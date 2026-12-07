@@ -36,7 +36,7 @@ func (r *Reader) IsLinearized() bool {
 				for _, ch := range head[i:j] {
 					num = num*10 + int(ch-'0')
 				}
-				if d, ok := r.resolve(Ref{Num: num}).(Dict); ok {
+				if d, ok := r.resolve(r.refFor(num)).(Dict); ok {
 					if _, has := d["Linearized"]; has {
 						return true
 					}
@@ -79,8 +79,82 @@ func Linearize(r *Reader, w io.Writer) error {
 		isOrigPage[pn] = true
 	}
 
-	// Collect indirect objects reachable from each page (excluding /Parent,
-	// other pages, and page-tree nodes).
+	origPagesNum := 0
+	if pr, ok := cat["Pages"].(Ref); ok {
+		origPagesNum = pr.Num
+	}
+
+	// ISO 32000-1 Annex F.3.6: Part 4 holds the document catalog and objects
+	// needed at document-open time (/AcroForm, /OpenAction, /ViewerPreferences,
+	// /PageMode, /PageLayout, and top-level /Threads dicts). Classify them
+	// first so they sit in Part 4 (before Part 6) and are excluded from
+	// per-page and shared hint counts.
+	inPart4 := make(map[int]bool)
+	var part4 []int
+	var walkPart4 func(v any)
+	walkPart4 = func(v any) {
+		switch t := v.(type) {
+		case Ref:
+			if t.Num <= 0 || inPart4[t.Num] || t.Num == rootRef.Num || t.Num == origPagesNum || isOrigPage[t.Num] {
+				return
+			}
+			obj := r.resolve(t)
+			if obj == nil {
+				return
+			}
+			if d, ok := obj.(Dict); ok {
+				if r.resolve(d["Type"]) == Name("Pages") {
+					return
+				}
+				if _, hasLin := d["Linearized"]; hasLin {
+					return
+				}
+			}
+			inPart4[t.Num] = true
+			part4 = append(part4, t.Num)
+			walkPart4(obj)
+		case Dict:
+			for _, k := range sortedKeys(t) {
+				if k == "Pages" {
+					continue
+				}
+				walkPart4(t[k])
+			}
+		case *rawStream:
+			walkPart4(t.dict)
+		case Array:
+			for _, e := range t {
+				walkPart4(e)
+			}
+		}
+	}
+	for _, k := range []Name{"ViewerPreferences", "PageMode", "PageLayout", "OpenAction", "AcroForm"} {
+		if v, ok := cat[k]; ok {
+			walkPart4(v)
+		}
+	}
+	if threadsVal, ok := cat["Threads"]; ok {
+		if tr, ok := threadsVal.(Ref); ok && tr.Num > 0 && !inPart4[tr.Num] && tr.Num != rootRef.Num && tr.Num != origPagesNum && !isOrigPage[tr.Num] {
+			if arr, ok := r.resolve(tr).(Array); ok {
+				inPart4[tr.Num] = true
+				part4 = append(part4, tr.Num)
+				threadsVal = arr
+			}
+		}
+		if arr, ok := threadsVal.(Array); ok {
+			for _, elem := range arr {
+				if tr, ok := elem.(Ref); ok && tr.Num > 0 && !inPart4[tr.Num] && tr.Num != rootRef.Num && tr.Num != origPagesNum && !isOrigPage[tr.Num] {
+					if r.resolve(tr) != nil {
+						inPart4[tr.Num] = true
+						part4 = append(part4, tr.Num)
+					}
+				}
+			}
+		}
+	}
+
+	// Collect indirect objects reachable from each page (excluding Part 4
+	// document-open objects, /Parent, other pages, and page-tree nodes).
 	pageDeps := make([]map[int]bool, nPages)
 	pageOrder := make([][]int, nPages)
 	refCount := make(map[int]int)
@@ -91,7 +165,7 @@ func Linearize(r *Reader, w io.Writer) error {
 		walk = func(v any, isRootPage bool) {
 			switch t := v.(type) {
 			case Ref:
-				if t.Num <= 0 || seen[t.Num] {
+				if t.Num <= 0 || seen[t.Num] || inPart4[t.Num] {
 					return
 				}
 				if !isRootPage && isOrigPage[t.Num] {
@@ -132,7 +206,7 @@ func Linearize(r *Reader, w io.Writer) error {
 			}
 		}
 		// Start with the page itself, plus any inherited Resources/MediaBox/CropBox/Rotate.
-		walk(Ref{Num: origPageNums[p]}, true)
+		walk(r.refFor(origPageNums[p]), true)
 		if r.pages[p].resources != nil {
 			walk(r.pages[p].resources, false)
 		}
@@ -173,7 +247,7 @@ func Linearize(r *Reader, w io.Writer) error {
 		walkOutline = func(v any) {
 			switch t := v.(type) {
 			case Ref:
-				if t.Num <= 0 || inOutline[t.Num] || isOrigPage[t.Num] || t.Num == rootRef.Num {
+				if t.Num <= 0 || inOutline[t.Num] || inPart4[t.Num] || isOrigPage[t.Num] || t.Num == rootRef.Num {
 					return
 				}
 				obj := r.resolve(t)
@@ -214,6 +288,9 @@ func Linearize(r *Reader, w io.Writer) error {
 	var part8 []int
 	part7 := make([][]int, nPages)
 	assigned := make(map[int]bool)
+	for _, num := range part4 {
+		assigned[num] = true
+	}
 	for _, num := range part6 {
 		assigned[num] = true
 	}
@@ -249,10 +326,6 @@ func Linearize(r *Reader, w io.Writer) error {
 				part9 = append(part9, num)
 			}
 		}
-	}
-	origPagesNum := 0
-	if pr, ok := cat["Pages"].(Ref); ok {
-		origPagesNum = pr.Num
 	}
 	var walkOther func(v any)
 	walkOther = func(v any) {
@@ -345,6 +418,10 @@ func Linearize(r *Reader, w io.Writer) error {
 	if origPagesNum != 0 {
 		oldToNew[origPagesNum] = pagesObj
 	}
+	for _, oldNum := range part4 {
+		oldToNew[oldNum] = nextObj
+		nextObj++
+	}
 	for _, oldNum := range part6 {
 		oldToNew[oldNum] = nextObj
 		nextObj++
@@ -408,7 +485,7 @@ func Linearize(r *Reader, w io.Writer) error {
 		if oldNum == rootRef.Num || oldNum == origPagesNum {
 			continue
 		}
-		rawObj := r.resolve(Ref{Num: oldNum})
+		rawObj := r.resolve(r.refFor(oldNum))
 		if pIdx, isPage := pageByOrig[oldNum]; isPage {
 			pd := cloneDict(r.pages[pIdx].dict)
 			delete(pd, "Thumb")
@@ -624,11 +701,16 @@ func Linearize(r *Reader, w io.Writer) error {
 		}
 		fmt.Fprintf(&buf, " /Prev %010d >>\nstartxref\n0\n%%%%EOF\n", prevMainXrefStart)
 
-		// Part 4: Document-level catalog, /Pages root, and (if encrypted) /Encrypt dict.
+		// Part 4: Document-level catalog, /Pages root, optional /Encrypt dict,
+		// and document-open objects (/AcroForm, /OpenAction, /ViewerPreferences, etc.).
 		offsets[catalogObj], ends[catalogObj] = writeIndirect(&buf, catalogObj, objs[catalogObj])
 		offsets[pagesObj], ends[pagesObj] = writeIndirect(&buf, pagesObj, objs[pagesObj])
 		if encObj != 0 {
 			offsets[encObj], ends[encObj] = writeIndirect(&buf, encObj, objs[encObj])
+		}
+		for _, oldNum := range part4 {
+			nn := oldToNew[oldNum]
+			offsets[nn], ends[nn] = writeIndirect(&buf, nn, objs[nn])
 		}
 
 		// Part 6: First-page section (page 0 + all page 0 objects).

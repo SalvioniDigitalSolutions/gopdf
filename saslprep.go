@@ -177,17 +177,19 @@ func normalizeNFKC(in []rune) []rune {
 	}
 
 	// 2. Canonical ordering of non-starter combining marks by CCC.
-	for i := 1; i < len(decomp); i++ {
-		c := combiningClass(decomp[i])
-		if c == 0 {
+	// Use O(n) stable counting sort within each contiguous non-starter run so
+	// pathological long runs of combining marks never go quadratic.
+	for i := 0; i < len(decomp); {
+		if combiningClass(decomp[i]) == 0 {
+			i++
 			continue
 		}
-		for j := i; j > 0; j-- {
-			prev := combiningClass(decomp[j-1])
-			if prev == 0 || prev <= c {
-				break
-			}
-			decomp[j-1], decomp[j] = decomp[j], decomp[j-1]
+		start := i
+		for i < len(decomp) && combiningClass(decomp[i]) != 0 {
+			i++
+		}
+		if i-start > 1 {
+			stableSortByCCC(decomp[start:i])
 		}
 	}
 
@@ -215,6 +217,48 @@ func normalizeNFKC(in []rune) []rune {
 		out = append(out, ch)
 	}
 	return out
+}
+
+// stableSortByCCC performs a stable O(n) sort of a contiguous run of
+// non-starter runes by their Unicode Canonical Combining Class (1..254).
+func stableSortByCCC(run []rune) {
+	if len(run) <= 16 {
+		for i := 1; i < len(run); i++ {
+			c := combiningClass(run[i])
+			for j := i; j > 0 && combiningClass(run[j-1]) > c; j-- {
+				run[j-1], run[j] = run[j], run[j-1]
+			}
+		}
+		return
+	}
+	var counts [256]int
+	for _, r := range run {
+		c := combiningClass(r)
+		if c < 0 {
+			c = 0
+		} else if c > 255 {
+			c = 255
+		}
+		counts[c]++
+	}
+	var pos [256]int
+	total := 0
+	for i := range counts {
+		pos[i] = total
+		total += counts[i]
+	}
+	tmp := make([]rune, len(run))
+	for _, r := range run {
+		c := combiningClass(r)
+		if c < 0 {
+			c = 0
+		} else if c > 255 {
+			c = 255
+		}
+		tmp[pos[c]] = r
+		pos[c]++
+	}
+	copy(run, tmp)
 }
 
 func canonicalCompose(a, b rune) (rune, bool) {

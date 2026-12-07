@@ -788,9 +788,8 @@ func (rn *renderer) paintColorBitmapGlyph(img image.Image, f *ttfFont, gid uint1
 				continue
 			}
 			// Bitmap y=0 is top, while v=1 is top (yMax) in font space.
-			sx := u*float64(bw) - 0.5
-			sy := (1-v)*float64(bh) - 0.5
-			c := sampleBilinearNRGBA(img, b, sx, sy)
+			// sampleBilinearNRGBA takes normalized [0,1] coordinates.
+			c := sampleBilinearNRGBA(img, b, u, 1-v)
 			a := (float64(c.A) / 255) * gs.fillAlpha * gs.clip.at(px, py)
 			if a <= 0 {
 				continue

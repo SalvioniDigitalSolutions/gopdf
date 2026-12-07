@@ -95,17 +95,32 @@ type otLayout struct {
 	activeGPOSLookups []int
 }
 
+// maxOTLayoutEntries bounds cumulative glyph/class expansion across all
+// Coverage and ClassDef tables parsed for a single font, preventing a tiny
+// crafted GSUB/GPOS table from exploding heap usage.
+const maxOTLayoutEntries = 262144
+
+type otParseBudget struct {
+	rem    int
+	maxGID int
+}
+
+func newOTParseBudget(numGlyphs int) *otParseBudget {
+	return &otParseBudget{rem: maxOTLayoutEntries, maxGID: numGlyphs}
+}
+
 func (f *ttfFont) parseOpenTypeLayout() {
-	f.parseGPOSKerning()
-	f.parseGSUB()
-	f.parseGPOSMarks()
-	f.parseGPOSAllLookups()
+	b := newOTParseBudget(f.numGlyphs)
+	f.parseGPOSKerning(b)
+	f.parseGSUB(b)
+	f.parseGPOSMarks(b)
+	f.parseGPOSAllLookups(b)
 }
 
 // parseGPOSKerning parses OpenType GPOS LookupType 2 (PairPos) Format 1 (pair
 // sets) and Format 2 (class pairs) for horizontal XAdvance adjustments, filling
 // f.kern when not already populated by a legacy kern table.
-func (f *ttfFont) parseGPOSKerning() {
+func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 	gpos := f.tables["GPOS"]
 	if len(gpos) < 10 {
 		return
@@ -148,14 +163,14 @@ func (f *ttfFont) parseGPOSKerning() {
 				sOff += int(be32(gpos, sOff+4))
 			}
 			if actualType == 2 {
-				f.parseGPOSPairSubtable(gpos, sOff, &budget)
+				f.parseGPOSPairSubtable(gpos, sOff, &budget, b)
 			}
 		}
 	}
 }
 
-func (f *ttfFont) parseGPOSPairSubtable(gpos []byte, off int, budget *int) {
-	if off < 0 || off+10 > len(gpos) {
+func (f *ttfFont) parseGPOSPairSubtable(gpos []byte, off int, budget *int, b *otParseBudget) {
+	if off < 0 || off+10 > len(gpos) || b.rem <= 0 {
 		return
 	}
 	format := be16(gpos, off)
@@ -168,7 +183,7 @@ func (f *ttfFont) parseGPOSPairSubtable(gpos []byte, off int, budget *int) {
 	if xAdv1Off < 0 {
 		return
 	}
-	cov := parseOTCoverage(gpos, covOff)
+	cov := parseOTCoverage(gpos, covOff, b)
 	if len(cov) == 0 {
 		return
 	}
@@ -215,8 +230,8 @@ func (f *ttfFont) parseGPOSPairSubtable(gpos []byte, off int, budget *int) {
 		if c1Count <= 0 || c2Count <= 0 || off+16+c1Count*class2Size > len(gpos) {
 			return
 		}
-		c1Map := parseOTClassDef(gpos, c1Off)
-		c2Map := parseOTClassDef(gpos, c2Off)
+		c1Map := parseOTClassDef(gpos, c1Off, b)
+		c2Map := parseOTClassDef(gpos, c2Off, b)
 		// Group glyphs by class for compact pair expansion (bounded by budget).
 		c1Glyphs := make(map[int][]uint16)
 		for _, g := range cov {
@@ -280,7 +295,7 @@ func gposXAdvanceOffset(vf uint16) int {
 
 // parseGSUB parses OpenType GSUB LookupType 1 (SingleSubst for isol/init/medi/fina)
 // and LookupType 4 (LigatureSubst for liga/rlig).
-func (f *ttfFont) parseGSUB() {
+func (f *ttfFont) parseGSUB(b *otParseBudget) {
 	gsub := f.tables["GSUB"]
 	if len(gsub) < 10 {
 		return
@@ -318,8 +333,8 @@ func (f *ttfFont) parseGSUB() {
 				actualType = be16(gsub, sOff+2)
 				sOff += int(be32(gsub, sOff+4))
 			}
-			if actualType == 4 {
-				parseGSUBLigatureSubtable(gsub, sOff, layout)
+			if actualType == 4 && b.rem > 0 {
+				parseGSUBLigatureSubtable(gsub, sOff, layout, b)
 			}
 		}
 	}
@@ -347,8 +362,8 @@ func (f *ttfFont) parseGSUB() {
 					actualType = be16(gsub, sOff+2)
 					sOff += int(be32(gsub, sOff+4))
 				}
-				if actualType == 1 {
-					parseGSUBSingleSubtable(gsub, sOff, feat, layout)
+				if actualType == 1 && b.rem > 0 {
+					parseGSUBSingleSubtable(gsub, sOff, feat, layout, b)
 				}
 			}
 		}
@@ -358,18 +373,18 @@ func (f *ttfFont) parseGSUB() {
 	}
 	// 3. Parse all GSUB lookups (Types 1/2/3/4/5/6/8) so contextual, chaining,
 	// multiple, alternate, and reverse-chaining substitutions can execute.
-	f.parseGSUBAllLookups(gsub, featureListOff, lookupListOff, lookupCount, layout)
+	f.parseGSUBAllLookups(gsub, featureListOff, lookupListOff, lookupCount, layout, b)
 	if len(layout.activeLookups) > 0 {
 		f.layout = layout
 	}
 }
 
-func parseGSUBSingleSubtable(gsub []byte, off int, feat string, layout *otLayout) {
-	if off < 0 || off+6 > len(gsub) {
+func parseGSUBSingleSubtable(gsub []byte, off int, feat string, layout *otLayout, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || b.rem <= 0 {
 		return
 	}
 	format := be16(gsub, off)
-	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 	if len(cov) == 0 {
 		return
 	}
@@ -398,11 +413,11 @@ func parseGSUBSingleSubtable(gsub []byte, off int, feat string, layout *otLayout
 	}
 }
 
-func parseGSUBLigatureSubtable(gsub []byte, off int, layout *otLayout) {
-	if off < 0 || off+6 > len(gsub) || be16(gsub, off) != 1 {
+func parseGSUBLigatureSubtable(gsub []byte, off int, layout *otLayout, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || be16(gsub, off) != 1 || b.rem <= 0 {
 		return
 	}
-	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 	setCount := int(be16(gsub, off+4))
 	if off+6+setCount*2 > len(gsub) {
 		return
@@ -469,8 +484,11 @@ func otFeatureLookups(tbl []byte, featureListOff int, tags map[string]bool) map[
 	return out
 }
 
-func parseOTCoverage(tbl []byte, off int) []uint16 {
+func parseOTCoverage(tbl []byte, off int, b *otParseBudget) []uint16 {
 	if off < 0 || off+4 > len(tbl) {
+		return nil
+	}
+	if b != nil && b.rem <= 0 {
 		return nil
 	}
 	switch be16(tbl, off) {
@@ -478,6 +496,12 @@ func parseOTCoverage(tbl []byte, off int) []uint16 {
 		count := int(be16(tbl, off+2))
 		if off+4+count*2 > len(tbl) {
 			return nil
+		}
+		if b != nil {
+			if count > b.rem {
+				count = b.rem
+			}
+			b.rem -= count
 		}
 		out := make([]uint16, count)
 		for i := 0; i < count; i++ {
@@ -491,11 +515,25 @@ func parseOTCoverage(tbl []byte, off int) []uint16 {
 		}
 		var out []uint16
 		for i := 0; i < rangeCount; i++ {
+			if b != nil && b.rem <= 0 {
+				break
+			}
 			rec := off + 4 + i*6
 			start := int(be16(tbl, rec))
 			end := int(be16(tbl, rec+2))
+			if b != nil && b.maxGID > 0 && end >= b.maxGID {
+				end = b.maxGID - 1
+			}
 			if end < start || end-start > 65535 {
 				continue
+			}
+			n := end - start + 1
+			if b != nil {
+				if n > b.rem {
+					n = b.rem
+					end = start + n - 1
+				}
+				b.rem -= n
 			}
 			for g := start; g <= end; g++ {
 				out = append(out, uint16(g))
@@ -506,8 +544,11 @@ func parseOTCoverage(tbl []byte, off int) []uint16 {
 	return nil
 }
 
-func parseOTClassDef(tbl []byte, off int) map[uint16]int {
+func parseOTClassDef(tbl []byte, off int, b *otParseBudget) map[uint16]int {
 	if off < 0 || off+4 > len(tbl) {
+		return nil
+	}
+	if b != nil && b.rem <= 0 {
 		return nil
 	}
 	out := make(map[uint16]int)
@@ -523,6 +564,12 @@ func parseOTClassDef(tbl []byte, off int) map[uint16]int {
 		}
 		for i := 0; i < count; i++ {
 			if cls := int(be16(tbl, off+6+i*2)); cls != 0 {
+				if b != nil {
+					if b.rem <= 0 {
+						break
+					}
+					b.rem--
+				}
 				out[uint16(start+i)] = cls
 			}
 		}
@@ -532,12 +579,26 @@ func parseOTClassDef(tbl []byte, off int) map[uint16]int {
 			return nil
 		}
 		for i := 0; i < rangeCount; i++ {
+			if b != nil && b.rem <= 0 {
+				break
+			}
 			rec := off + 4 + i*6
 			start := int(be16(tbl, rec))
 			end := int(be16(tbl, rec+2))
 			cls := int(be16(tbl, rec+4))
+			if b != nil && b.maxGID > 0 && end >= b.maxGID {
+				end = b.maxGID - 1
+			}
 			if cls == 0 || end < start || end-start > 65535 {
 				continue
+			}
+			n := end - start + 1
+			if b != nil {
+				if n > b.rem {
+					n = b.rem
+					end = start + n - 1
+				}
+				b.rem -= n
 			}
 			for g := start; g <= end; g++ {
 				out[uint16(g)] = cls
@@ -595,7 +656,7 @@ func (f *ttfFont) applyGSUBLigatures(gids []uint16, runes []rune) ([]uint16, [][
 
 // --- OpenType GPOS MarkToBase (Type 4) & MarkToMark (Type 6) ---
 
-func (f *ttfFont) parseGPOSMarks() {
+func (f *ttfFont) parseGPOSMarks(b *otParseBudget) {
 	gpos := f.tables["GPOS"]
 	if len(gpos) < 10 {
 		return
@@ -639,10 +700,10 @@ func (f *ttfFont) parseGPOSMarks() {
 				actualType = be16(gpos, sOff+2)
 				sOff += int(be32(gpos, sOff+4))
 			}
-			if actualType == 4 {
-				parseGPOSMarkAttachSubtable(gpos, sOff, false, layout)
-			} else if actualType == 6 {
-				parseGPOSMarkAttachSubtable(gpos, sOff, true, layout)
+			if actualType == 4 && b.rem > 0 {
+				parseGPOSMarkAttachSubtable(gpos, sOff, false, layout, b)
+			} else if actualType == 6 && b.rem > 0 {
+				parseGPOSMarkAttachSubtable(gpos, sOff, true, layout, b)
 			}
 		}
 	}
@@ -664,12 +725,12 @@ func parseOTAnchor(tbl []byte, off int) (otAnchor, bool) {
 
 // parseGPOSMarkAttachSubtable parses LookupType 4 (MarkBasePos) and LookupType 6
 // (MarkMarkPos) Format 1 subtables (they share identical binary headers).
-func parseGPOSMarkAttachSubtable(gpos []byte, off int, isMarkMark bool, layout *otLayout) {
-	if off < 0 || off+12 > len(gpos) || be16(gpos, off) != 1 {
+func parseGPOSMarkAttachSubtable(gpos []byte, off int, isMarkMark bool, layout *otLayout, b *otParseBudget) {
+	if off < 0 || off+12 > len(gpos) || be16(gpos, off) != 1 || b.rem <= 0 {
 		return
 	}
-	markCov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)))
-	baseCov := parseOTCoverage(gpos, off+int(be16(gpos, off+4)))
+	markCov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)), b)
+	baseCov := parseOTCoverage(gpos, off+int(be16(gpos, off+4)), b)
 	classCount := int(be16(gpos, off+6))
 	markArrOff := off + int(be16(gpos, off+8))
 	baseArrOff := off + int(be16(gpos, off+10))
@@ -768,12 +829,12 @@ func (f *ttfFont) markMarkOffset(prevMarkGID, markGID uint16) (dx, dy int16, ok 
 
 // --- Full OpenType GSUB Lookups (Types 1, 2, 3, 4, 5, 6, 8) ---
 
-func (f *ttfFont) parseGSUBAllLookups(gsub []byte, featureListOff, lookupListOff, lookupCount int, layout *otLayout) {
+func (f *ttfFont) parseGSUBAllLookups(gsub []byte, featureListOff, lookupListOff, lookupCount int, layout *otLayout, b *otParseBudget) {
 	if lookupCount <= 0 || lookupCount > 4096 {
 		return
 	}
 	lookups := make([]gsubLookup, lookupCount)
-	for idx := 0; idx < lookupCount; idx++ {
+	for idx := 0; idx < lookupCount && b.rem > 0; idx++ {
 		lOff := lookupListOff + int(be16(gsub, lookupListOff+2+idx*2))
 		if lOff+6 > len(gsub) {
 			continue
@@ -784,7 +845,7 @@ func (f *ttfFont) parseGSUBAllLookups(gsub []byte, featureListOff, lookupListOff
 			continue
 		}
 		lk := &lookups[idx]
-		for s := 0; s < subCount; s++ {
+		for s := 0; s < subCount && b.rem > 0; s++ {
 			sOff := lOff + int(be16(gsub, lOff+6+s*2))
 			actualType := lType
 			if lType == 7 && sOff+8 <= len(gsub) && be16(gsub, sOff) == 1 {
@@ -794,14 +855,14 @@ func (f *ttfFont) parseGSUBAllLookups(gsub []byte, featureListOff, lookupListOff
 			lk.typ = actualType
 			switch actualType {
 			case 1:
-				parseGSUBSingleInto(gsub, sOff, lk)
+				parseGSUBSingleInto(gsub, sOff, lk, b)
 			case 2:
-				parseGSUBMultipleSubtable(gsub, sOff, lk)
+				parseGSUBMultipleSubtable(gsub, sOff, lk, b)
 			case 3:
-				parseGSUBAlternateSubtable(gsub, sOff, lk)
+				parseGSUBAlternateSubtable(gsub, sOff, lk, b)
 			case 4:
 				tmp := &otLayout{}
-				parseGSUBLigatureSubtable(gsub, sOff, tmp)
+				parseGSUBLigatureSubtable(gsub, sOff, tmp, b)
 				if len(tmp.ligatures) > 0 {
 					if lk.ligatures == nil {
 						lk.ligatures = make(map[uint16][]gsubLigature)
@@ -811,11 +872,11 @@ func (f *ttfFont) parseGSUBAllLookups(gsub []byte, featureListOff, lookupListOff
 					}
 				}
 			case 5:
-				parseGSUBContextSubtable(gsub, sOff, lk)
+				parseGSUBContextSubtable(gsub, sOff, lk, b)
 			case 6:
-				parseGSUBChainContextSubtable(gsub, sOff, lk)
+				parseGSUBChainContextSubtable(gsub, sOff, lk, b)
 			case 8:
-				parseGSUBReverseChainSubtable(gsub, sOff, lk)
+				parseGSUBReverseChainSubtable(gsub, sOff, lk, b)
 			}
 		}
 	}
@@ -831,12 +892,12 @@ func (f *ttfFont) parseGSUBAllLookups(gsub []byte, featureListOff, lookupListOff
 	}
 }
 
-func parseGSUBSingleInto(gsub []byte, off int, lk *gsubLookup) {
-	if off < 0 || off+6 > len(gsub) {
+func parseGSUBSingleInto(gsub []byte, off int, lk *gsubLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || b.rem <= 0 {
 		return
 	}
 	format := be16(gsub, off)
-	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 	if len(cov) == 0 {
 		return
 	}
@@ -860,11 +921,11 @@ func parseGSUBSingleInto(gsub []byte, off int, lk *gsubLookup) {
 	}
 }
 
-func parseGSUBMultipleSubtable(gsub []byte, off int, lk *gsubLookup) {
-	if off < 0 || off+6 > len(gsub) || be16(gsub, off) != 1 {
+func parseGSUBMultipleSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || be16(gsub, off) != 1 || b.rem <= 0 {
 		return
 	}
-	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 	seqCount := int(be16(gsub, off+4))
 	if len(cov) == 0 || off+6+seqCount*2 > len(gsub) {
 		return
@@ -889,11 +950,11 @@ func parseGSUBMultipleSubtable(gsub []byte, off int, lk *gsubLookup) {
 	}
 }
 
-func parseGSUBAlternateSubtable(gsub []byte, off int, lk *gsubLookup) {
-	if off < 0 || off+6 > len(gsub) || be16(gsub, off) != 1 {
+func parseGSUBAlternateSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || be16(gsub, off) != 1 || b.rem <= 0 {
 		return
 	}
-	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 	altCount := int(be16(gsub, off+4))
 	if len(cov) == 0 || off+6+altCount*2 > len(gsub) {
 		return
@@ -918,13 +979,13 @@ func parseGSUBAlternateSubtable(gsub []byte, off int, lk *gsubLookup) {
 	}
 }
 
-func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup) {
-	if off < 0 || off+6 > len(gsub) {
+func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || b.rem <= 0 {
 		return
 	}
 	switch be16(gsub, off) {
 	case 1: // Simple Glyph Contexts
-		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 		setCount := int(be16(gsub, off+4))
 		if off+6+setCount*2 > len(gsub) {
 			return
@@ -968,8 +1029,8 @@ func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 		if off+8 > len(gsub) {
 			return
 		}
-		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
-		inCD := parseOTClassDef(gsub, off+int(be16(gsub, off+4)))
+		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
+		inCD := parseOTClassDef(gsub, off+int(be16(gsub, off+4)), b)
 		setCount := int(be16(gsub, off+6))
 		if off+8+setCount*2 > len(gsub) {
 			return
@@ -1027,7 +1088,10 @@ func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 		}
 		inp := make([][]uint16, glyphCount)
 		for k := 0; k < glyphCount; k++ {
-			inp[k] = parseOTCoverage(gsub, off+int(be16(gsub, off+6+k*2)))
+			if b.rem <= 0 {
+				return
+			}
+			inp[k] = parseOTCoverage(gsub, off+int(be16(gsub, off+6+k*2)), b)
 		}
 		actOff := off + 6 + glyphCount*2
 		acts := make([]gsubSeqLookup, substCount)
@@ -1041,13 +1105,13 @@ func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 	}
 }
 
-func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup) {
-	if off < 0 || off+6 > len(gsub) {
+func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gsub) || b.rem <= 0 {
 		return
 	}
 	switch be16(gsub, off) {
 	case 1: // Simple Glyph Chaining Context
-		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 		setCount := int(be16(gsub, off+4))
 		if off+6+setCount*2 > len(gsub) {
 			return
@@ -1113,10 +1177,10 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 		if off+12 > len(gsub) {
 			return
 		}
-		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
-		backCD := parseOTClassDef(gsub, off+int(be16(gsub, off+4)))
-		inCD := parseOTClassDef(gsub, off+int(be16(gsub, off+6)))
-		laCD := parseOTClassDef(gsub, off+int(be16(gsub, off+8)))
+		cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
+		backCD := parseOTClassDef(gsub, off+int(be16(gsub, off+4)), b)
+		inCD := parseOTClassDef(gsub, off+int(be16(gsub, off+6)), b)
+		laCD := parseOTClassDef(gsub, off+int(be16(gsub, off+8)), b)
 		setCount := int(be16(gsub, off+10))
 		if off+12+setCount*2 > len(gsub) {
 			return
@@ -1201,7 +1265,10 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 		}
 		back := make([][]uint16, backCount)
 		for k := 0; k < backCount; k++ {
-			back[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)))
+			if b.rem <= 0 {
+				return
+			}
+			back[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)), b)
 		}
 		p += backCount * 2
 		inCount := int(be16(gsub, p))
@@ -1211,7 +1278,10 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 		}
 		inp := make([][]uint16, inCount)
 		for k := 0; k < inCount; k++ {
-			inp[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)))
+			if b.rem <= 0 {
+				return
+			}
+			inp[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)), b)
 		}
 		p += inCount * 2
 		laCount := int(be16(gsub, p))
@@ -1221,7 +1291,10 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 		}
 		la := make([][]uint16, laCount)
 		for k := 0; k < laCount; k++ {
-			la[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)))
+			if b.rem <= 0 {
+				return
+			}
+			la[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)), b)
 		}
 		p += laCount * 2
 		subCount := int(be16(gsub, p))
@@ -1237,11 +1310,11 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup) {
 	}
 }
 
-func parseGSUBReverseChainSubtable(gsub []byte, off int, lk *gsubLookup) {
-	if off < 0 || off+8 > len(gsub) || be16(gsub, off) != 1 {
+func parseGSUBReverseChainSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBudget) {
+	if off < 0 || off+8 > len(gsub) || be16(gsub, off) != 1 || b.rem <= 0 {
 		return
 	}
-	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)))
+	cov := parseOTCoverage(gsub, off+int(be16(gsub, off+2)), b)
 	p := off + 4
 	backCount := int(be16(gsub, p))
 	p += 2
@@ -1250,7 +1323,10 @@ func parseGSUBReverseChainSubtable(gsub []byte, off int, lk *gsubLookup) {
 	}
 	back := make([][]uint16, backCount)
 	for k := 0; k < backCount; k++ {
-		back[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)))
+		if b.rem <= 0 {
+			return
+		}
+		back[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)), b)
 	}
 	p += backCount * 2
 	laCount := int(be16(gsub, p))
@@ -1260,7 +1336,10 @@ func parseGSUBReverseChainSubtable(gsub []byte, off int, lk *gsubLookup) {
 	}
 	la := make([][]uint16, laCount)
 	for k := 0; k < laCount; k++ {
-		la[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)))
+		if b.rem <= 0 {
+			return
+		}
+		la[k] = parseOTCoverage(gsub, off+int(be16(gsub, p+k*2)), b)
 	}
 	p += laCount * 2
 	subCount := int(be16(gsub, p))
@@ -1387,22 +1466,66 @@ func (f *ttfFont) execGSUBLookup(lIdx int, gids []uint16, rGroups [][]rune, dept
 	case 5, 6: // ContextSubst & ChainContextSubst
 		curG := append([]uint16(nil), gids...)
 		curR := append([][]rune(nil), rGroups...)
-		for pos := 0; pos < len(curG); pos++ {
+		maxLen := len(gids)*4 + 64
+		if maxLen > 65536 {
+			maxLen = 65536
+		}
+		for pos := 0; pos < len(curG); {
+			advanced := false
 			for _, rule := range lk.context {
 				if !matchContextRule(curG, pos, rule) {
 					continue
 				}
+				matchLen := len(rule.input)
+				if rule.classBased {
+					matchLen = len(rule.inClasses)
+				}
+				if matchLen < 1 {
+					matchLen = 1
+				}
+				delta := 0
 				for _, act := range rule.actions {
-					target := pos + int(act.seqIndex)
-					if target < 0 || target >= len(curG) {
+					target := pos + int(act.seqIndex) + delta
+					if target < pos || target >= len(curG) {
 						continue
 					}
-					// Apply nested lookup to the sub-slice starting at target.
-					subG, subR := f.execGSUBLookup(int(act.lookupIndex), curG[target:target+1], curR[target:target+1], depth+1)
-					curG = append(curG[:target], append(subG, curG[target+1:]...)...)
-					curR = append(curR[:target], append(subR, curR[target+1:]...)...)
+					subEnd := target + 1
+					if int(act.lookupIndex) < len(f.layout.lookups) && f.layout.lookups[act.lookupIndex].typ == 4 {
+						spanEnd := pos + matchLen + delta
+						if spanEnd > len(curG) {
+							spanEnd = len(curG)
+						}
+						if spanEnd > subEnd {
+							subEnd = spanEnd
+						}
+					}
+					origSpan := subEnd - target
+					subG, subR := f.execGSUBLookup(int(act.lookupIndex), curG[target:subEnd], curR[target:subEnd], depth+1)
+					if len(curG)-origSpan+len(subG) > maxLen {
+						break
+					}
+					nextG := make([]uint16, 0, len(curG)-origSpan+len(subG))
+					nextG = append(nextG, curG[:target]...)
+					nextG = append(nextG, subG...)
+					nextG = append(nextG, curG[subEnd:]...)
+					curG = nextG
+					nextR := make([][]rune, 0, len(curR)-origSpan+len(subR))
+					nextR = append(nextR, curR[:target]...)
+					nextR = append(nextR, subR...)
+					nextR = append(nextR, curR[subEnd:]...)
+					curR = nextR
+					delta += len(subG) - origSpan
 				}
+				step := matchLen + delta
+				if step < 1 {
+					step = 1
+				}
+				pos += step
+				advanced = true
 				break
+			}
+			if !advanced {
+				pos++
 			}
 		}
 		return curG, curR
@@ -1520,7 +1643,7 @@ func parseGPOSValueRecord(tbl []byte, off int, valFmt uint16) (gposVal, int) {
 	return v, p - off
 }
 
-func (f *ttfFont) parseGPOSAllLookups() {
+func (f *ttfFont) parseGPOSAllLookups(b *otParseBudget) {
 	gpos := f.tables["GPOS"]
 	if len(gpos) < 10 {
 		return
@@ -1536,7 +1659,7 @@ func (f *ttfFont) parseGPOSAllLookups() {
 	}
 	lookups := make([]gposLookup, lookupCount)
 	anyParsed := false
-	for idx := 0; idx < lookupCount; idx++ {
+	for idx := 0; idx < lookupCount && b.rem > 0; idx++ {
 		lOff := lookupListOff + int(be16(gpos, lookupListOff+2+idx*2))
 		if lOff+6 > len(gpos) {
 			continue
@@ -1547,7 +1670,7 @@ func (f *ttfFont) parseGPOSAllLookups() {
 			continue
 		}
 		lk := &lookups[idx]
-		for s := 0; s < subCount; s++ {
+		for s := 0; s < subCount && b.rem > 0; s++ {
 			sOff := lOff + int(be16(gpos, lOff+6+s*2))
 			actualType := lType
 			if lType == 9 && sOff+8 <= len(gpos) && be16(gpos, sOff) == 1 {
@@ -1557,25 +1680,25 @@ func (f *ttfFont) parseGPOSAllLookups() {
 			lk.typ = actualType
 			switch actualType {
 			case 1: // SinglePos
-				parseGPOSSingleSubtable(gpos, sOff, lk)
+				parseGPOSSingleSubtable(gpos, sOff, lk, b)
 				anyParsed = true
 			case 2: // PairPos (also available for contextual GPOS invocation)
-				parseGPOSPairInto(gpos, sOff, lk)
+				parseGPOSPairInto(gpos, sOff, lk, b)
 				anyParsed = true
 			case 3: // CursivePos
-				parseGPOSCursiveSubtable(gpos, sOff, lk)
+				parseGPOSCursiveSubtable(gpos, sOff, lk, b)
 				anyParsed = true
 			case 5: // MarkToLigature
-				parseGPOSMarkLigSubtable(gpos, sOff, lk)
+				parseGPOSMarkLigSubtable(gpos, sOff, lk, b)
 				anyParsed = true
 			case 7: // ContextPos (identical binary format to GSUB LookupType 5)
 				var tmp gsubLookup
-				parseGSUBContextSubtable(gpos, sOff, &tmp)
+				parseGSUBContextSubtable(gpos, sOff, &tmp, b)
 				lk.context = append(lk.context, tmp.context...)
 				anyParsed = true
 			case 8: // ChainContextPos (identical binary format to GSUB LookupType 6)
 				var tmp gsubLookup
-				parseGSUBChainContextSubtable(gpos, sOff, &tmp)
+				parseGSUBChainContextSubtable(gpos, sOff, &tmp, b)
 				lk.context = append(lk.context, tmp.context...)
 				anyParsed = true
 			}
@@ -1599,12 +1722,12 @@ func (f *ttfFont) parseGPOSAllLookups() {
 	}
 }
 
-func parseGPOSSingleSubtable(gpos []byte, off int, lk *gposLookup) {
-	if off < 0 || off+6 > len(gpos) {
+func parseGPOSSingleSubtable(gpos []byte, off int, lk *gposLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gpos) || b.rem <= 0 {
 		return
 	}
 	fmtNum := be16(gpos, off)
-	cov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)))
+	cov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)), b)
 	valFmt := be16(gpos, off+4)
 	if len(cov) == 0 {
 		return
@@ -1632,12 +1755,12 @@ func parseGPOSSingleSubtable(gpos []byte, off int, lk *gposLookup) {
 	}
 }
 
-func parseGPOSPairInto(gpos []byte, off int, lk *gposLookup) {
-	if off < 0 || off+10 > len(gpos) {
+func parseGPOSPairInto(gpos []byte, off int, lk *gposLookup, b *otParseBudget) {
+	if off < 0 || off+10 > len(gpos) || b.rem <= 0 {
 		return
 	}
 	fmtNum := be16(gpos, off)
-	cov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)))
+	cov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)), b)
 	vf1 := be16(gpos, off+4)
 	vf2 := be16(gpos, off+6)
 	if len(cov) == 0 {
@@ -1671,11 +1794,11 @@ func parseGPOSPairInto(gpos []byte, off int, lk *gposLookup) {
 	}
 }
 
-func parseGPOSCursiveSubtable(gpos []byte, off int, lk *gposLookup) {
-	if off < 0 || off+6 > len(gpos) || be16(gpos, off) != 1 {
+func parseGPOSCursiveSubtable(gpos []byte, off int, lk *gposLookup, b *otParseBudget) {
+	if off < 0 || off+6 > len(gpos) || be16(gpos, off) != 1 || b.rem <= 0 {
 		return
 	}
-	cov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)))
+	cov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)), b)
 	cnt := int(be16(gpos, off+4))
 	if off+6+cnt*4 > len(gpos) {
 		return
@@ -1703,12 +1826,12 @@ func parseGPOSCursiveSubtable(gpos []byte, off int, lk *gposLookup) {
 	}
 }
 
-func parseGPOSMarkLigSubtable(gpos []byte, off int, lk *gposLookup) {
-	if off < 0 || off+12 > len(gpos) || be16(gpos, off) != 1 {
+func parseGPOSMarkLigSubtable(gpos []byte, off int, lk *gposLookup, b *otParseBudget) {
+	if off < 0 || off+12 > len(gpos) || be16(gpos, off) != 1 || b.rem <= 0 {
 		return
 	}
-	markCov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)))
-	ligCov := parseOTCoverage(gpos, off+int(be16(gpos, off+4)))
+	markCov := parseOTCoverage(gpos, off+int(be16(gpos, off+2)), b)
+	ligCov := parseOTCoverage(gpos, off+int(be16(gpos, off+4)), b)
 	classCount := int(be16(gpos, off+6))
 	markArrOff := off + int(be16(gpos, off+8))
 	ligArrOff := off + int(be16(gpos, off+10))

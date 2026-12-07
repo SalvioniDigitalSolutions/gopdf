@@ -1535,7 +1535,7 @@ func TestSpecParityEdgeCasesAndValidators(t *testing.T) {
 			Status:        0,
 			ResponseBytes: ocspResponseBytes{ResponseType: oidOCSPBasic, Response: basicDER},
 		})
-		if st, _, ok := checkOCSPResponse(ocspDER, leafCert, caCert); !ok || st != RevocationGood {
+		if st, _, ok := checkOCSPResponse(ocspDER, leafCert, caCert, time.Now()); !ok || st != RevocationGood {
 			t.Errorf("delegated OCSP responder check = (%s, %v), want (good, true)", st, ok)
 		}
 
@@ -1728,7 +1728,7 @@ func TestSpecParityEdgeCasesAndValidators(t *testing.T) {
 		put16(&gpos, 1)
 
 		tf.tables["GPOS"] = gpos.Bytes()
-		tf.parseGPOSKerning()
+		tf.parseGPOSKerning(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tf.numGlyphs})
 		if tf.kern[uint32(1)<<16|2] != -50 {
 			t.Errorf("GPOS Format 1 kern(1,2) = %d, want -50", tf.kern[uint32(1)<<16|2])
 		}
@@ -1809,7 +1809,7 @@ func TestSpecParityEdgeCasesAndValidators(t *testing.T) {
 		put16(&gsub, 5)
 
 		tf.tables["GSUB"] = gsub.Bytes()
-		tf.parseGSUB()
+		tf.parseGSUB(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tf.numGlyphs})
 		if tf.layout == nil || len(tf.layout.ligatures[2]) != 1 || tf.layout.ligatures[2][0].ligGlyph != 15 {
 			t.Errorf("GSUB LigatureSubst failed: %+v", tf.layout)
 		}

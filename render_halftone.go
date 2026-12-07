@@ -127,13 +127,14 @@ func evalHalftoneThreshold(ht *Halftone, x, y int, dpi float64, origin [2]float6
 		return 0.5
 
 	case 6:
-		if ht.Width <= 0 || ht.Height <= 0 || len(ht.Thresholds) == 0 {
+		n := len(ht.Thresholds)
+		if ht.Width <= 0 || ht.Height <= 0 || n == 0 || ht.Width > n || ht.Height > n/ht.Width {
 			return 0.5
 		}
 		ix := posMod(px, ht.Width)
 		iy := posMod(py, ht.Height)
 		idx := iy*ht.Width + ix
-		if idx >= len(ht.Thresholds) {
+		if idx < 0 || idx >= n {
 			return 0.5
 		}
 		return (float64(ht.Thresholds[idx]) + 0.5) / 256.0
@@ -141,7 +142,8 @@ func evalHalftoneThreshold(ht *Halftone, x, y int, dpi float64, origin [2]float6
 	case 10:
 		// ISO 32000-1 §10.5.5.4: two adjacent squares Xsquare x Xsquare and Ysquare x Ysquare.
 		xs, ys := ht.XSquare, ht.YSquare
-		if xs <= 0 || ys <= 0 || len(ht.Thresholds) == 0 {
+		n := len(ht.Thresholds)
+		if xs <= 0 || ys <= 0 || n == 0 || xs > n || xs > n/xs || ys > n || ys > n/ys || xs > math.MaxInt-ys {
 			return 0.5
 		}
 		// Tile period for Type 10 dual square cell.
@@ -154,18 +156,22 @@ func evalHalftoneThreshold(ht *Halftone, x, y int, dpi float64, origin [2]float6
 		} else {
 			idx = xs*xs + posMod(ty, ys)*ys + posMod(tx, ys)
 		}
-		if idx >= len(ht.Thresholds) {
-			idx %= len(ht.Thresholds)
+		if idx < 0 || idx >= n {
+			idx = posMod(idx, n)
 		}
 		return (float64(ht.Thresholds[idx]) + 0.5) / 256.0
 
 	case 16:
 		// ISO 32000-1 §10.5.5.5: 16-bit big-endian threshold array (one or two rectangles).
-		if ht.Width <= 0 || ht.Height <= 0 || len(ht.Thresholds) < 2 {
+		maxElems := len(ht.Thresholds) / 2
+		if ht.Width <= 0 || ht.Height <= 0 || maxElems == 0 ||
+			ht.Width > maxElems || ht.Height > maxElems/ht.Width {
 			return 0.5
 		}
 		rect1Elems := ht.Width * ht.Height
-		if ht.Width2 > 0 && ht.Height2 > 0 && len(ht.Thresholds) >= (rect1Elems+ht.Width2*ht.Height2)*2 {
+		remElems := maxElems - rect1Elems
+		if ht.Width2 > 0 && ht.Height2 > 0 && ht.Width <= math.MaxInt-ht.Width2 &&
+			ht.Width2 <= remElems && ht.Height2 <= remElems/ht.Width2 {
 			totalW := ht.Width + ht.Width2
 			tx := posMod(px, totalW)
 			var elem int
@@ -174,11 +180,14 @@ func evalHalftoneThreshold(ht *Halftone, x, y int, dpi float64, origin [2]float6
 			} else {
 				elem = rect1Elems + posMod(py, ht.Height2)*ht.Width2 + (tx - ht.Width)
 			}
+			if elem < 0 || elem >= maxElems {
+				return 0.5
+			}
 			val := binary.BigEndian.Uint16(ht.Thresholds[elem*2 : elem*2+2])
 			return (float64(val) + 0.5) / 65536.0
 		}
 		elem := posMod(py, ht.Height)*ht.Width + posMod(px, ht.Width)
-		if elem*2+2 > len(ht.Thresholds) {
+		if elem < 0 || elem >= maxElems {
 			return 0.5
 		}
 		val := binary.BigEndian.Uint16(ht.Thresholds[elem*2 : elem*2+2])

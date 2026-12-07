@@ -369,7 +369,7 @@ func jpxRepack(t *testing.T, cs []byte, inMain bool) []byte {
 	t.Helper()
 	type span struct{ head, body, end int }
 	spans := map[int][]span{}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxParts}
+	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: jpxMaxPacketSteps}
 	d.onPacket = func(tile, head, body, end int) {
 		spans[tile] = append(spans[tile], span{head, body, end})
 	}

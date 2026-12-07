@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf16"
 )
 
 // Graphics writing parity (ISO 32000-1 §8.6.6, §8.7.3, §9.6.5, §11.3–11.4):
@@ -308,7 +309,7 @@ type Type3Font struct {
 	unitsPerEm float64
 	glyphs     map[rune]*type3Glyph
 	order      []*type3Glyph
-	nextCode   byte
+	nextCode   int
 }
 
 // NewType3Font creates a custom Type 3 font on the document. unitsPerEm sets
@@ -351,7 +352,8 @@ func (t *Type3Font) AddMaskGlyph(r rune, width float64, draw func(*Page)) {
 }
 
 func (t *Type3Font) addGlyph(r rune, width float64, colored bool, draw func(*Page)) {
-	if int(t.nextCode) > 255 {
+	existing, isUpdate := t.glyphs[r]
+	if !isUpdate && t.nextCode > 255 {
 		return
 	}
 	scratch := &Page{doc: t.doc, w: t.unitsPerEm, h: t.unitsPerEm, state: newGstate()}
@@ -366,13 +368,13 @@ func (t *Type3Font) addGlyph(r rune, width float64, colored bool, draw func(*Pag
 	}
 	proc.Write(scratch.buf.Bytes())
 
-	if existing, ok := t.glyphs[r]; ok {
+	if isUpdate {
 		existing.width = width
 		existing.colored = colored
 		existing.stream = proc.Bytes()
 		return
 	}
-	code := t.nextCode
+	code := byte(t.nextCode)
 	t.nextCode++
 	g := &type3Glyph{
 		r:       r,
@@ -421,10 +423,19 @@ func (t *Type3Font) buildType3ToUnicode() []byte {
 	b.WriteString("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n")
 	sorted := append([]*type3Glyph(nil), t.order...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].code < sorted[j].code })
-	if len(sorted) > 0 {
-		fmt.Fprintf(&b, "%d beginbfchar\n", len(sorted))
-		for _, g := range sorted {
-			fmt.Fprintf(&b, "<%02X> <%04X>\n", g.code, g.r)
+	for start := 0; start < len(sorted); start += 100 {
+		end := start + 100
+		if end > len(sorted) {
+			end = len(sorted)
+		}
+		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
+		for _, g := range sorted[start:end] {
+			units := utf16.Encode([]rune{g.r})
+			fmt.Fprintf(&b, "<%02X> <", g.code)
+			for _, u := range units {
+				fmt.Fprintf(&b, "%04X", u)
+			}
+			b.WriteString(">\n")
 		}
 		b.WriteString("endbfchar\n")
 	}

@@ -213,7 +213,7 @@ func (im *importer) applyFieldValue(w *widget, value string, acro, form Dict) er
 		if len(iArr) > 0 {
 			fieldCopy["I"] = iArr
 		}
-	} else if w.field.Type == FieldText && isRichTextXHTML(value) {
+	} else if w.field.Type == FieldText && w.richText && isRichTextXHTML(value) {
 		_, plain := parseRichTextXHTML(value, 12, Black)
 		fieldCopy["V"] = String(textStringBytes(plain))
 		fieldCopy["RV"] = String(textStringBytes(value))
@@ -334,7 +334,7 @@ func (im *importer) buildTextAppearance(w *widget, value string, acro, form Dict
 
 	isListBox := w.field.Type == FieldChoice && len(w.field.Options) > 0 && height >= size*2.2
 	switch {
-	case w.field.Type == FieldText && !w.field.Password && isRichTextXHTML(value):
+	case w.field.Type == FieldText && w.richText && !w.field.Password && isRichTextXHTML(value):
 		lines, _ := parseRichTextXHTML(value, size, color)
 		renderRichTextRuns(&content, lines, width, height, w.quad, func(bold, italic bool) (string, *Font) {
 			f, rName := richTextStandardFont(bold, italic)
@@ -547,8 +547,31 @@ type richTextLine struct {
 }
 
 func isRichTextXHTML(s string) bool {
-	t := strings.TrimSpace(s)
-	return strings.HasPrefix(t, "<") && strings.Contains(t, ">")
+	t := strings.TrimSpace(stripXMLDecl(s))
+	if !strings.HasPrefix(t, "<") || !strings.Contains(t, ">") {
+		return false
+	}
+	// Require a recognized XHTML element tag (ISO 32000-1 §12.7.3.4) so
+	// literal values like "<none>" or "< 5 > 3" are never mangled as XHTML.
+	rest := t[1:]
+	i := 0
+	for i < len(rest) && ((rest[i] >= 'a' && rest[i] <= 'z') || (rest[i] >= 'A' && rest[i] <= 'Z')) {
+		i++
+	}
+	if i == 0 || i >= len(rest) {
+		return false
+	}
+	switch rest[i] {
+	case ' ', '\t', '\r', '\n', '>', '/':
+	default:
+		return false
+	}
+	switch strings.ToLower(rest[:i]) {
+	case "html", "body", "p", "span", "b", "strong", "i", "em", "div", "br", "u", "sup", "sub":
+		return true
+	default:
+		return false
+	}
 }
 
 func richTextStandardFont(bold, italic bool) (*Font, string) {

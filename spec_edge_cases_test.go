@@ -631,7 +631,7 @@ func TestOpenTypeGPOSMarksGSUBContextAndIndicKhmerShaping(t *testing.T) {
 	writeMarkLookup(6, 16, 15, 120, 40, 120, 240) // mark 15 + mark 16 -> dx=0, dy=+200
 
 	tf := &ttfFont{numGlyphs: 40, tables: map[string][]byte{"GPOS": gpos.Bytes()}}
-	tf.parseGPOSMarks()
+	tf.parseGPOSMarks(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tf.numGlyphs})
 	if dx, dy, ok := tf.markOffset(5, 15); !ok || dx != 250 || dy != 650 {
 		t.Errorf("GPOS MarkToBase(5,15) = (%d,%d,%v), want (250,650,true)", dx, dy, ok)
 	}
@@ -1222,7 +1222,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 		put16(&mult, 10)
 		put16(&mult, 11)
 		lk2 := &gsubLookup{typ: 2}
-		parseGSUBMultipleSubtable(mult.Bytes(), 0, lk2)
+		parseGSUBMultipleSubtable(mult.Bytes(), 0, lk2, &otParseBudget{rem: maxOTLayoutEntries})
 		if len(lk2.multiple[2]) != 2 || lk2.multiple[2][0] != 10 {
 			t.Errorf("parseGSUBMultipleSubtable = %+v", lk2.multiple)
 		}
@@ -1240,7 +1240,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 		put16(&alt, 12)
 		put16(&alt, 13)
 		lk3 := &gsubLookup{typ: 3}
-		parseGSUBAlternateSubtable(alt.Bytes(), 0, lk3)
+		parseGSUBAlternateSubtable(alt.Bytes(), 0, lk3, &otParseBudget{rem: maxOTLayoutEntries})
 		if len(lk3.alternate[3]) != 2 || lk3.alternate[3][1] != 13 {
 			t.Errorf("parseGSUBAlternateSubtable = %+v", lk3.alternate)
 		}
@@ -1262,7 +1262,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 		put16(&ctx1, 0) // seqIdx=0
 		put16(&ctx1, 0) // lookupIdx=0
 		lk5 := &gsubLookup{typ: 5}
-		parseGSUBContextSubtable(ctx1.Bytes(), 0, lk5)
+		parseGSUBContextSubtable(ctx1.Bytes(), 0, lk5, &otParseBudget{rem: maxOTLayoutEntries})
 
 		// ContextSubst fmt 3: glyphCount=1, substCount=1, cov0 at 12
 		var ctx3 bytes.Buffer
@@ -1275,7 +1275,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 		put16(&ctx3, 1)  // cov fmt1 at 12
 		put16(&ctx3, 1)
 		put16(&ctx3, 6)
-		parseGSUBContextSubtable(ctx3.Bytes(), 0, lk5)
+		parseGSUBContextSubtable(ctx3.Bytes(), 0, lk5, &otParseBudget{rem: maxOTLayoutEntries})
 		if len(lk5.context) != 2 {
 			t.Errorf("parseGSUBContextSubtable rules = %d, want 2", len(lk5.context))
 		}
@@ -1301,7 +1301,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 		put16(&cc1, 0)
 		put16(&cc1, 0)
 		lk6 := &gsubLookup{typ: 6}
-		parseGSUBChainContextSubtable(cc1.Bytes(), 0, lk6)
+		parseGSUBChainContextSubtable(cc1.Bytes(), 0, lk6, &otParseBudget{rem: maxOTLayoutEntries})
 
 		// ChainContextSubst fmt 3: back=1(cov), in=1(cov), la=1(cov), sub=1
 		var cc3 bytes.Buffer
@@ -1320,7 +1320,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 			put16(&cc3, 1)
 			put16(&cc3, g)
 		}
-		parseGSUBChainContextSubtable(cc3.Bytes(), 0, lk6)
+		parseGSUBChainContextSubtable(cc3.Bytes(), 0, lk6, &otParseBudget{rem: maxOTLayoutEntries})
 		if len(lk6.context) != 2 {
 			t.Errorf("parseGSUBChainContextSubtable rules = %d, want 2", len(lk6.context))
 		}
@@ -1341,7 +1341,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 			put16(&rc, g)
 		}
 		lk8 := &gsubLookup{typ: 8}
-		parseGSUBReverseChainSubtable(rc.Bytes(), 0, lk8)
+		parseGSUBReverseChainSubtable(rc.Bytes(), 0, lk8, &otParseBudget{rem: maxOTLayoutEntries})
 		if len(lk8.reverse) != 1 || lk8.reverse[0].subst[10] != 20 {
 			t.Errorf("parseGSUBReverseChainSubtable = %+v", lk8.reverse)
 		}
@@ -1624,7 +1624,7 @@ func TestSection1DeepCoverage(t *testing.T) {
 		addLookup(6, 8, []byte{0, 1, 0, 12, 0, 0, 0, 0, 0, 1, 0, 10, 0, 1, 0, 1, 0, 9})
 
 		tfAll := &ttfFont{numGlyphs: 20, tables: map[string][]byte{"GSUB": gsub.Bytes()}}
-		tfAll.parseGSUB()
+		tfAll.parseGSUB(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tfAll.numGlyphs})
 		gotG, _ := tfAll.applyGSUB([]uint16{2}, []rune{'x'})
 		// 2 ->(T1) 3 ->(T2) [4,5] ->(T3) [4,6] ->(T4) [9] ->(T8) [10]!
 		if len(gotG) != 1 || gotG[0] != 10 {

@@ -114,14 +114,13 @@ func (s Signature) CheckRevocation(chains [][]*x509.Certificate, at time.Time) (
 	if len(crls) == 0 && len(ocsps) == 0 {
 		return RevocationUnknown, nil
 	}
+	// Never trust unverified unsigned attributes (such as an unverified
+	// timestamp token) or self-claimed /M dates as the revocation check time:
+	// an attacker could forge a backdated unsigned timestamp before revocation.
+	// Callers wishing to evaluate revocation at a trusted timestamp's GenTime
+	// should verify the timestamp chain first and pass GenTime explicitly.
 	if at.IsZero() {
-		if s.Timestamp != nil && !s.Timestamp.GenTime.IsZero() {
-			at = s.Timestamp.GenTime
-		} else if !s.When.IsZero() {
-			at = s.When
-		} else {
-			at = time.Now()
-		}
+		at = time.Now()
 	}
 
 	chain := chains[0]
@@ -154,11 +153,16 @@ func (s Signature) CheckRevocation(chains [][]*x509.Certificate, at time.Time) (
 						ErrCertificateRevoked, cert.Subject.CommonName, rev.RevocationTime.UTC().Format(time.RFC3339))
 				}
 			}
-			sawGood = true
+			// A CRL proves non-revocation at time at only when at falls within
+			// its [ThisUpdate, NextUpdate] validity window (RFC 5280 §6.3.3).
+			if !rl.ThisUpdate.IsZero() && !at.Before(rl.ThisUpdate) &&
+				!rl.NextUpdate.IsZero() && !at.After(rl.NextUpdate) {
+				sawGood = true
+			}
 		}
 		// 2. Check embedded RFC 6960 BasicOCSPResponses.
 		for _, rawOCSP := range ocsps {
-			st, revTime, ok := checkOCSPResponse(rawOCSP, cert, issuer)
+			st, revTime, ok := checkOCSPResponse(rawOCSP, cert, issuer, at)
 			if !ok {
 				continue
 			}
@@ -239,7 +243,7 @@ func extractCMSRevocationData(blob []byte) (crls, ocsps [][]byte) {
 	return crls, ocsps
 }
 
-func checkOCSPResponse(der []byte, cert, issuer *x509.Certificate) (RevocationStatus, time.Time, bool) {
+func checkOCSPResponse(der []byte, cert, issuer *x509.Certificate, at time.Time) (RevocationStatus, time.Time, bool) {
 	var basic ocspBasicResponse
 	var resp ocspResponse
 	if _, err := asn1.Unmarshal(der, &resp); err == nil && resp.Status == 0 &&
@@ -284,6 +288,19 @@ func checkOCSPResponse(der []byte, cert, issuer *x509.Certificate) (RevocationSt
 		if sr.CertStatus.Class == asn1.ClassContextSpecific {
 			switch sr.CertStatus.Tag {
 			case 0:
+				// RFC 6960 §4.2.2.1: a "good" response is only valid if at is
+				// within [ThisUpdate, NextUpdate] (or within 24h of ThisUpdate
+				// when NextUpdate is omitted).
+				if sr.ThisUpdate.IsZero() || at.Before(sr.ThisUpdate) {
+					continue
+				}
+				if !sr.NextUpdate.IsZero() {
+					if at.After(sr.NextUpdate) {
+						continue
+					}
+				} else if at.Sub(sr.ThisUpdate) > 24*time.Hour {
+					continue
+				}
 				return RevocationGood, time.Time{}, true
 			case 1:
 				var ri ocspRevokedInfo

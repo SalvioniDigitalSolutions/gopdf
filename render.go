@@ -436,10 +436,12 @@ type renderer struct {
 	opts RenderOpts
 	// baseCTM is the transform the page began with, which is the space a
 	// pattern is placed in however deep it is used.
-	baseCTM    matrix
-	pageRotate int
-	dpiScale   float64
-	maskDepth  int
+	baseCTM        matrix
+	pageRotate     int
+	dpiScale       float64
+	maskDepth      int
+	patternDepth   int
+	activePatterns map[*rawStream]bool
 	// groupDepth bounds how deep a transparency group may nest before
 	// its own surface stops being worth allocating.
 	groupDepth int
@@ -1039,7 +1041,7 @@ func (rn *renderer) strokeArt(path *rasterPath, gs *renderState, res Dict) {
 // caller's business: a glyph is filled because text was asked for, and a
 // rectangle because artwork was.
 func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Dict) {
-	if path.empty() {
+	if path.empty() || gs.fillSpace.isNone() {
 		return
 	}
 	if gs.fillPattern != "" {
@@ -1070,7 +1072,7 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 
 // stroke paints the current path's outline.
 func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
-	if len(path.subs) == 0 {
+	if len(path.subs) == 0 || gs.strokeSpace.isNone() {
 		return
 	}
 	st := gs.line
