@@ -143,7 +143,7 @@ func (u *Updater) rebuildPageTree() error {
 			dict["Rotate"] = int64(pi.rotate)
 		}
 		u.set(num, dict)
-		kids = append(kids, u.r.refFor(num))
+		kids = append(kids, u.refFor(num))
 		for _, ap := range u.appendedPages {
 			if ap.afterPage == idx {
 				if pd, ok := u.changed[ap.pageNum].(Dict); ok {

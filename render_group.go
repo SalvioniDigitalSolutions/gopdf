@@ -90,6 +90,11 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		rn.run(content, resources, inner, gs, depth+1)
 		return
 	}
+	// A group draws on a page-sized surface of its own and composites
+	// it back: inside a pattern cell that is paid for per cell.
+	if !rn.chargePattern(2 * rn.w * rn.h) {
+		return
+	}
 	sub := &renderer{
 		r: rn.r, w: rn.w, h: rn.h, opts: rn.opts,
 		// An isolated group starts from nothing. A knockout group that

@@ -557,14 +557,26 @@ func (s Signature) VerifyIncrementalChanges() ([]MDPViolation, error) {
 	}
 
 	// 3. Under DocMDP P=1 or P=2, non-widget annotations must not be added/removed.
+	// Widgets are form fields' faces: filling fields and signing (P=2) and
+	// adding a document timestamp are judged by the field rules above, so a
+	// co-signature's or an LTA timestamp's widget is not an annotation change.
 	if s.Certified && s.Permissions <= 2 && prev.NumPages() == s.r.NumPages() {
+		nonWidget := func(as []Annotation) int {
+			n := 0
+			for _, a := range as {
+				if a.Type != AnnotWidget {
+					n++
+				}
+			}
+			return n
+		}
 		for i := 0; i < prev.NumPages(); i++ {
 			a0, _ := prev.Annotations(i)
 			a1, _ := s.r.Annotations(i)
-			if len(a0) != len(a1) {
+			if n0, n1 := nonWidget(a0), nonWidget(a1); n0 != n1 {
 				out = append(out, MDPViolation{
 					Code:    "DOCMDP_ANNOTATIONS_CHANGED",
-					Message: fmt.Sprintf("page %d non-widget annotations changed (%d -> %d) under /DocMDP /P %d", i+1, len(a0), len(a1), s.Permissions),
+					Message: fmt.Sprintf("page %d non-widget annotations changed (%d -> %d) under /DocMDP /P %d", i+1, n0, n1, s.Permissions),
 					Page:    i,
 				})
 			}

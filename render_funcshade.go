@@ -48,8 +48,9 @@ func (rn *renderer) shadeFunction(gs *renderState, d Dict, space *colorSpace, fn
 		}
 	}
 
-	for y := 0; y < rn.h; y++ {
-		for x := 0; x < rn.w; x++ {
+	lim := rn.paintLimit(gs.clip)
+	for y := lim.Min.Y; y < lim.Max.Y; y++ {
+		for x := lim.Min.X; x < lim.Max.X; x++ {
 			alpha := gs.clip.at(x, y) * gs.fillAlpha
 			if alpha <= 0 {
 				continue

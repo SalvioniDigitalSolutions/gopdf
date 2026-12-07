@@ -403,10 +403,11 @@ func (t *Type3Font) encode(s string) []byte {
 func (t *Type3Font) textWidth(s string, size float64) float64 {
 	total := 0.0
 	for _, r := range s {
+		// A rune with no glyph is written as code 0, the empty /.notdef
+		// glyph, whose width in the font is 0: it advances nothing, and
+		// the width measured here must agree with what a viewer lays out.
 		if g, ok := t.glyphs[r]; ok {
 			total += g.width
-		} else {
-			total += t.unitsPerEm * 0.5
 		}
 	}
 	return total * size / t.unitsPerEm

@@ -183,7 +183,15 @@ type spanFunc func(y, x0, x1 int, cov []float64)
 // Nothing is allocated per row: one buffer is reused and cleared, so a
 // page of many small fills costs no more memory than a page of one.
 func fillPath(p *rasterPath, w, h int, evenOdd bool, fn spanFunc) {
-	box := fillBox(p, w, h)
+	fillPathIn(p, w, h, image.Rect(0, 0, w, h), evenOdd, fn)
+}
+
+// fillPathIn is fillPath restricted to the pixels of limit: rows and
+// columns outside it are neither scanned nor handed out. A clip covers
+// nothing outside its box, so painting through one need not look there;
+// a page-sized shape clipped to a small cell costs the cell, not the page.
+func fillPathIn(p *rasterPath, w, h int, limit image.Rectangle, evenOdd bool, fn spanFunc) {
+	box := fillBox(p, w, h).Intersect(limit)
 	if box.Empty() {
 		return
 	}
@@ -205,7 +213,7 @@ func fillPath(p *rasterPath, w, h int, evenOdd bool, fn spanFunc) {
 			if len(xs) < 2 {
 				continue
 			}
-			if spansAt(xs, evenOdd, weight, cov, w) {
+			if spansAt(xs, evenOdd, weight, cov, x0, x1) {
 				touched = true
 			}
 		}
@@ -379,8 +387,9 @@ func sortCrossings(out []crossing) {
 	}
 }
 
-// spansAt walks the crossings and adds the inside runs to the row.
-func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) bool {
+// spansAt walks the crossings and adds the inside runs to the columns
+// [lo, hi) of the row.
+func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, lo, hi int) bool {
 	touched := false
 	winding := 0
 	for i := 0; i+1 <= len(xs)-1; i++ {
@@ -396,7 +405,7 @@ func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) 
 		if !inside {
 			continue
 		}
-		if addSpan(cov, w, xs[i].x, xs[i+1].x, weight) {
+		if addSpanIn(cov, lo, hi, xs[i].x, xs[i+1].x, weight) {
 			touched = true
 		}
 	}
@@ -406,14 +415,19 @@ func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) 
 // addSpan adds coverage over [xa,xb) of one row, giving the two end
 // pixels only the fraction the span actually covers.
 func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
+	return addSpanIn(cov, 0, w, xa, xb, weight)
+}
+
+// addSpanIn is addSpan over the columns [lo, hi) only.
+func addSpanIn(cov []float64, lo, hi int, xa, xb, weight float64) bool {
 	if xb <= xa {
 		return false
 	}
-	if xa < 0 {
-		xa = 0
+	if xa < float64(lo) {
+		xa = float64(lo)
 	}
-	if xb > float64(w) {
-		xb = float64(w)
+	if xb > float64(hi) {
+		xb = float64(hi)
 	}
 	if xb <= xa {
 		return false
@@ -424,10 +438,10 @@ func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
 		return true
 	}
 	cov[ia] += (float64(ia+1) - xa) * weight
-	for i := ia + 1; i < ib && i < w; i++ {
+	for i := ia + 1; i < ib && i < hi; i++ {
 		cov[i] += weight
 	}
-	if ib < w {
+	if ib < hi {
 		cov[ib] += (xb - float64(ib)) * weight
 	}
 	return true

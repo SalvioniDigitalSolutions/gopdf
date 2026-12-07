@@ -125,7 +125,7 @@ func TestCombinedMasksOfBoxes(t *testing.T) {
 	w, h := 40, 30
 	rn := &renderer{w: w, h: h}
 	a := rn.intersectClip(nil, rectPath(2.5, 3.25, 30.5, 25.75), false)
-	b := rn.pathMask(polyPath(point{10, 1}, point{39, 15}, point{12, 29}), false)
+	b := rn.pathMaskIn(polyPath(point{10, 1}, point{39, 15}, point{12, 29}), false, image.Rect(0, 0, w, h))
 	full := rn.intersectClip(nil, rectPath(-1, -1, 41, 31), false)
 	for _, c := range []struct {
 		name string

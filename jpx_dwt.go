@@ -29,12 +29,17 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 
 	var t1 jpxT1
 	for _, t := range d.tiles {
-		savedBudget := d.budget
+		// Each tile's structures are freed before the next is laid out,
+		// so each is held to a cap of its own, in proportion to its size.
+		d.budget = d.tileBudget(t)
 		if err := d.layout(t); err != nil {
-			d.budget = savedBudget
 			return nil, err
 		}
 		d.readPackets(t)
+		if d.workOut {
+			// A picture decoded part of the way is not the picture.
+			return nil, errJPX
+		}
 
 		ints := make([][]int32, len(t.comps))
 		floats := make([][]float32, len(t.comps))
@@ -137,7 +142,6 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 			}
 		}
 		t.comps, t.data = nil, nil // a tile's working memory is not kept
-		d.budget = savedBudget     // refund per-tile working-set budget once freed
 	}
 
 	// Every component is brought to the picture's size, a subsampled one

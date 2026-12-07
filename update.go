@@ -68,12 +68,19 @@ func Update(r *Reader) *Updater {
 // objGen returns the generation number to write for num: existing direct
 // objects keep their current xref generation so existing references remain
 // valid under strict ISO 32000-1 §7.3.10 generation matching, while newly
-// allocated or object-stream objects use generation 0.
+// allocated or object-stream objects use generation 0. A generation outside
+// the 0..65535 an xref entry can hold (a malformed source) is written as 0
+// rather than as an entry of the wrong width.
 func (u *Updater) objGen(num int) int {
-	if e, ok := u.r.xref[num]; ok && !e.inObjStm && e.offset >= 0 {
+	if e, ok := u.r.xref[num]; ok && !e.inObjStm && e.offset >= 0 && e.gen >= 0 && e.gen <= 65535 {
 		return e.gen
 	}
 	return 0
+}
+
+// refFor is a reference to object num as this update writes it.
+func (u *Updater) refFor(num int) Ref {
+	return Ref{Num: num, Gen: u.objGen(num)}
 }
 
 // set records a replacement for an existing object.

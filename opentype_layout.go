@@ -25,41 +25,61 @@ type gsubSeqLookup struct {
 	lookupIndex uint16
 }
 
-type otCovRange struct {
-	start, end uint16
-	startIdx   int
-}
-
-// otCoverage represents an OpenType Coverage table (Format 1 glyph list or
-// Format 2 glyph ranges) without expanding ranges into dense slices, preserving
-// exact startCoverageIndex values even in subsetted fonts and preventing tiny
-// crafted tables from exploding memory.
+// otCoverage is a view of an OpenType Coverage table (Format 1 glyph list
+// or Format 2 glyph ranges) straight over the font's bytes. Nothing is
+// copied or expanded: a table referenced from a thousand rules costs a
+// thousand small views, not a thousand copies, and a lookup is a binary
+// search, as the specification's sorted order allows.
 type otCoverage struct {
-	glyphs []uint16     // Format 1: glyph at index i has coverage index i
-	ranges []otCovRange // Format 2: [start..end] has coverage index startIdx + (g - start)
+	tbl    []byte // the table itself, header included
+	format uint16
+	count  int // glyphs (Format 1) or range records (Format 2)
 }
 
-func (c otCoverage) empty() bool {
-	return len(c.glyphs) == 0 && len(c.ranges) == 0
-}
+func (c otCoverage) empty() bool { return c.count == 0 }
 
-func (c otCoverage) contains(g uint16) bool {
-	if len(c.glyphs) > 0 {
-		for _, cg := range c.glyphs {
-			if cg == g {
-				return true
+func (c otCoverage) contains(g uint16) bool { return c.index(g) >= 0 }
+
+// index returns g's coverage index, or -1 when g is not covered.
+func (c otCoverage) index(g uint16) int {
+	switch c.format {
+	case 1:
+		lo, hi := 0, c.count
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if v := be16(c.tbl, 4+mid*2); v < g {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < c.count && be16(c.tbl, 4+lo*2) == g {
+			return lo
+		}
+	case 2:
+		// The last range starting at or before g is the only one that
+		// can hold it.
+		lo, hi := 0, c.count
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if be16(c.tbl, 4+mid*6) <= g {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			rec := 4 + (lo-1)*6
+			start, end := be16(c.tbl, rec), be16(c.tbl, rec+2)
+			if g >= start && g <= end {
+				return int(be16(c.tbl, rec+4)) + int(g-start)
 			}
 		}
 	}
-	for _, rg := range c.ranges {
-		if g >= rg.start && g <= rg.end {
-			return true
-		}
-	}
-	return false
+	return -1
 }
 
-// forEach visits covered (covIdx, gid) pairs in ascending order while respecting
+// forEach visits covered (covIdx, gid) pairs in table order while respecting
 // an optional parallel-table limit (>0), b.maxGID (without shifting covIdx for
 // subsequent glyphs or ranges), and b.rem.
 func (c otCoverage) forEach(limit int, b *otParseBudget, fn func(covIdx int, gid uint16) bool) {
@@ -67,86 +87,92 @@ func (c otCoverage) forEach(limit int, b *otParseBudget, fn func(covIdx int, gid
 	if b != nil {
 		maxGID = b.maxGID
 	}
-	if len(c.glyphs) > 0 {
-		n := len(c.glyphs)
+	switch c.format {
+	case 1:
+		n := c.count
 		if limit > 0 && n > limit {
 			n = limit
 		}
 		for i := 0; i < n; i++ {
-			g := c.glyphs[i]
+			g := be16(c.tbl, 4+i*2)
 			if maxGID > 0 && int(g) >= maxGID {
 				continue
 			}
-			if b != nil {
-				if b.rem <= 0 {
-					return
-				}
-				b.rem--
+			if !b.take(1) {
+				return
 			}
 			if !fn(i, g) {
 				return
 			}
 		}
-		return
-	}
-	for _, rg := range c.ranges {
-		s, e := int(rg.start), int(rg.end)
-		if e < s {
-			continue
-		}
-		baseIdx := rg.startIdx
-		if maxGID > 0 {
-			if s >= maxGID {
+	case 2:
+		for i := 0; i < c.count; i++ {
+			rec := 4 + i*6
+			s, e := int(be16(c.tbl, rec)), int(be16(c.tbl, rec+2))
+			baseIdx := int(be16(c.tbl, rec+4))
+			if e < s {
 				continue
 			}
-			if e >= maxGID {
-				e = maxGID - 1
+			if maxGID > 0 {
+				if s >= maxGID {
+					continue
+				}
+				if e >= maxGID {
+					e = maxGID - 1
+				}
 			}
-		}
-		if limit > 0 {
-			if baseIdx >= limit {
-				continue
+			if limit > 0 {
+				if baseIdx >= limit {
+					continue
+				}
+				if baseIdx+(e-s) >= limit {
+					e = s + (limit - 1 - baseIdx)
+				}
 			}
-			if baseIdx+(e-s) >= limit {
-				e = s + (limit - 1 - baseIdx)
-			}
-		}
-		for g := s; g <= e; g++ {
-			if b != nil {
-				if b.rem <= 0 {
+			for g := s; g <= e; g++ {
+				if !b.take(1) {
 					return
 				}
-				b.rem--
-			}
-			if !fn(baseIdx+(g-s), uint16(g)) {
-				return
+				if !fn(baseIdx+(g-s), uint16(g)) {
+					return
+				}
 			}
 		}
 	}
 }
 
-type otClassRange struct {
-	start, end uint16
-	cls        int
-}
-
-// otClassDef represents an OpenType ClassDef table (Format 1 array or Format 2
-// ranges) without expanding Format 2 ranges into giant maps.
+// otClassDef is a view of an OpenType ClassDef table (Format 1 array or
+// Format 2 ranges) over the font's bytes, looked up without expansion.
 type otClassDef struct {
-	start   uint16
-	classes []uint16
-	ranges  []otClassRange
+	tbl    []byte
+	format uint16
+	start  uint16 // Format 1: the first glyph classed
+	count  int    // Format 1: glyphs classed; Format 2: range records
 }
 
 func (cd otClassDef) classOf(g uint16) int {
-	if len(cd.classes) > 0 && g >= cd.start {
-		if idx := int(g - cd.start); idx < len(cd.classes) {
-			return int(cd.classes[idx])
+	switch cd.format {
+	case 1:
+		if g >= cd.start {
+			if idx := int(g - cd.start); idx < cd.count {
+				return int(be16(cd.tbl, 6+idx*2))
+			}
 		}
-	}
-	for _, rg := range cd.ranges {
-		if g >= rg.start && g <= rg.end {
-			return rg.cls
+	case 2:
+		lo, hi := 0, cd.count
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if be16(cd.tbl, 4+mid*6) <= g {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			rec := 4 + (lo-1)*6
+			if g >= be16(cd.tbl, rec) && g <= be16(cd.tbl, rec+2) {
+				return int(be16(cd.tbl, rec+4))
+			}
 		}
 	}
 	return 0
@@ -157,9 +183,10 @@ func (cd otClassDef) forEachNonZero(maxClass int, b *otParseBudget, fn func(gid 
 	if b != nil {
 		maxGID = b.maxGID
 	}
-	if len(cd.classes) > 0 {
-		for i, c := range cd.classes {
-			cls := int(c)
+	switch cd.format {
+	case 1:
+		for i := 0; i < cd.count; i++ {
+			cls := int(be16(cd.tbl, 6+i*2))
 			if cls <= 0 || (maxClass > 0 && cls >= maxClass) {
 				continue
 			}
@@ -167,65 +194,56 @@ func (cd otClassDef) forEachNonZero(maxClass int, b *otParseBudget, fn func(gid 
 			if g > 65535 || (maxGID > 0 && g >= maxGID) {
 				break
 			}
-			if b != nil {
-				if b.rem <= 0 {
-					return
-				}
-				b.rem--
+			if !b.take(1) {
+				return
 			}
 			if !fn(uint16(g), cls) {
 				return
 			}
 		}
-		return
-	}
-	for _, rg := range cd.ranges {
-		if rg.cls <= 0 || (maxClass > 0 && rg.cls >= maxClass) {
-			continue
-		}
-		s, e := int(rg.start), int(rg.end)
-		if maxGID > 0 {
-			if s >= maxGID {
+	case 2:
+		for i := 0; i < cd.count; i++ {
+			rec := 4 + i*6
+			s, e, cls := int(be16(cd.tbl, rec)), int(be16(cd.tbl, rec+2)), int(be16(cd.tbl, rec+4))
+			if cls <= 0 || (maxClass > 0 && cls >= maxClass) || e < s {
 				continue
 			}
-			if e >= maxGID {
-				e = maxGID - 1
+			if maxGID > 0 {
+				if s >= maxGID {
+					continue
+				}
+				if e >= maxGID {
+					e = maxGID - 1
+				}
 			}
-		}
-		for g := s; g <= e; g++ {
-			if b != nil {
-				if b.rem <= 0 {
+			for g := s; g <= e; g++ {
+				if !b.take(1) {
 					return
 				}
-				b.rem--
-			}
-			if !fn(uint16(g), rg.cls) {
-				return
+				if !fn(uint16(g), cls) {
+					return
+				}
 			}
 		}
 	}
 }
 
 type gsubContextRule struct {
-	backtrack    [][]uint16 // matched backwards from pos-1
-	input        [][]uint16 // matched starting at pos (len >= 1)
-	lookahead    [][]uint16 // matched starting at pos+len(input)
-	backCov      []otCoverage
-	inCov        []otCoverage
-	laCov        []otCoverage
-	actions      []gsubSeqLookup
-	classBased   bool // Format 2 class-based context/chaining rule
-	covSet       []uint16
-	cov          otCoverage
-	backClassDef map[uint16]int
-	inClassDef   map[uint16]int
-	laClassDef   map[uint16]int
-	backCD       otClassDef
-	inCD         otClassDef
-	laCD         otClassDef
-	backClasses  []int
-	inClasses    []int
-	laClasses    []int
+	backtrack   [][]uint16 // matched backwards from pos-1
+	input       [][]uint16 // matched starting at pos (len >= 1)
+	lookahead   [][]uint16 // matched starting at pos+len(input)
+	backCov     []otCoverage
+	inCov       []otCoverage
+	laCov       []otCoverage
+	actions     []gsubSeqLookup
+	classBased  bool // Format 2 class-based context/chaining rule
+	cov         otCoverage
+	backCD      otClassDef
+	inCD        otClassDef
+	laCD        otClassDef
+	backClasses []int
+	inClasses   []int
+	laClasses   []int
 }
 
 type gposVal struct {
@@ -301,6 +319,23 @@ func newOTParseBudget(numGlyphs int) *otParseBudget {
 	return &otParseBudget{rem: maxOTLayoutEntries, maxGID: numGlyphs}
 }
 
+// take spends n entries of the budget and reports whether there were
+// enough. A nil budget is unlimited.
+func (b *otParseBudget) take(n int) bool {
+	if b == nil {
+		return true
+	}
+	if n < 1 {
+		n = 1
+	}
+	if b.rem < n {
+		b.rem = 0
+		return false
+	}
+	b.rem -= n
+	return true
+}
+
 func (f *ttfFont) parseOpenTypeLayout() {
 	// Give each layout phase its own budget so large CJK fonts do not starve
 	// later GSUB/GPOS features while crafted tables remain strictly bounded.
@@ -310,9 +345,10 @@ func (f *ttfFont) parseOpenTypeLayout() {
 	f.parseGPOSAllLookups(newOTParseBudget(f.numGlyphs))
 }
 
-// parseGPOSKerning parses OpenType GPOS LookupType 2 (PairPos) Format 1 (pair
-// sets) and Format 2 (class pairs) for horizontal XAdvance adjustments, filling
-// f.kern when not already populated by a legacy kern table.
+// parseGPOSKerning collects the PairPos subtables (Format 1 pair sets and
+// Format 2 class pairs) of the GPOS 'kern' feature's lookups, as views
+// over the table that kerning looks pairs up in. Nothing is expanded, so
+// no pair is ever dropped for want of room.
 func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 	gpos := f.tables["GPOS"]
 	if len(gpos) < 10 {
@@ -331,10 +367,6 @@ func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 	if lookupListOff+2+lookupCount*2 > len(gpos) {
 		return
 	}
-	if f.kern == nil {
-		f.kern = make(map[uint32]int16)
-	}
-	budget := 1 << 18
 	for _, idx := range kernLookups {
 		if idx < 0 || idx >= lookupCount {
 			continue
@@ -348,7 +380,11 @@ func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 		if lOff+6+subCount*2 > len(gpos) {
 			continue
 		}
-		for s := 0; s < subCount && budget > 0; s++ {
+		var lk gposKernLookup
+		for s := 0; s < subCount; s++ {
+			if !b.take(1) {
+				break
+			}
 			sOff := lOff + int(be16(gpos, lOff+6+s*2))
 			actualType := lType
 			if lType == 9 && sOff+8 <= len(gpos) && be16(gpos, sOff) == 1 { // ExtensionPos
@@ -356,122 +392,126 @@ func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 				sOff += int(be32(gpos, sOff+4))
 			}
 			if actualType == 2 {
-				f.parseGPOSPairSubtable(gpos, sOff, &budget, b)
+				if sub, ok := parseGPOSPairKern(gpos, sOff); ok {
+					lk = append(lk, sub)
+				}
 			}
+		}
+		if len(lk) > 0 {
+			f.gposKern = append(f.gposKern, lk)
 		}
 	}
 }
 
-func (f *ttfFont) parseGPOSPairSubtable(gpos []byte, off int, budget *int, b *otParseBudget) {
-	if off < 0 || off+10 > len(gpos) || b.rem <= 0 {
-		return
+// gposKernLookup is one lookup of the 'kern' feature: its PairPos
+// subtables, of which the first that applies to a pair is the one used.
+type gposKernLookup []gposPairSub
+
+// gposPairSub is a PairPos subtable read in place.
+type gposPairSub struct {
+	tbl      []byte // the whole GPOS table
+	off      int
+	format   uint16
+	cov      otCoverage
+	recSize  int // Format 1: a PairValueRecord; Format 2: a Class2Record
+	xAdv1Off int // where the first glyph's XAdvance sits in a value record
+	// Format 1
+	pairSets int
+	// Format 2
+	c1, c2           otClassDef
+	c1Count, c2Count int
+}
+
+// parseGPOSPairKern reads a PairPos subtable's header and checks that
+// every record it promises lies inside the table.
+func parseGPOSPairKern(gpos []byte, off int) (gposPairSub, bool) {
+	if off < 0 || off+10 > len(gpos) {
+		return gposPairSub{}, false
 	}
-	format := be16(gpos, off)
-	covOff := off + int(be16(gpos, off+2))
-	vf1 := be16(gpos, off+4)
-	vf2 := be16(gpos, off+6)
-	v1Size := gposValueRecordSize(vf1)
-	v2Size := gposValueRecordSize(vf2)
-	xAdv1Off := gposXAdvanceOffset(vf1)
-	if xAdv1Off < 0 {
-		return
+	vf1, vf2 := be16(gpos, off+4), be16(gpos, off+6)
+	s := gposPairSub{
+		tbl:      gpos,
+		off:      off,
+		format:   be16(gpos, off),
+		cov:      parseOTCoverageTable(gpos, off+int(be16(gpos, off+2))),
+		xAdv1Off: gposXAdvanceOffset(vf1),
 	}
-	cov := parseOTCoverageTable(gpos, covOff)
-	if cov.empty() {
-		return
+	if s.xAdv1Off < 0 || s.cov.empty() {
+		return gposPairSub{}, false
 	}
-	switch format {
+	v1Size, v2Size := gposValueRecordSize(vf1), gposValueRecordSize(vf2)
+	switch s.format {
 	case 1:
-		pairSetCount := int(be16(gpos, off+8))
-		if off+10+pairSetCount*2 > len(gpos) {
-			return
+		s.pairSets = int(be16(gpos, off+8))
+		s.recSize = 2 + v1Size + v2Size
+		if off+10+s.pairSets*2 > len(gpos) {
+			return gposPairSub{}, false
 		}
-		recSize := 2 + v1Size + v2Size
-		cov.forEach(pairSetCount, b, func(i int, g1 uint16) bool {
-			if *budget <= 0 {
-				return false
-			}
-			psOff := off + int(be16(gpos, off+10+i*2))
-			if psOff+2 > len(gpos) {
-				return true
-			}
-			nPairs := int(be16(gpos, psOff))
-			if psOff+2+nPairs*recSize > len(gpos) {
-				return true
-			}
-			for p := 0; p < nPairs && *budget > 0; p++ {
-				*budget--
-				rec := psOff + 2 + p*recSize
-				g2 := be16(gpos, rec)
-				adv := int16(be16(gpos, rec+2+xAdv1Off))
-				if adv != 0 {
-					key := uint32(g1)<<16 | uint32(g2)
-					if _, exists := f.kern[key]; !exists {
-						f.kern[key] = adv
-					}
-				}
-			}
-			return *budget > 0
-		})
 	case 2:
 		if off+16 > len(gpos) {
-			return
+			return gposPairSub{}, false
 		}
-		c1Off := off + int(be16(gpos, off+8))
-		c2Off := off + int(be16(gpos, off+10))
-		c1Count := int(be16(gpos, off+12))
-		c2Count := int(be16(gpos, off+14))
-		recSize := v1Size + v2Size
-		class2Size := c2Count * recSize
-		if c1Count <= 0 || c2Count <= 0 || off+16+c1Count*class2Size > len(gpos) {
-			return
+		s.c1 = parseOTClassDefTable(gpos, off+int(be16(gpos, off+8)))
+		s.c2 = parseOTClassDefTable(gpos, off+int(be16(gpos, off+10)))
+		s.c1Count, s.c2Count = int(be16(gpos, off+12)), int(be16(gpos, off+14))
+		s.recSize = v1Size + v2Size
+		if s.c1Count <= 0 || s.c2Count <= 0 || off+16+s.c1Count*s.c2Count*s.recSize > len(gpos) {
+			return gposPairSub{}, false
 		}
-		c1CD := parseOTClassDefTable(gpos, c1Off)
-		c2CD := parseOTClassDefTable(gpos, c2Off)
-		// Group glyphs by class using slices (not maps) so pair expansion is
-		// 100% deterministic across runs even when hitting the pair budget.
-		c1Glyphs := make([][]uint16, c1Count)
-		cov.forEach(0, b, func(_ int, g uint16) bool {
-			cls := c1CD.classOf(g)
-			if cls >= 0 && cls < c1Count {
-				c1Glyphs[cls] = append(c1Glyphs[cls], g)
-			}
-			return true
-		})
-		c2Glyphs := make([][]uint16, c2Count)
-		c2CD.forEachNonZero(c2Count, b, func(g uint16, cls int) bool {
-			c2Glyphs[cls] = append(c2Glyphs[cls], g)
-			return true
-		})
-		for c1 := 0; c1 < c1Count; c1++ {
-			g1s := c1Glyphs[c1]
-			if len(g1s) == 0 {
-				continue
-			}
-			for c2 := 1; c2 < c2Count; c2++ {
-				g2s := c2Glyphs[c2]
-				if len(g2s) == 0 {
-					continue
-				}
-				rec := off + 16 + c1*class2Size + c2*recSize
-				adv := int16(be16(gpos, rec+xAdv1Off))
-				if adv == 0 {
-					continue
-				}
-				for _, g1 := range g1s {
-					for _, g2 := range g2s {
-						if *budget--; *budget <= 0 {
-							return
-						}
-						key := uint32(g1)<<16 | uint32(g2)
-						if _, exists := f.kern[key]; !exists {
-							f.kern[key] = adv
-						}
-					}
-				}
-			}
-		}
+	default:
+		return gposPairSub{}, false
 	}
+	return s, true
+}
+
+// adjust returns the first glyph's XAdvance adjustment for a pair, and
+// whether the subtable applies to the pair at all.
+func (s *gposPairSub) adjust(left, right uint16) (int, bool) {
+	ci := s.cov.index(left)
+	if ci < 0 {
+		return 0, false
+	}
+	switch s.format {
+	case 1:
+		if ci >= s.pairSets {
+			return 0, false
+		}
+		ps := s.off + int(be16(s.tbl, s.off+10+ci*2))
+		if ps+2 > len(s.tbl) {
+			return 0, false
+		}
+		n := int(be16(s.tbl, ps))
+		if ps+2+n*s.recSize > len(s.tbl) {
+			return 0, false
+		}
+		// Pair value records are sorted by their second glyph.
+		lo, hi := 0, n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if be16(s.tbl, ps+2+mid*s.recSize) < right {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < n {
+			rec := ps + 2 + lo*s.recSize
+			if be16(s.tbl, rec) == right {
+				return int(int16(be16(s.tbl, rec+2+s.xAdv1Off))), true
+			}
+		}
+		return 0, false
+	case 2:
+		// Every glyph of the coverage has a first class (class 0 when the
+		// class table leaves it out), and every glyph a second class.
+		c1, c2 := s.c1.classOf(left), s.c2.classOf(right)
+		if c1 >= s.c1Count || c2 >= s.c2Count {
+			return 0, false
+		}
+		rec := s.off + 16 + (c1*s.c2Count+c2)*s.recSize
+		return int(int16(be16(s.tbl, rec+s.xAdv1Off))), true
+	}
+	return 0, false
 }
 
 func gposValueRecordSize(vf uint16) int {
@@ -711,74 +751,46 @@ func parseOTCoverageTable(tbl []byte, off int) otCoverage {
 	if off < 0 || off+4 > len(tbl) {
 		return otCoverage{}
 	}
-	switch be16(tbl, off) {
+	format := be16(tbl, off)
+	count := int(be16(tbl, off+2))
+	rec := 0
+	switch format {
 	case 1:
-		count := int(be16(tbl, off+2))
-		if off+4+count*2 > len(tbl) {
-			return otCoverage{}
-		}
-		glyphs := make([]uint16, count)
-		for i := 0; i < count; i++ {
-			glyphs[i] = be16(tbl, off+4+i*2)
-		}
-		return otCoverage{glyphs: glyphs}
+		rec = 2
 	case 2:
-		rangeCount := int(be16(tbl, off+2))
-		if off+4+rangeCount*6 > len(tbl) {
-			return otCoverage{}
-		}
-		ranges := make([]otCovRange, 0, rangeCount)
-		for i := 0; i < rangeCount; i++ {
-			rec := off + 4 + i*6
-			start := be16(tbl, rec)
-			end := be16(tbl, rec+2)
-			startIdx := int(be16(tbl, rec+4))
-			if end < start {
-				continue
-			}
-			ranges = append(ranges, otCovRange{start: start, end: end, startIdx: startIdx})
-		}
-		return otCoverage{ranges: ranges}
+		rec = 6
+	default:
+		return otCoverage{}
 	}
-	return otCoverage{}
+	end := off + 4 + count*rec
+	if count == 0 || end > len(tbl) {
+		return otCoverage{}
+	}
+	return otCoverage{tbl: tbl[off:end:end], format: format, count: count}
 }
 
 func parseOTClassDefTable(tbl []byte, off int) otClassDef {
 	if off < 0 || off+4 > len(tbl) {
 		return otClassDef{}
 	}
-	switch be16(tbl, off) {
+	switch format := be16(tbl, off); format {
 	case 1:
 		if off+6 > len(tbl) {
 			return otClassDef{}
 		}
-		start := be16(tbl, off+2)
 		count := int(be16(tbl, off+4))
-		if off+6+count*2 > len(tbl) {
+		end := off + 6 + count*2
+		if count == 0 || end > len(tbl) {
 			return otClassDef{}
 		}
-		classes := make([]uint16, count)
-		for i := 0; i < count; i++ {
-			classes[i] = be16(tbl, off+6+i*2)
-		}
-		return otClassDef{start: start, classes: classes}
+		return otClassDef{tbl: tbl[off:end:end], format: 1, start: be16(tbl, off+2), count: count}
 	case 2:
-		rangeCount := int(be16(tbl, off+2))
-		if off+4+rangeCount*6 > len(tbl) {
+		count := int(be16(tbl, off+2))
+		end := off + 4 + count*6
+		if count == 0 || end > len(tbl) {
 			return otClassDef{}
 		}
-		ranges := make([]otClassRange, 0, rangeCount)
-		for i := 0; i < rangeCount; i++ {
-			rec := off + 4 + i*6
-			start := be16(tbl, rec)
-			end := be16(tbl, rec+2)
-			cls := int(be16(tbl, rec+4))
-			if cls == 0 || end < start {
-				continue
-			}
-			ranges = append(ranges, otClassRange{start: start, end: end, cls: cls})
-		}
-		return otClassDef{ranges: ranges}
+		return otClassDef{tbl: tbl[off:end:end], format: 2, count: count}
 	}
 	return otClassDef{}
 }
@@ -1190,6 +1202,11 @@ func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBu
 				if glyphCount < 1 || rOff+4+(glyphCount-1)*2+substCount*4 > len(gsub) {
 					continue
 				}
+				// Rule sets may be shared by many coverage entries: each
+				// rule built is paid for, so sharing cannot multiply them.
+				if !b.take(1 + glyphCount + substCount) {
+					return false
+				}
 				inp := make([][]uint16, glyphCount)
 				inp[0] = []uint16{firstG}
 				for k := 1; k < glyphCount; k++ {
@@ -1240,6 +1257,9 @@ func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBu
 				if glyphCount < 1 || rOff+4+(glyphCount-1)*2+substCount*4 > len(gsub) {
 					continue
 				}
+				if !b.take(1 + glyphCount + substCount) {
+					return
+				}
 				inClasses := make([]int, glyphCount)
 				inClasses[0] = cls
 				for k := 1; k < glyphCount; k++ {
@@ -1266,6 +1286,9 @@ func parseGSUBContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otParseBu
 		glyphCount := int(be16(gsub, off+2))
 		substCount := int(be16(gsub, off+4))
 		if glyphCount < 1 || off+6+glyphCount*2+substCount*4 > len(gsub) {
+			return
+		}
+		if !b.take(1 + glyphCount + substCount) {
 			return
 		}
 		inCov := make([]otCoverage, glyphCount)
@@ -1314,6 +1337,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				if p+backCount*2+2 > len(gsub) {
 					continue
 				}
+				if !b.take(1 + backCount) {
+					return false
+				}
 				back := make([][]uint16, backCount)
 				for k := 0; k < backCount; k++ {
 					back[k] = []uint16{be16(gsub, p+k*2)}
@@ -1323,6 +1349,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				p += 2
 				if inCount < 1 || p+(inCount-1)*2+2 > len(gsub) {
 					continue
+				}
+				if !b.take(inCount) {
+					return false
 				}
 				inp := make([][]uint16, inCount)
 				inp[0] = []uint16{firstG}
@@ -1335,6 +1364,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				if p+laCount*2+2 > len(gsub) {
 					continue
 				}
+				if !b.take(laCount) {
+					return false
+				}
 				la := make([][]uint16, laCount)
 				for k := 0; k < laCount; k++ {
 					la[k] = []uint16{be16(gsub, p+k*2)}
@@ -1344,6 +1376,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				p += 2
 				if p+subCount*4 > len(gsub) {
 					continue
+				}
+				if !b.take(subCount) {
+					return false
 				}
 				acts := make([]gsubSeqLookup, subCount)
 				for k := 0; k < subCount; k++ {
@@ -1388,6 +1423,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				if p+backCount*2+2 > len(gsub) {
 					continue
 				}
+				if !b.take(1 + backCount) {
+					return
+				}
 				backClasses := make([]int, backCount)
 				for k := 0; k < backCount; k++ {
 					backClasses[k] = int(be16(gsub, p+k*2))
@@ -1397,6 +1435,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				p += 2
 				if inCount < 1 || p+(inCount-1)*2+2 > len(gsub) {
 					continue
+				}
+				if !b.take(inCount) {
+					return
 				}
 				inClasses := make([]int, inCount)
 				inClasses[0] = cls
@@ -1409,6 +1450,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				if p+laCount*2+2 > len(gsub) {
 					continue
 				}
+				if !b.take(laCount) {
+					return
+				}
 				laClasses := make([]int, laCount)
 				for k := 0; k < laCount; k++ {
 					laClasses[k] = int(be16(gsub, p+k*2))
@@ -1418,6 +1462,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 				p += 2
 				if p+subCount*4 > len(gsub) {
 					continue
+				}
+				if !b.take(subCount) {
+					return
 				}
 				acts := make([]gsubSeqLookup, subCount)
 				for k := 0; k < subCount; k++ {
@@ -1443,6 +1490,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 		if p+backCount*2+2 > len(gsub) {
 			return
 		}
+		if !b.take(1 + backCount) {
+			return
+		}
 		backCov := make([]otCoverage, backCount)
 		for k := 0; k < backCount; k++ {
 			backCov[k] = parseOTCoverageTable(gsub, off+int(be16(gsub, p+k*2)))
@@ -1451,6 +1501,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 		inCount := int(be16(gsub, p))
 		p += 2
 		if inCount < 1 || p+inCount*2+2 > len(gsub) {
+			return
+		}
+		if !b.take(inCount) {
 			return
 		}
 		inCov := make([]otCoverage, inCount)
@@ -1463,6 +1516,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 		if p+laCount*2+2 > len(gsub) {
 			return
 		}
+		if !b.take(laCount) {
+			return
+		}
 		laCov := make([]otCoverage, laCount)
 		for k := 0; k < laCount; k++ {
 			laCov[k] = parseOTCoverageTable(gsub, off+int(be16(gsub, p+k*2)))
@@ -1471,6 +1527,9 @@ func parseGSUBChainContextSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 		subCount := int(be16(gsub, p))
 		p += 2
 		if p+subCount*4 > len(gsub) {
+			return
+		}
+		if !b.take(subCount) {
 			return
 		}
 		acts := make([]gsubSeqLookup, subCount)
@@ -1492,6 +1551,9 @@ func parseGSUBReverseChainSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 	if p+backCount*2+2 > len(gsub) {
 		return
 	}
+	if !b.take(1 + backCount) {
+		return
+	}
 	backCov := make([]otCoverage, backCount)
 	for k := 0; k < backCount; k++ {
 		backCov[k] = parseOTCoverageTable(gsub, off+int(be16(gsub, p+k*2)))
@@ -1500,6 +1562,9 @@ func parseGSUBReverseChainSubtable(gsub []byte, off int, lk *gsubLookup, b *otPa
 	laCount := int(be16(gsub, p))
 	p += 2
 	if p+laCount*2+2 > len(gsub) {
+		return
+	}
+	if !b.take(laCount) {
 		return
 	}
 	laCov := make([]otCoverage, laCount)
@@ -1725,28 +1790,19 @@ func matchContextRule(gids []uint16, pos int, rule gsubContextRule) bool {
 		if !rule.cov.empty() && !rule.cov.contains(gids[pos]) {
 			return false
 		}
-		if len(rule.covSet) > 0 && !glyphInSet(gids[pos], rule.covSet) {
-			return false
-		}
-		classOf := func(m map[uint16]int, cd otClassDef, g uint16) int {
-			if m != nil {
-				return m[g]
-			}
-			return cd.classOf(g)
-		}
 		for k, want := range rule.backClasses {
-			if classOf(rule.backClassDef, rule.backCD, gids[pos-1-k]) != want {
+			if rule.backCD.classOf(gids[pos-1-k]) != want {
 				return false
 			}
 		}
 		for k, want := range rule.inClasses {
-			if classOf(rule.inClassDef, rule.inCD, gids[pos+k]) != want {
+			if rule.inCD.classOf(gids[pos+k]) != want {
 				return false
 			}
 		}
 		baseLA := pos + len(rule.inClasses)
 		for k, want := range rule.laClasses {
-			if classOf(rule.laClassDef, rule.laCD, gids[baseLA+k]) != want {
+			if rule.laCD.classOf(gids[baseLA+k]) != want {
 				return false
 			}
 		}

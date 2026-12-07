@@ -557,7 +557,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			to, after := inlineImageData(rn.r, content, from, dict)
 			skipTo = after
 			if hideFrom == 0 && rn.opts.IncludeRasterImages && to > from {
-				rn.drawImage(&rawStream{dict: dict, data: content[from:to]}, nil, gs)
+				rn.drawImage(&rawStream{dict: dict, data: content[from:to]}, nil, gs, res)
 			}
 			operands = operands[:0]
 			continue
@@ -1003,7 +1003,8 @@ func (rn *renderer) intersectClip(old *clipMask, path *rasterPath, evenOdd bool)
 	if box.Empty() {
 		return next
 	}
-	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
+	rn.chargePattern(box.Dx() * box.Dy())
+	fillPathIn(path, rn.w, rn.h, box, evenOdd, func(y, x0, x1 int, cov []float64) {
 		if y < box.Min.Y || y >= box.Max.Y {
 			return
 		}
@@ -1148,7 +1149,11 @@ func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]f
 		return
 	}
 	clip, mode := gs.clip, gs.mode
-	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
+	limit := rn.paintLimit(clip)
+	if !rn.chargePaint(path, limit) {
+		return
+	}
+	fillPathIn(path, rn.w, rn.h, limit, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
 			if a <= 0 {
@@ -1192,27 +1197,72 @@ func matrixScale(m matrix) float64 {
 	return math.Sqrt(det)
 }
 
+// paintLimit is the part of the page a clip lets paint reach: outside its
+// box a clip's coverage is nothing, so nothing there is worth scanning.
+func (rn *renderer) paintLimit(clip *clipMask) image.Rectangle {
+	page := image.Rect(0, 0, rn.w, rn.h)
+	if clip == nil {
+		return page
+	}
+	return clip.box.Intersect(page)
+}
+
+// Tiling patterns multiply work: every cell runs the cell's content again,
+// and a cell may itself fill with another pattern. Each top-level pattern
+// fill gets a budget proportional to the area it covers, and everything
+// drawn inside its cells — nested patterns included — spends from it in
+// pixels actually scanned. An ordinary pattern costs roughly its area
+// once per nesting level; only cells that overlap one another many times
+// over, or patterns nested inside such cells, run out.
+const (
+	patternWorkPerPixel = 32
+	patternWorkFloor    = 4 << 20
+)
+
+// chargePattern spends cost units of the current pattern fill's budget,
+// and reports whether the work may go ahead. Outside a pattern cell
+// nothing is charged.
+func (rn *renderer) chargePattern(cost int) bool {
+	if rn.patternDepth == 0 || rn.patternBudget == nil {
+		return true
+	}
+	if cost < 1 {
+		cost = 1
+	}
+	if *rn.patternBudget < cost {
+		*rn.patternBudget = 0
+		return false
+	}
+	*rn.patternBudget -= cost
+	return true
+}
+
+// chargePaint charges the pixels a path's fill will scan inside limit.
+func (rn *renderer) chargePaint(path *rasterPath, limit image.Rectangle) bool {
+	if rn.patternDepth == 0 || rn.patternBudget == nil {
+		return true
+	}
+	box := fillBox(path, rn.w, rn.h).Intersect(limit)
+	if box.Empty() {
+		return true
+	}
+	return rn.chargePattern(box.Dx() * box.Dy())
+}
+
 // paint composites a path's coverage in one colour.
 func (rn *renderer) paint(path *rasterPath, evenOdd bool, rgb [3]float64,
 	alpha float64, clip *clipMask, mode blendMode) {
 	if alpha <= 0 {
 		return
 	}
-	if rn.patternDepth > 0 && rn.patternBudget != nil {
-		if *rn.patternBudget <= 0 {
-			return
-		}
-		box := fillBox(path, rn.w, rn.h)
-		cost := box.Dx() * box.Dy()
-		if cost < 1 {
-			cost = 1
-		}
-		*rn.patternBudget -= cost
+	limit := rn.paintLimit(clip)
+	if !rn.chargePaint(path, limit) {
+		return
 	}
 	cr := uint8(clamp01(rgb[0])*255 + 0.5)
 	cg := uint8(clamp01(rgb[1])*255 + 0.5)
 	cb := uint8(clamp01(rgb[2])*255 + 0.5)
-	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
+	fillPathIn(path, rn.w, rn.h, limit, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
 			if a <= 0 {
@@ -1547,20 +1597,21 @@ func (rn *renderer) doXObject(res Dict, name Name, gs renderState, depth int) {
 		rn.run(content, formRes, inner, sub, depth+1)
 	case Name("Image"):
 		if rn.opts.IncludeRasterImages {
-			rn.drawImage(stm, entry, gs)
+			rn.drawImage(stm, entry, gs, res)
 		}
 	}
 }
 
 // drawImage paints a raster image into the unit square of the transform.
-func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
+// res is the resource dictionary in force, which a colour space given by
+// name is looked up in.
+func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState, res Dict) {
 	// The image's own description — bit depth, colour space, whether
 	// it is a stencil — is read the way the page scanner reads it. With
 	// only the size filled in, the decoder assumed eight bits a sample
 	// and drew every one-bit or indexed scan as noise.
 	img := rn.r.describeImage(stm, entry)
-	src, err := img.Decode()
-	if err != nil || img.Width <= 0 || img.Height <= 0 {
+	if img.Width <= 0 || img.Height <= 0 {
 		return
 	}
 	// A stencil mask is poured in the fill colour through its painted
@@ -1572,10 +1623,9 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 		if gs.fillSpace.isNone() {
 			return
 		}
-	} else if cs := rn.readSpace(stm.dict["ColorSpace"], 0); cs.isNone() {
+	} else if cs := rn.imageSpace(stm.dict["ColorSpace"], res); cs.isNone() {
 		return
 	}
-	ink := [3]uint8{uint8(clamp01(gs.fill[0]) * 255), uint8(clamp01(gs.fill[1]) * 255), uint8(clamp01(gs.fill[2]) * 255)}
 	inv, ok := invert(gs.ctm)
 	if !ok {
 		return
@@ -1592,10 +1642,24 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 		}
 	}
 	box.close()
+	limit := rn.paintLimit(gs.clip)
+	if fillBox(&box, rn.w, rn.h).Intersect(limit).Empty() {
+		return
+	}
+	// Inside a pattern cell, decoding the image again for every cell and
+	// sampling it over its box is the work that cell costs.
+	if !rn.chargePattern(img.Width*img.Height/8) || !rn.chargePaint(&box, limit) {
+		return
+	}
+	src, err := img.Decode()
+	if err != nil {
+		return
+	}
+	ink := [3]uint8{uint8(clamp01(gs.fill[0]) * 255), uint8(clamp01(gs.fill[1]) * 255), uint8(clamp01(gs.fill[2]) * 255)}
 	b := src.Bounds()
 	interpolate, _ := rn.r.resolve(stm.dict["Interpolate"]).(bool)
 	cmykOP := !stencil && gs.fillOverprint && gs.overprintMode == 1 && img.ColorSpace == "DeviceCMYK"
-	fillPath(&box, rn.w, rn.h, false, func(y, x0, x1 int, cov []float64) {
+	fillPathIn(&box, rn.w, rn.h, limit, false, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
 			if a <= 0 {

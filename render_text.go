@@ -580,7 +580,11 @@ func (rn *renderer) paintColrV1(f *glyphFont, cmds []colrV1Command, m matrix, gs
 			if !ok || len(cmd.stops) == 0 {
 				continue
 			}
-			fillPath(&lp, rn.w, rn.h, false, func(y, x0, x1 int, cov []float64) {
+			limit := rn.paintLimit(gs.clip)
+			if !rn.chargePaint(&lp, limit) {
+				continue
+			}
+			fillPathIn(&lp, rn.w, rn.h, limit, false, func(y, x0, x1 int, cov []float64) {
 				for x := x0; x < x1; x++ {
 					a := cov[x]
 					if a <= 0 {

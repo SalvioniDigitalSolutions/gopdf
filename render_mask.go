@@ -1,5 +1,7 @@
 package gopdf
 
+import "image"
+
 // Soft masks and tiling patterns.
 //
 // Both are ways of saying "paint this, but not evenly", and ignoring
@@ -59,6 +61,11 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 	luminosity bool, bc []float64, tr pdfFunction) *clipMask {
 	if rn.maskDepth >= 4 {
 		return nil // a mask that masks itself is not worth chasing
+	}
+	// A soft mask is drawn on a page-sized canvas of its own: inside a
+	// pattern cell that is paid for per cell.
+	if !rn.chargePattern(2 * rn.w * rn.h) {
+		return nil
 	}
 	content, err := rn.r.decodeStream(group.dict, group.data)
 	if err != nil {
@@ -177,26 +184,26 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if rn.patternDepth >= maxFormDepth || rn.activePatterns[stm] {
 		return false
 	}
-	// Shared total work budget (pixels rasterized + per-cell overhead) across
-	// all pattern fills and nested pattern levels on a page so neither huge
-	// overlapping pattern cells nor nested distinct patterns can hang rendering.
-	const (
-		minPagePatternWork = 2_000_000
-		maxPagePatternWork = 16_000_000
-		patternCellCost    = 256
-	)
-	if rn.patternBudget == nil {
-		b := 6 * rn.w * rn.h
-		if b < minPagePatternWork {
-			b = minPagePatternWork
-		}
-		if b > maxPagePatternWork {
-			b = maxPagePatternWork
-		}
-		rn.patternBudget = &b
+	// Only the part of the path the clip lets through can show, and only
+	// that part is worth tiling.
+	area := fillBox(path, rn.w, rn.h).Intersect(rn.paintLimit(gs.clip))
+	if area.Empty() {
+		return true // nothing of it is visible
 	}
-	if *rn.patternBudget <= 0 {
-		return rn.patternDepth > 0
+	// A top-level pattern fill opens its own work budget, scaled to the
+	// area it covers; everything drawn in its cells, nested patterns
+	// included, spends from that. One fill running out never touches the
+	// next fill on the page.
+	if rn.patternDepth == 0 {
+		b := patternWorkPerPixel * area.Dx() * area.Dy()
+		if b < patternWorkFloor {
+			b = patternWorkFloor
+		}
+		prev := rn.patternBudget
+		rn.patternBudget = &b
+		defer func() { rn.patternBudget = prev }()
+	} else if !rn.chargePattern(area.Dx() * area.Dy()) {
+		return true // the enclosing fill's budget is spent: draw no more
 	}
 	content, err := rn.r.decodeStream(stm.dict, stm.data)
 	if err != nil {
@@ -229,12 +236,9 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		return false
 	}
 
-	// Only the cells that fall inside the path are worth drawing.
-	minX, minY, maxX, maxY, ok := path.bounds()
-	if !ok {
-		return false
-	}
-	lo, hi := patternRange(inv, minX, minY, maxX, maxY, xstep, ystep)
+	// Only the cells that fall inside the visible area are worth drawing.
+	lo, hi := patternRange(inv, float64(area.Min.X), float64(area.Min.Y),
+		float64(area.Max.X), float64(area.Max.Y), xstep, ystep)
 	const maxCells = 4096
 	nx := hi[0] - lo[0] + 1
 	ny := hi[1] - lo[1] + 1
@@ -242,20 +246,7 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		return false // too fine to tile pixel by pixel; the caller falls back
 	}
 
-	// Charge pathMask rasterization cost before allocating/rasterizing the mask
-	// so nested distinct patterns cannot multiply mask work exponentially.
-	fullBox := fillBox(path, rn.w, rn.h)
-	entryCost := fullBox.Dx() * fullBox.Dy()
-	if entryCost < patternCellCost {
-		entryCost = patternCellCost
-	}
-	if *rn.patternBudget < entryCost && rn.patternDepth > 0 {
-		*rn.patternBudget = 0
-		return true
-	}
-	*rn.patternBudget -= entryCost
-
-	clip := combineMasks(gs.clip, rn.pathMask(path, evenOdd))
+	clip := combineMasks(gs.clip, rn.pathMaskIn(path, evenOdd, area))
 	sub := newRenderState()
 	sub.clip = clip
 	sub.baseClip = clip
@@ -278,12 +269,14 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		rn.patternDepth--
 		delete(rn.activePatterns, stm)
 	}()
+	// Running a cell's content costs something however little it paints:
+	// the instructions are read again every time.
+	cellCost := 64 + len(content)/16
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
-			if *rn.patternBudget <= 0 {
+			if !rn.chargePattern(cellCost) {
 				return true
 			}
-			*rn.patternBudget -= patternCellCost
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
 			st := sub
 			st.ctm = cell
@@ -300,7 +293,7 @@ func (rn *renderer) fillWithShadingPattern(path *rasterPath, gs *renderState,
 	if sh == nil {
 		return false
 	}
-	clip := combineMasks(gs.clip, rn.pathMask(path, evenOdd))
+	clip := combineMasks(gs.clip, rn.pathMaskIn(path, evenOdd, rn.paintLimit(gs.clip)))
 	st := *gs
 	st.clip = clip
 	if m := floatArray(rn.r, d["Matrix"]); len(m) == 6 {
@@ -310,11 +303,17 @@ func (rn *renderer) fillWithShadingPattern(path *rasterPath, gs *renderState,
 	return true
 }
 
-// pathMask turns a path into the coverage it covers, for use as a clip.
-func (rn *renderer) pathMask(path *rasterPath, evenOdd bool) *clipMask {
-	box := fillBox(path, rn.w, rn.h)
+// pathMaskIn turns a path into the coverage it covers inside limit, for
+// use as a clip. Outside limit the mask covers nothing, which is what a
+// clip already lets through there when limit is that clip's box.
+func (rn *renderer) pathMaskIn(path *rasterPath, evenOdd bool, limit image.Rectangle) *clipMask {
+	box := fillBox(path, rn.w, rn.h).Intersect(limit)
 	m := &clipMask{w: rn.w, h: rn.h, box: box, a: make([]float32, box.Dx()*box.Dy())}
-	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
+	if box.Empty() {
+		return m
+	}
+	rn.chargePattern(box.Dx() * box.Dy())
+	fillPathIn(path, rn.w, rn.h, box, evenOdd, func(y, x0, x1 int, cov []float64) {
 		row := (y-box.Min.Y)*box.Dx() - box.Min.X
 		for x := x0; x < x1; x++ {
 			c := cov[x]

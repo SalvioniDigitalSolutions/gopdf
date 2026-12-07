@@ -21,7 +21,11 @@ func (rn *renderer) paintHalftone(path *rasterPath, evenOdd bool, rgb [3]float64
 	origin := gs.halftoneOrigin
 	clip, mode := gs.clip, gs.mode
 	ht := gs.halftone
-	fillPath(path, rn.w, rn.h, evenOdd, func(y, x0, x1 int, cov []float64) {
+	limit := rn.paintLimit(clip)
+	if !rn.chargePaint(path, limit) {
+		return
+	}
+	fillPathIn(path, rn.w, rn.h, limit, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
 			if a <= 0 {

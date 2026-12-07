@@ -32,13 +32,17 @@ type ttfFont struct {
 	// glyphNames maps a glyph name from the post table to its index,
 	// which is how a simple font's /Differences addresses a glyph.
 	glyphNames map[string]uint16
-	kern       map[uint32]int16 // leftGID<<16|rightGID -> adjustment
-	layout     *otLayout        // GSUB ligatures & positional forms
-	varData    *otVarData       // OpenType fvar/avar/gvar variable font state
-	colorData  *otColorData     // OpenType COLR v0 / CPAL color glyph tables
-	loca       []uint32         // numGlyphs+1 offsets into glyf
-	glyf       []byte
-	psName     string
+	kern       map[uint32]int16 // leftGID<<16|rightGID -> adjustment, from a legacy kern table
+	// gposKern holds the GPOS 'kern' feature's PairPos lookups as views
+	// over the table, in lookup order; when present it takes the place of
+	// the legacy table, as in every shaping engine.
+	gposKern  []gposKernLookup
+	layout    *otLayout    // GSUB ligatures & positional forms
+	varData   *otVarData   // OpenType fvar/avar/gvar variable font state
+	colorData *otColorData // OpenType COLR v0 / CPAL color glyph tables
+	loca      []uint32     // numGlyphs+1 offsets into glyf
+	glyf      []byte
+	psName    string
 
 	// CFF-based OpenType fonts carry PostScript outlines in a single
 	// table. They are embedded whole rather than subset, so program
@@ -176,7 +180,25 @@ func (f *ttfFont) parseKern() {
 
 // kerning returns the kern adjustment between two glyphs in font units;
 // negative values pull the pair closer together.
+//
+// GPOS kerning is looked up in the table itself rather than expanded into
+// pairs: class-based kerning names every glyph of one class against every
+// glyph of another, and a font of ordinary size expands to millions of
+// pairs. Each lookup of the feature contributes the first of its
+// subtables that applies, and the lookups' contributions add up.
 func (f *ttfFont) kerning(left, right uint16) int {
+	if len(f.gposKern) > 0 {
+		total := 0
+		for _, lk := range f.gposKern {
+			for i := range lk {
+				if v, ok := lk[i].adjust(left, right); ok {
+					total += v
+					break
+				}
+			}
+		}
+		return total
+	}
 	if f.kern == nil {
 		return 0
 	}

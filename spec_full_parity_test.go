@@ -1729,11 +1729,17 @@ func TestSpecParityEdgeCasesAndValidators(t *testing.T) {
 
 		tf.tables["GPOS"] = gpos.Bytes()
 		tf.parseGPOSKerning(&otParseBudget{rem: maxOTLayoutEntries, maxGID: tf.numGlyphs})
-		if tf.kern[uint32(1)<<16|2] != -50 {
-			t.Errorf("GPOS Format 1 kern(1,2) = %d, want -50", tf.kern[uint32(1)<<16|2])
+		if got := tf.kerning(1, 2); got != -50 {
+			t.Errorf("GPOS Format 1 kern(1,2) = %d, want -50", got)
 		}
-		if tf.kern[uint32(10)<<16|21] != -80 {
-			t.Errorf("GPOS Format 2 kern(10,21) = %d, want -80", tf.kern[uint32(10)<<16|21])
+		if got := tf.kerning(10, 21); got != -80 {
+			t.Errorf("GPOS Format 2 kern(10,21) = %d, want -80", got)
+		}
+		// Class 0 of the second class table is a column like any other:
+		// glyph 30 is in no class of ClassDef2, so (10,30) reads the
+		// (c1=1, c2=0) record, which is zero.
+		if got := tf.kerning(10, 30); got != 0 {
+			t.Errorf("GPOS Format 2 kern(10,30) = %d, want 0 from the class-0 column", got)
 		}
 
 		// Build GSUB table with Lookup 0 = LigatureSubst (GID 2+3 -> GID 15) and Lookup 1 = SingleSubst Format 1 & 2 (init/fina).

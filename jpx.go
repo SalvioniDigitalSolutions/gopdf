@@ -158,8 +158,13 @@ type jpxDecoder struct {
 	haveCOD, haveQCD   bool
 	tilesX, tilesY     int
 	tiles              map[int]*jpxTile
-	budget             int // approximate bytes still allowed for precincts/blocks/tag-trees
-	packetSteps        int // packet progression iterations still allowed
+	budget             int // approximate bytes still allowed for precincts/blocks/tag-trees in the tile in hand
+	// packetSteps is the decoder-wide work still allowed: resolutions,
+	// sub-bands, precincts and code-blocks laid out, and progression
+	// steps taken, across every tile. It is never refunded, and running
+	// out is an error rather than a picture decoded part of the way.
+	packetSteps int
+	workOut     bool // packetSteps ran out
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -177,12 +182,41 @@ type jpxDecoder struct {
 // decoded under: a picture stored as plain samples could not be larger
 // than this either.
 const (
-	jpxMaxDim         = 1 << 16
-	jpxMaxSamples     = maxDecodedStream
-	jpxMaxComps       = 32
-	jpxMaxPartBytes   = 128 << 20 // weighted peak live byte cap per tile for precincts, code-blocks, and tag-trees
-	jpxMaxPacketSteps = 2_000_000 // cap on packet progression iterations across all POC stretches
+	jpxMaxDim       = 1 << 16
+	jpxMaxSamples   = maxDecodedStream
+	jpxMaxComps     = 32
+	jpxMaxPartBytes = 128 << 20 // floor of the per-tile byte cap for precincts, code-blocks, and tag-trees
+	// jpxMaxTileBytes is the ceiling the per-tile cap grows to for a tile
+	// of many samples laid out in small precincts and code-blocks.
+	jpxMaxTileBytes = 512 << 20
+	// jpxTileBytesPerSample is what a tile of small precincts and
+	// code-blocks legitimately needs per sample.
+	jpxTileBytesPerSample = 32
+	// jpxMaxPacketSteps is the floor of the decoder-wide work budget;
+	// jpxWorkPerByte more is allowed for every byte of codestream, since
+	// every packet a stream really holds costs at least a bit of it. One
+	// unit is one progression step, or jpxWorkBytes bytes of structure
+	// laid out.
+	jpxMaxPacketSteps = 8_000_000
+	jpxWorkPerByte    = 64
+	jpxWorkBytes      = 16
 )
+
+// jpxWorkBudget is the decoder-wide work budget for a codestream of n
+// bytes.
+func jpxWorkBudget(n int) int {
+	return jpxMaxPacketSteps + jpxWorkPerByte*n
+}
+
+// spend charges n units of decoder-wide work and reports whether there
+// was enough.
+func (d *jpxDecoder) spend(n int) bool {
+	if d.packetSteps -= n; d.packetSteps < 0 {
+		d.workOut = true
+		return false
+	}
+	return true
+}
 
 // decodeJPX decodes a JPEG 2000 picture, bare or wrapped in its file
 // format.
@@ -192,7 +226,7 @@ func decodeJPX(data []byte) (*jpxImage, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: jpxMaxPacketSteps}
+	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: jpxWorkBudget(len(cs))}
 	if err := d.parse(cs); err != nil {
 		return nil, err
 	}

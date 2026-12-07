@@ -82,6 +82,24 @@ func (rn *renderer) readSpace(v any, depth int) *colorSpace {
 	return readColorSpace(rn.r, v, depth)
 }
 
+// imageSpace works out an image's colour space. Some producers name an
+// image's space by a key of the resources' /ColorSpace dictionary rather
+// than by a family name; such a name is looked up there.
+func (rn *renderer) imageSpace(v any, res Dict) *colorSpace {
+	if cs := rn.readSpace(v, 0); cs != nil {
+		return cs
+	}
+	name, ok := rn.r.resolve(v).(Name)
+	if !ok || res == nil {
+		return nil
+	}
+	spaces, ok := rn.r.resolve(res["ColorSpace"]).(Dict)
+	if !ok {
+		return nil
+	}
+	return rn.readSpace(spaces[name], 0)
+}
+
 // readColorSpace resolves a PDF colour space object into an executable
 // conversion to sRGB.
 func readColorSpace(r *Reader, v any, depth int) *colorSpace {
@@ -485,6 +503,11 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 	if space.isNone() {
 		return
 	}
+	// Inside a pattern cell a shading paints the whole of the clip it is
+	// given, once per cell.
+	if lim := rn.paintLimit(gs.clip); lim.Empty() || !rn.chargePattern(2*lim.Dx()*lim.Dy()) {
+		return
+	}
 	fn := loadFunction(rn.r, d["Function"])
 
 	localGS := *gs
@@ -512,8 +535,9 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 			cr := uint8(clamp01(rgb[0])*255 + 0.5)
 			cg := uint8(clamp01(rgb[1])*255 + 0.5)
 			cb := uint8(clamp01(rgb[2])*255 + 0.5)
-			for y := 0; y < rn.h; y++ {
-				for x := 0; x < rn.w; x++ {
+			lim := rn.paintLimit(localGS.clip)
+			for y := lim.Min.Y; y < lim.Max.Y; y++ {
+				for x := lim.Min.X; x < lim.Max.X; x++ {
 					a := localGS.clip.at(x, y) * localGS.fillAlpha
 					if a > 0 {
 						rn.blended(x, y, cr, cg, cb, a, localGS.mode)
@@ -623,8 +647,9 @@ func (rn *renderer) shadeRadial(gs *renderState, ramp *shadeRamp,
 	dx, dy, dr := x1-x0, y1-y0, r1-r0
 	a := dx*dx + dy*dy - dr*dr
 
-	for y := 0; y < rn.h; y++ {
-		for x := 0; x < rn.w; x++ {
+	lim := rn.paintLimit(gs.clip)
+	for y := lim.Min.Y; y < lim.Max.Y; y++ {
+		for x := lim.Min.X; x < lim.Max.X; x++ {
 			alpha := gs.clip.at(x, y) * gs.fillAlpha
 			if alpha <= 0 {
 				continue
@@ -704,8 +729,9 @@ func (rn *renderer) shadeAxial(gs *renderState, ramp *shadeRamp,
 	if den == 0 {
 		return
 	}
-	for y := 0; y < rn.h; y++ {
-		for x := 0; x < rn.w; x++ {
+	lim := rn.paintLimit(gs.clip)
+	for y := lim.Min.Y; y < lim.Max.Y; y++ {
+		for x := lim.Min.X; x < lim.Max.X; x++ {
 			a := gs.clip.at(x, y) * gs.fillAlpha
 			if a <= 0 {
 				continue
@@ -745,8 +771,9 @@ func (rn *renderer) shadeSolid(gs *renderState, space *colorSpace, fn pdfFunctio
 	r8 := uint8(clamp01(rgb[0])*255 + 0.5)
 	g8 := uint8(clamp01(rgb[1])*255 + 0.5)
 	b8 := uint8(clamp01(rgb[2])*255 + 0.5)
-	for y := 0; y < rn.h; y++ {
-		for x := 0; x < rn.w; x++ {
+	lim := rn.paintLimit(gs.clip)
+	for y := lim.Min.Y; y < lim.Max.Y; y++ {
+		for x := lim.Min.X; x < lim.Max.X; x++ {
 			if a := gs.clip.at(x, y) * gs.fillAlpha; a > 0 {
 				rn.blended(x, y, r8, g8, b8, a, gs.mode)
 			}
