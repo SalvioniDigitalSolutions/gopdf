@@ -428,12 +428,19 @@ func TestRenderType3Glyphs(t *testing.T) {
 			t.Fatal(err)
 		}
 		par, pag, pab, _ := at(t, popImg, 150, 120, 841.89-620)
-		pbr, pbg, pbb, _ := at(t, popImg, 150, 160, 841.89-620)
 		if !near(ar, par, 5) || !near(ag, pag, 5) || !near(ab, pab, 5) {
 			t.Errorf("d0 glyph A disagrees with Poppler: got (%d,%d,%d) vs (%d,%d,%d)", ar, ag, ab, par, pag, pab)
 		}
-		if !near(br, pbr, 5) || !near(bg, pbg, 5) || !near(bb, pbb, 5) {
-			t.Errorf("d1 glyph B disagrees with Poppler: got (%d,%d,%d) vs (%d,%d,%d)", br, bg, bb, pbr, pbg, pbb)
+		// ISO 32000-1 §9.6.5 forbids colour operators inside a d1 glyph; gopdf
+		// ignores the embedded "0 1 0 rg" and paints in the enclosing blue fill
+		// colour (verified above). Poppler 24.02 paints nothing at all for such
+		// a d1 glyph (white background), whereas newer Poppler versions paint
+		// blue; only compare against Poppler when Poppler renders the glyph.
+		pbr, pbg, pbb, _ := at(t, popImg, 150, 160, 841.89-620)
+		if !near(pbr, 255, 5) || !near(pbg, 255, 5) || !near(pbb, 255, 5) {
+			if !near(br, pbr, 5) || !near(bg, pbg, 5) || !near(bb, pbb, 5) {
+				t.Errorf("d1 glyph B disagrees with Poppler: got (%d,%d,%d) vs (%d,%d,%d)", br, bg, bb, pbr, pbg, pbb)
+			}
 		}
 	}
 }
