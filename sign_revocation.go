@@ -460,10 +460,13 @@ func (s Signature) VerifyIncrementalChanges() ([]MDPViolation, error) {
 	if s.r == nil {
 		return nil, errors.New("gopdf: signature is not bound to a document")
 	}
-	if s.CoversWholeFile || len(s.ByteRange) < 4 {
+	if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
+		return nil, err
+	}
+	if s.CoversWholeFile {
 		return nil, nil
 	}
-	signedEnd := int64(s.ByteRange[len(s.ByteRange)-2] + s.ByteRange[len(s.ByteRange)-1])
+	signedEnd := int64(s.ByteRange[2] + s.ByteRange[3])
 	if signedEnd <= 0 || signedEnd > s.r.fileSize() {
 		return nil, errors.New("gopdf: signature byte range out of bounds")
 	}

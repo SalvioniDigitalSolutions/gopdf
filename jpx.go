@@ -180,7 +180,7 @@ const (
 	jpxMaxDim         = 1 << 16
 	jpxMaxSamples     = maxDecodedStream
 	jpxMaxComps       = 32
-	jpxMaxPartBytes   = 32 << 20  // weighted byte cap for precincts, code-blocks, and tag-trees across all tiles
+	jpxMaxPartBytes   = 128 << 20 // weighted peak live byte cap per tile for precincts, code-blocks, and tag-trees
 	jpxMaxPacketSteps = 2_000_000 // cap on packet progression iterations across all POC stretches
 )
 

@@ -17,8 +17,9 @@ type colorSpace struct {
 	n      int
 	family Name
 	// indexed holds a palette, when the space is one.
-	indexed []byte
-	hival   int
+	indexed  []byte
+	hival    int
+	hasHival bool
 	// base is the palette's own space.
 	base *colorSpace
 	// separation converts a tint through a function into its alternate.
@@ -182,7 +183,7 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 					table = data
 				}
 			}
-			return &colorSpace{n: 1, family: "Indexed", indexed: table, hival: hival, base: base}
+			return &colorSpace{n: 1, family: "Indexed", indexed: table, hival: hival, hasHival: true, base: base}
 		case "Separation", "DeviceN":
 			// The tint runs through a function into an alternate space.
 			at := 2
@@ -250,7 +251,13 @@ func (c *colorSpace) initial() [3]float64 {
 // space whose colorants are all /None), which produces no visible output per
 // ISO 32000-1 §8.6.6.4-5.
 func (c *colorSpace) isNone() bool {
-	if c == nil || (c.family != "Separation" && c.family != "DeviceN") || len(c.names) == 0 {
+	if c == nil {
+		return false
+	}
+	if c.family == "Indexed" && c.base != nil {
+		return c.base.isNone()
+	}
+	if (c.family != "Separation" && c.family != "DeviceN") || len(c.names) == 0 {
 		return false
 	}
 	for _, nm := range c.names {
@@ -304,7 +311,7 @@ func (c *colorSpace) toRGBWithOptions(v []float64, prev [3]float64, intent, bpc 
 			return prev
 		}
 		maxIdx := len(c.indexed)/n - 1
-		if c.hival >= 0 && c.hival < maxIdx {
+		if c.hasHival && c.hival >= 0 && c.hival < maxIdx {
 			maxIdx = c.hival
 		}
 		raw := v[len(v)-1]
@@ -475,6 +482,9 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 	}
 	kind, _ := toInt(rn.r.resolve(d["ShadingType"]))
 	space := rn.readSpace(d["ColorSpace"], 0)
+	if space.isNone() {
+		return
+	}
 	fn := loadFunction(rn.r, d["Function"])
 
 	localGS := *gs
@@ -513,9 +523,6 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 		}
 	}
 
-	if space.isNone() {
-		return
-	}
 	if kind >= 4 && kind <= 7 {
 		stm, _ := rn.r.resolve(v).(*rawStream)
 		if rn.shadeMesh(&localGS, d, stm, kind, space, fn) {

@@ -86,6 +86,7 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 		maskDepth:      rn.maskDepth + 1,
 		patternDepth:   rn.patternDepth,
 		activePatterns: rn.activePatterns,
+		patternBudget:  rn.patternBudget,
 	}
 	inner := gs.ctm
 	if m := floatArray(rn.r, group.dict["Matrix"]); len(m) == 6 {
@@ -149,7 +150,7 @@ func combineMasks(clip, mask *clipMask) *clipMask {
 // The alternative is to paint the area in whatever colour was set last,
 // which for a light hatch over white can be solid black.
 func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
-	evenOdd bool, res Dict, name Name, patRGB [3]float64) bool {
+	evenOdd bool, res Dict, name Name, patRGB [3]float64, patNone bool) bool {
 	patterns, ok := rn.r.resolve(res["Pattern"]).(Dict)
 	if !ok {
 		return false
@@ -166,8 +167,36 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if kind, _ := toInt(rn.r.resolve(stm.dict["PatternType"])); kind != 1 {
 		return false
 	}
+	paintType, _ := toInt(rn.r.resolve(stm.dict["PaintType"]))
+	uncolored := paintType == 2
+	if uncolored && patNone {
+		// ISO 32000-1 §8.6.6.4 / §8.7.3.3: an uncoloured pattern over a /None
+		// colour space paints nothing at all.
+		return true
+	}
 	if rn.patternDepth >= maxFormDepth || rn.activePatterns[stm] {
 		return false
+	}
+	// Shared total work budget (pixels rasterized + per-cell overhead) across
+	// all pattern fills and nested pattern levels on a page so neither huge
+	// overlapping pattern cells nor nested distinct patterns can hang rendering.
+	const (
+		minPagePatternWork = 2_000_000
+		maxPagePatternWork = 16_000_000
+		patternCellCost    = 256
+	)
+	if rn.patternBudget == nil {
+		b := 6 * rn.w * rn.h
+		if b < minPagePatternWork {
+			b = minPagePatternWork
+		}
+		if b > maxPagePatternWork {
+			b = maxPagePatternWork
+		}
+		rn.patternBudget = &b
+	}
+	if *rn.patternBudget <= 0 {
+		return rn.patternDepth > 0
 	}
 	content, err := rn.r.decodeStream(stm.dict, stm.data)
 	if err != nil {
@@ -207,17 +236,30 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	}
 	lo, hi := patternRange(inv, minX, minY, maxX, maxY, xstep, ystep)
 	const maxCells = 4096
-	if (hi[0]-lo[0]+1)*(hi[1]-lo[1]+1) > maxCells {
+	nx := hi[0] - lo[0] + 1
+	ny := hi[1] - lo[1] + 1
+	if nx <= 0 || ny <= 0 || nx > maxCells || ny > maxCells || nx*ny > maxCells {
 		return false // too fine to tile pixel by pixel; the caller falls back
 	}
+
+	// Charge pathMask rasterization cost before allocating/rasterizing the mask
+	// so nested distinct patterns cannot multiply mask work exponentially.
+	fullBox := fillBox(path, rn.w, rn.h)
+	entryCost := fullBox.Dx() * fullBox.Dy()
+	if entryCost < patternCellCost {
+		entryCost = patternCellCost
+	}
+	if *rn.patternBudget < entryCost && rn.patternDepth > 0 {
+		*rn.patternBudget = 0
+		return true
+	}
+	*rn.patternBudget -= entryCost
 
 	clip := combineMasks(gs.clip, rn.pathMask(path, evenOdd))
 	sub := newRenderState()
 	sub.clip = clip
 	sub.baseClip = clip
 	sub.fillAlpha, sub.strokeAlpha = gs.fillAlpha, gs.strokeAlpha
-	paintType, _ := toInt(rn.r.resolve(stm.dict["PaintType"]))
-	uncolored := paintType == 2
 	if uncolored {
 		sub.fill = patRGB
 		sub.stroke = patRGB
@@ -238,6 +280,10 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	}()
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
+			if *rn.patternBudget <= 0 {
+				return true
+			}
+			*rn.patternBudget -= patternCellCost
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
 			st := sub
 			st.ctm = cell

@@ -21,6 +21,7 @@ type fontRefs struct {
 	fontFile   int
 	toUnicode  int
 	cmapStream int   // optional embedded /Type /CMap encoding stream
+	notdefProc int   // Type 3 /.notdef glyph stream object number
 	charProcs  []int // Type 3 glyph stream object numbers
 }
 

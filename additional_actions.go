@@ -283,13 +283,13 @@ func (u *Updater) SetCatalogActions(aa *CatalogActions) error {
 	} else {
 		pageRefFn := func(idx int) any {
 			if n, ok := u.r.pageObjectNumber(idx); ok {
-				return Ref{Num: n}
+				return u.r.refFor(n)
 			}
 			return nil
 		}
 		cat["AA"] = aa.toDict(pageRefFn)
 	}
-	u.SetObject(Ref{Num: catNum}, cat)
+	u.SetObject(u.r.refFor(catNum), cat)
 	return nil
 }
 
@@ -308,12 +308,12 @@ func (u *Updater) SetPageActions(page int, aa *PageActions) error {
 	} else {
 		pageRefFn := func(idx int) any {
 			if n, ok := u.r.pageObjectNumber(idx); ok {
-				return Ref{Num: n}
+				return u.r.refFor(n)
 			}
 			return nil
 		}
 		pDict["AA"] = aa.toDict(pageRefFn)
 	}
-	u.SetObject(Ref{Num: pNum}, pDict)
+	u.SetObject(u.r.refFor(pNum), pDict)
 	return nil
 }

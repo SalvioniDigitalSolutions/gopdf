@@ -34,6 +34,7 @@ type offsetWriter struct {
 	crypt          *stdCrypt
 	skipStrEncrypt bool
 	obj            int
+	gen            int
 	// utf8Strings encodes non-ASCII text strings with a PDF 2.0 UTF-8 BOM.
 	utf8Strings bool
 }
@@ -44,7 +45,7 @@ func (ow *offsetWriter) encryptBytes(data []byte, method cryptMethod) []byte {
 	if ow.crypt == nil {
 		return data
 	}
-	out, err := ow.crypt.encrypt(ow.obj, 0, data, method)
+	out, err := ow.crypt.encrypt(ow.obj, ow.gen, data, method)
 	if err != nil {
 		if ow.err == nil {
 			ow.err = err

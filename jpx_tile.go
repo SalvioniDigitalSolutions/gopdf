@@ -172,6 +172,9 @@ func jpxQuantize(b *jpxBand, r, depth int, cod jpxCoding, q jpxQuant) error {
 	exp, mant := 0, 0
 	if q.style == 1 {
 		// Derived: every band's exponent follows from the first one's.
+		if len(q.exp) == 0 || len(q.mant) == 0 {
+			return errJPX
+		}
 		exp, mant = q.exp[0], q.mant[0]
 		if bandno > 0 {
 			exp -= (bandno - 1) / 3
@@ -180,10 +183,13 @@ func jpxQuantize(b *jpxBand, r, depth int, cod jpxCoding, q jpxQuant) error {
 			exp = 0
 		}
 	} else {
-		if bandno >= len(q.exp) {
+		if bandno >= len(q.exp) || (q.style != 0 && bandno >= len(q.mant)) {
 			return errJPX
 		}
-		exp, mant = q.exp[bandno], q.mant[bandno]
+		exp = q.exp[bandno]
+		if bandno < len(q.mant) {
+			mant = q.mant[bandno]
+		}
 	}
 	b.numbps = exp + q.guard - 1
 	b.step = 1
@@ -248,7 +254,7 @@ func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int
 				bx0, by0 := jpxFloorPow2(x0, cbx), jpxFloorPow2(y0, cby)
 				pb.cw = jpxCeilPow2(x1, cbx) - bx0
 				pb.ch = jpxCeilPow2(y1, cby) - by0
-				const perBlock = 128 // jpxBlock + tag-tree nodes
+				const perBlock = 112 // jpxBlock + tag-tree nodes
 				if pb.cw <= 0 || pb.ch <= 0 || d.budget < 128 || pb.cw > (d.budget-128)/perBlock/pb.ch {
 					return errJPX
 				}
@@ -402,7 +408,11 @@ func (d *jpxDecoder) readPackets(t *jpxTile) {
 		}}
 	}
 	for _, s := range stretches {
-		if d.packetSteps <= 0 {
+		if d.packetSteps--; d.packetSteps < 0 {
+			return
+		}
+		if (br.eof || (br.pos >= len(br.data) && br.left == 0)) &&
+			(t.hdr.eof || (t.hdr.pos >= len(t.hdr.data) && t.hdr.left == 0)) {
 			return
 		}
 		s.res1 = min(s.res1, maxRes)
@@ -417,13 +427,17 @@ func (d *jpxDecoder) readPackets(t *jpxTile) {
 // readStretch reads the packets of one stretch, and reports false when
 // the tile's bytes ran out.
 func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool {
+	outOfBytes := func() bool {
+		return (br.eof || (br.pos >= len(br.data) && br.left == 0)) &&
+			(t.hdr.eof || (t.hdr.pos >= len(t.hdr.data) && t.hdr.left == 0))
+	}
 	// A packet is read once: a precinct's layers come in order, and a
 	// stretch takes only the ones no earlier stretch took.
 	packet := func(l, r, c, p int) bool {
 		if d.packetSteps--; d.packetSteps < 0 {
 			return false
 		}
-		if br.eof && t.hdr.eof {
+		if outOfBytes() {
 			return false
 		}
 		tc := t.comps[c]
@@ -438,7 +452,16 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		return d.readPacket(t, br, tc, r, p, l)
 	}
 	inner := func(l, r int) bool {
+		if outOfBytes() {
+			return false
+		}
+		if d.packetSteps--; d.packetSteps < 0 {
+			return false
+		}
 		for c := s.comp0; c < s.comp1; c++ {
+			if d.packetSteps--; d.packetSteps < 0 {
+				return false
+			}
 			if r >= len(t.comps[c].res) {
 				continue
 			}
@@ -454,6 +477,12 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 	switch s.prog {
 	case 0: // layer, resolution, component, position
 		for l := 0; l < s.layers; l++ {
+			if outOfBytes() {
+				return false
+			}
+			if d.packetSteps--; d.packetSteps < 0 {
+				return false
+			}
 			for r := s.res0; r < s.res1; r++ {
 				if !inner(l, r) {
 					return false
@@ -462,6 +491,12 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		}
 	case 1: // resolution, layer, component, position
 		for r := s.res0; r < s.res1; r++ {
+			if outOfBytes() {
+				return false
+			}
+			if d.packetSteps--; d.packetSteps < 0 {
+				return false
+			}
 			for l := 0; l < s.layers; l++ {
 				if !inner(l, r) {
 					return false
@@ -475,7 +510,13 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		type slot struct{ r, c, p, x, y int }
 		var slots []slot
 		for c := s.comp0; c < s.comp1; c++ {
+			if d.packetSteps--; d.packetSteps < 0 {
+				return false
+			}
 			for r := s.res0; r < s.res1 && r < len(t.comps[c].res); r++ {
+				if d.packetSteps--; d.packetSteps < 0 {
+					return false
+				}
 				for p, pr := range t.comps[c].res[r].precincts {
 					if d.packetSteps--; d.packetSteps < 0 {
 						return false
@@ -503,6 +544,12 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 			return false
 		})
 		for _, e := range slots {
+			if outOfBytes() {
+				return false
+			}
+			if d.packetSteps--; d.packetSteps < 0 {
+				return false
+			}
 			for l := 0; l < s.layers; l++ {
 				if !packet(l, e.r, e.c, e.p) {
 					return false

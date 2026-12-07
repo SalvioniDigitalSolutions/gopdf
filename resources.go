@@ -60,6 +60,7 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 				rs.fontNums[i].cmapStream = alloc()
 			}
 		} else if f.type3 != nil {
+			rs.fontNums[i].notdefProc = alloc()
 			rs.fontNums[i].charProcs = make([]int, len(f.type3.order))
 			for j := range f.type3.order {
 				rs.fontNums[i].charProcs[j] = alloc()
@@ -431,6 +432,14 @@ func (rs *resourceSet) subResourceDict(maxXObj int) string {
 
 func (d *Document) writeType3Font(ow *offsetWriter, t3 *Type3Font, refs fontRefs,
 	beginObj func(int), endObj func()) error {
+	// Always emit a valid empty /.notdef CharProc for code 0 so unmapped runes
+	// (including any glyphs beyond the 255-code Type 3 limit) never reference
+	// a missing glyph procedure.
+	beginObj(refs.notdefProc)
+	if err := ow.writeStream("", []byte("0 0 d0\n"), d.Compress); err != nil {
+		return err
+	}
+	endObj()
 	// Write each glyph CharProc stream first.
 	for i, g := range t3.order {
 		beginObj(refs.charProcs[i])
@@ -446,32 +455,27 @@ func (d *Document) writeType3Font(ow *offsetWriter, t3 *Type3Font, refs fontRefs
 	}
 	endObj()
 
-	// Build widths array & Encoding /Differences from min..max glyph code.
-	firstCode, lastCode := 255, 0
+	// Build widths array & Encoding /Differences from 0..lastCode (with code 0
+	// mapped to /.notdef).
+	firstCode, lastCode := 0, 0
 	byCode := make(map[int]*type3Glyph, len(t3.order))
 	for _, g := range t3.order {
 		c := int(g.code)
 		byCode[c] = g
-		if c < firstCode {
-			firstCode = c
-		}
 		if c > lastCode {
 			lastCode = c
 		}
-	}
-	if len(t3.order) == 0 {
-		firstCode, lastCode = 0, 0
 	}
 	scale := 1.0 / t3.unitsPerEm
 	beginObj(refs.font)
 	ow.printf("<< /Type /Font /Subtype /Type3 /Name /%s /FontBBox [0 0 %s %s] /FontMatrix [%s 0 0 %s 0 0]",
 		t3.font.name, fl(t3.unitsPerEm), fl(t3.unitsPerEm), fl(scale), fl(scale))
-	ow.str(" /CharProcs <<")
+	ow.printf(" /CharProcs << /.notdef %d 0 R", refs.notdefProc)
 	for i, g := range t3.order {
 		ow.printf(" /%s %d 0 R", g.name, refs.charProcs[i])
 	}
-	ow.str(" >> /Encoding << /Type /Encoding /Differences [")
-	for c := firstCode; c <= lastCode; c++ {
+	ow.str(" >> /Encoding << /Type /Encoding /Differences [ 0 /.notdef")
+	for c := 1; c <= lastCode; c++ {
 		if g, ok := byCode[c]; ok {
 			ow.printf(" %d /%s", c, g.name)
 		}

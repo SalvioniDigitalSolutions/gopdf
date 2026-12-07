@@ -442,6 +442,7 @@ type renderer struct {
 	maskDepth      int
 	patternDepth   int
 	activePatterns map[*rawStream]bool
+	patternBudget  *int
 	// groupDepth bounds how deep a transparency group may nest before
 	// its own surface stops being worth allocating.
 	groupDepth int
@@ -1045,7 +1046,8 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 		return
 	}
 	if gs.fillPattern != "" {
-		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern, gs.fillPatternRGB) {
+		patNone := gs.fillSpace != nil && gs.fillSpace.family == "Pattern" && gs.fillSpace.base.isNone()
+		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern, gs.fillPatternRGB, patNone) {
 			return
 		}
 		// Too fine to tile, or a kind not drawn: a mid grey says
@@ -1093,7 +1095,8 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 	if gs.strokePattern != "" {
 		patGS := *gs
 		patGS.fillAlpha = gs.strokeAlpha
-		if rn.fillWithPattern(outline, &patGS, false, res, gs.strokePattern, gs.strokePatternRGB) {
+		patNone := gs.strokeSpace != nil && gs.strokeSpace.family == "Pattern" && gs.strokeSpace.base.isNone()
+		if rn.fillWithPattern(outline, &patGS, false, res, gs.strokePattern, gs.strokePatternRGB, patNone) {
 			return
 		}
 		rn.paint(outline, false, [3]float64{0.6, 0.6, 0.6}, gs.strokeAlpha, gs.clip, gs.mode)
@@ -1194,6 +1197,17 @@ func (rn *renderer) paint(path *rasterPath, evenOdd bool, rgb [3]float64,
 	alpha float64, clip *clipMask, mode blendMode) {
 	if alpha <= 0 {
 		return
+	}
+	if rn.patternDepth > 0 && rn.patternBudget != nil {
+		if *rn.patternBudget <= 0 {
+			return
+		}
+		box := fillBox(path, rn.w, rn.h)
+		cost := box.Dx() * box.Dy()
+		if cost < 1 {
+			cost = 1
+		}
+		*rn.patternBudget -= cost
 	}
 	cr := uint8(clamp01(rgb[0])*255 + 0.5)
 	cg := uint8(clamp01(rgb[1])*255 + 0.5)
@@ -1554,6 +1568,13 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 	// lies under it — the photograph of a scan split into picture and
 	// text — keeps showing.
 	stencil := img.IsStencilMask()
+	if stencil {
+		if gs.fillSpace.isNone() {
+			return
+		}
+	} else if cs := rn.readSpace(stm.dict["ColorSpace"], 0); cs.isNone() {
+		return
+	}
 	ink := [3]uint8{uint8(clamp01(gs.fill[0]) * 255), uint8(clamp01(gs.fill[1]) * 255), uint8(clamp01(gs.fill[2]) * 255)}
 	inv, ok := invert(gs.ctm)
 	if !ok {

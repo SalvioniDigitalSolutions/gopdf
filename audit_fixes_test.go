@@ -49,7 +49,18 @@ func TestAuditTimestampSHA1AndSHAKE256(t *testing.T) {
 	roots.AddCert(rootCert)
 	tsTime := time.Now().UTC().Truncate(time.Second)
 
-	// 1. End-to-end signed PDF carrying a SHA-1 RFC 3161 timestamp token.
+	// 1. BuildTimestampToken must refuse to mint weak SHA-1 timestamps, while
+	// VerifyTimestamp must still verify legacy SHA-1 RFC 3161 timestamps!
+	if _, err := BuildTimestampToken(LocalTimestampOptions{
+		Certificate: tsaCert,
+		Key:         tsaKey,
+		Hash:        crypto.SHA1,
+		GenTime:     tsTime,
+	}, []byte("msg")); err == nil {
+		t.Fatal("BuildTimestampToken unexpectedly allowed minting a SHA-1 timestamp")
+	}
+
+	// End-to-end signed PDF carrying a legacy SHA-1 RFC 3161 timestamp token.
 	doc := New()
 	p := doc.AddPage()
 	p.SetFont(Helvetica, 12)
@@ -60,15 +71,24 @@ func TestAuditTimestampSHA1AndSHAKE256(t *testing.T) {
 		Certificate: signerCert,
 		Key:         signerKey,
 		TimestampFunc: func(sig []byte) ([]byte, error) {
-			return BuildTimestampToken(LocalTimestampOptions{
-				Certificate: tsaCert,
-				Key:         tsaKey,
-				Hash:        crypto.SHA1,
-				GenTime:     tsTime,
-			}, sig)
+			sum := sha1.Sum(sig)
+			tstBytes, err := asn1.Marshal(tstInfoASN1{
+				Version: 1,
+				Policy:  asn1.ObjectIdentifier{1, 2, 3, 4, 1},
+				MessageImprint: messageImprintASN1{
+					HashAlgorithm: pkix.AlgorithmIdentifier{Algorithm: oidSHA1, Parameters: asn1.NullRawValue},
+					HashedMessage: sum[:],
+				},
+				SerialNumber: big.NewInt(41),
+				GenTime:      tsTime,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return buildCMSSignedDataWithEContent(oidTSTInfo, tstBytes, crypto.SHA256, tsaCert, tsaKey)
 		},
 	}); err != nil {
-		t.Fatalf("Sign with SHA-1 timestamp: %v", err)
+		t.Fatalf("Sign with legacy SHA-1 timestamp: %v", err)
 	}
 	var signed bytes.Buffer
 	if _, err := u.WriteTo(&signed); err != nil {
@@ -509,20 +529,19 @@ func TestAuditDoSFontCoverageAndGSUBContext(t *testing.T) {
 	// 1. Crafted ~6 KB GSUB with many Format 2 coverages spanning 0..65535.
 	var cov bytes.Buffer
 	auditPut16(&cov, 2)   // Format 2
-	auditPut16(&cov, 100) // 100 ranges of 0..65535 -> 6.5M entries without budget!
+	auditPut16(&cov, 100) // 100 ranges of 0..65535 -> 6.5M entries if expanded!
 	for i := 0; i < 100; i++ {
 		auditPut16(&cov, 0)
 		auditPut16(&cov, 65535)
 		auditPut16(&cov, 0)
 	}
 	start := time.Now()
-	budget := &otParseBudget{rem: maxOTLayoutEntries, maxGID: 1000}
-	out := parseOTCoverage(cov.Bytes(), 0, budget)
-	if len(out) > maxOTLayoutEntries {
-		t.Errorf("parseOTCoverage exceeded budget: got %d > %d", len(out), maxOTLayoutEntries)
+	parsedCov := parseOTCoverageTable(cov.Bytes(), 0)
+	if len(parsedCov.ranges) != 100 || !parsedCov.contains(12345) {
+		t.Fatalf("parseOTCoverageTable unexpected result: %+v", parsedCov)
 	}
 	if time.Since(start) > time.Second {
-		t.Errorf("parseOTCoverage took %v", time.Since(start))
+		t.Errorf("parseOTCoverageTable took %v", time.Since(start))
 	}
 	// ChainContext Format 3 with 50 input coverages pointing to the same huge Coverage.
 	var cc3 bytes.Buffer
@@ -539,16 +558,17 @@ func TestAuditDoSFontCoverageAndGSUBContext(t *testing.T) {
 	lk := &gsubLookup{typ: 6}
 	b2 := &otParseBudget{rem: maxOTLayoutEntries, maxGID: 65535}
 	parseGSUBChainContextSubtable(cc3.Bytes(), 0, lk, b2)
-	if b2.rem < 0 {
-		t.Errorf("budget went negative: %d", b2.rem)
+	if len(lk.context) != 1 || len(lk.context[0].inCov) != 50 {
+		t.Errorf("ChainContext Format 3 did not preserve unexpanded coverages: %+v", lk.context)
 	}
 
-	// 2. ContextSubst + MultipleSubst [1] -> [1, 2] must terminate, not loop!
+	// 2. ContextSubst + MultipleSubst [1] -> [1, 1] must terminate, NOT loop!
+	//    (Previously, advancing pos by 1 matched the newly-inserted 1 at pos+1 forever!)
 	tfLoop := &ttfFont{
 		numGlyphs: 10,
 		layout: &otLayout{
 			lookups: []gsubLookup{
-				{typ: 2, multiple: map[uint16][]uint16{1: {1, 2}}},
+				{typ: 2, multiple: map[uint16][]uint16{1: {1, 1}}},
 				{typ: 5, context: []gsubContextRule{{
 					input:   [][]uint16{{1}},
 					actions: []gsubSeqLookup{{seqIndex: 0, lookupIndex: 0}},
@@ -558,8 +578,8 @@ func TestAuditDoSFontCoverageAndGSUBContext(t *testing.T) {
 		},
 	}
 	gotLoop, _ := tfLoop.applyGSUB([]uint16{1}, []rune{'a'})
-	if len(gotLoop) != 2 || gotLoop[0] != 1 || gotLoop[1] != 2 {
-		t.Errorf("Context+MultipleSubst got %v, want [1 2]", gotLoop)
+	if len(gotLoop) != 2 || gotLoop[0] != 1 || gotLoop[1] != 1 {
+		t.Errorf("Context+MultipleSubst [1]->[1,1] got %v, want [1 1]", gotLoop)
 	}
 
 	// 3. ContextSubst matching [1, 1] -> substitute seqIdx=0 (1->9) must
@@ -681,137 +701,252 @@ func TestAuditDoSSelfReferencingPatternFillAndStroke(t *testing.T) {
 	}
 }
 
-// TestAuditDoSJPXBudgetsAndPanics tests all 4 JPX DoS/panic fixes:
+// TestAuditDoSJPXBudgetsAndPanics tests all JPX DoS/panic & budget fixes:
 // 1. Huge precinct count rejected by weighted byte budget without OOM.
-// 2. Huge POC progression stretch bounded cleanly without hanging.
-// 3. Reversible ATK kernel when COD specifies irreversible doesn't panic.
-// 4. Part-2 MCT with mismatched input/output component sample counts doesn't panic.
+// 2. Empty-precinct multi-POC stretch (layers x res x comps) bounded cleanly.
+// 3. Reversible ATK kernel when COD specifies irreversible runs jpxInverse53 cleanly.
+// 4. Part-2 MCT with mismatched output component sample counts decodes cleanly end-to-end.
+// 5. Ordinary 7.2 MP (-b 8,8) photo layout and 7,050-tile images succeed.
 func TestAuditDoSJPXBudgetsAndPanics(t *testing.T) {
-	// 1. Huge precinct grid via tiny precinct sizes (PPx=PPy=1) on a 1024x1024 tile.
+	// 1. Huge precinct grid via tiny precinct sizes (PPx=PPy=1) on a 4096x4096 tile.
 	var hugePrec bytes.Buffer
 	hugePrec.Write([]byte{0xFF, 0x4F}) // SOC
-	// SIZ: Lsiz=41, Rsiz=0, Xsiz=1024, Ysiz=1024, XOsiz=0, YOsiz=0, XTsiz=1024, YTsiz=1024, XTOsiz=0, YTOsiz=0, Csiz=1, comp0=(7,1,1)
 	hugePrec.Write([]byte{0xFF, 0x51})
 	auditPut16(&hugePrec, 41)
 	auditPut16(&hugePrec, 0)
-	auditPut32(&hugePrec, 1024)
-	auditPut32(&hugePrec, 1024)
+	auditPut32(&hugePrec, 4096)
+	auditPut32(&hugePrec, 4096)
 	auditPut32(&hugePrec, 0)
 	auditPut32(&hugePrec, 0)
-	auditPut32(&hugePrec, 1024)
-	auditPut32(&hugePrec, 1024)
+	auditPut32(&hugePrec, 4096)
+	auditPut32(&hugePrec, 4096)
 	auditPut32(&hugePrec, 0)
 	auditPut32(&hugePrec, 0)
 	auditPut16(&hugePrec, 1)
 	hugePrec.Write([]byte{7, 1, 1})
-	// COD: Scod=1 (custom precincts), order=0, layers=1, mct=0, decomp=1, cbw=2, cbh=2, style=0, xform=1, prec0=0x11, prec1=0x11
 	hugePrec.Write([]byte{0xFF, 0x52})
 	auditPut16(&hugePrec, 14)
 	hugePrec.Write([]byte{1, 0, 0, 1, 0, 1, 2, 2, 0, 1, 0x11, 0x11})
-	// QCD: Sqcd=0x40 (no quant, 2 guard bits), 4 subbands
 	hugePrec.Write([]byte{0xFF, 0x5C})
 	auditPut16(&hugePrec, 7)
 	hugePrec.Write([]byte{0x40, 0x40, 0x48, 0x48, 0x50})
-	// SOT + SOD + EOC
 	hugePrec.Write([]byte{0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93, 0xFF, 0xD9})
 	if _, err := decodeJPX(hugePrec.Bytes()); err == nil {
 		t.Error("expected budget error on huge precinct grid codestream")
 	}
 
-	// 2. Unbounded POC stretch with many layers & components completes fast.
+	// 2. Empty-precinct POC CPU DoS: 4x4 image with 1x1 tiles and dx=2,dy=2
+	//    so image grid is valid (2x2), while tile 1 ([1,2) x [0,1)) has
+	//    tc.x0 = ceil(1/2) = 1 == tc.x1 = ceil(2/2) = 1 -> len(res.precincts) == 0!
+	//    With 1 byte of tile data (not EOF) and 50 POC stretches x 65535 layers x
+	//    33 res x 16 comps = 1.7B iterations if outer loops don't decrement packetSteps!
 	var poc bytes.Buffer
 	poc.Write([]byte{0xFF, 0x4F}) // SOC
-	poc.Write([]byte{0xFF, 0x51}) // SIZ: 4x4, 1 comp
-	auditPut16(&poc, 41)
+	poc.Write([]byte{0xFF, 0x51}) // SIZ: 16 comps, 4x4 image, 1x1 tiles
+	const nCompsPOC = 16
+	auditPut16(&poc, uint16(38+3*nCompsPOC))
 	auditPut16(&poc, 0)
-	auditPut32(&poc, 4)
-	auditPut32(&poc, 4)
-	auditPut32(&poc, 0)
-	auditPut32(&poc, 0)
-	auditPut32(&poc, 4)
-	auditPut32(&poc, 4)
-	auditPut32(&poc, 0)
-	auditPut32(&poc, 0)
-	auditPut16(&poc, 1)
-	poc.Write([]byte{7, 1, 1})
-	poc.Write([]byte{0xFF, 0x52}) // COD: 65535 layers!
+	auditPut32(&poc, 4) // xsiz
+	auditPut32(&poc, 4) // ysiz
+	auditPut32(&poc, 0) // xo
+	auditPut32(&poc, 0) // yo
+	auditPut32(&poc, 1) // xt
+	auditPut32(&poc, 1) // yt
+	auditPut32(&poc, 0) // xto
+	auditPut32(&poc, 0) // yto
+	auditPut16(&poc, nCompsPOC)
+	for i := 0; i < nCompsPOC; i++ {
+		poc.Write([]byte{7, 2, 2}) // subsampled 2x2: tile 1 [1,2)x[0,1) has empty precincts!
+	}
+	poc.Write([]byte{0xFF, 0x52}) // COD: 65535 layers, 32 decomp levels (33 res)
 	auditPut16(&poc, 12)
-	poc.Write([]byte{0, 0, 0xFF, 0xFF, 0, 0, 2, 2, 0, 1})
-	poc.Write([]byte{0xFF, 0x5C}) // QCD
-	auditPut16(&poc, 4)
-	poc.Write([]byte{0x40, 0x40})
-	// POC with 20 entries stretching across 65535 layers
+	poc.Write([]byte{0, 0, 0xFF, 0xFF, 0, 32, 2, 2, 0, 1})
+	poc.Write([]byte{0xFF, 0x5C}) // QCD: derived quant (style 1) -> valid for 32 levels
+	auditPut16(&poc, 5)
+	poc.Write([]byte{0x41, 0x40, 0x00})
+	// POC: 50 stretches, each spinning 65535 layers x 33 res x 16 comps
 	poc.Write([]byte{0xFF, 0x5F})
-	auditPut16(&poc, 2+20*7)
-	for i := 0; i < 20; i++ {
-		poc.Write([]byte{0, 0, 0xFF, 0xFF, 1, 1, 0})
+	auditPut16(&poc, 2+50*7)
+	for i := 0; i < 50; i++ {
+		poc.Write([]byte{0, 0, 0xFF, 0xFF, 33, nCompsPOC, 0})
 	}
-	poc.Write([]byte{0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93, 0xFF, 0xD9})
+	// SOT for tile 1 (Isot = 1) with 1 non-empty data byte (0x00) so br.eof is false!
+	poc.Write([]byte{0xFF, 0x90, 0, 10, 0, 1, 0, 0, 0, 15, 0, 1, 0xFF, 0x93, 0x00, 0xFF, 0xD9})
 	start := time.Now()
-	_, _ = decodeJPX(poc.Bytes())
-	if time.Since(start) > 2*time.Second {
-		t.Errorf("JPX POC stretch took %v (expected bounded early termination)", time.Since(start))
+	if _, err := decodeJPX(poc.Bytes()); err != nil {
+		t.Fatalf("empty-precinct POC stream unexpectedly failed parse: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("empty-precinct JPX POC stretch took %v (expected < 1s)", elapsed)
 	}
 
-	// 3. Reversible ATK kernel when COD has reversible=false (xform=0 -> 9/7).
-	// Previously left cod.reversible=false so tile allocated float buffers while
-	// jpxInverseDWT ran integer reversible ATK -> index-out-of-range panic.
-	var atkStream bytes.Buffer
-	atkStream.Write([]byte{0xFF, 0x4F}) // SOC
-	atkStream.Write([]byte{0xFF, 0x51}) // SIZ: 4x4, Rsiz=2 (Part 2)
-	auditPut16(&atkStream, 41)
-	auditPut16(&atkStream, 2)
-	auditPut32(&atkStream, 4)
-	auditPut32(&atkStream, 4)
-	auditPut32(&atkStream, 0)
-	auditPut32(&atkStream, 0)
-	auditPut32(&atkStream, 4)
-	auditPut32(&atkStream, 4)
-	auditPut32(&atkStream, 0)
-	auditPut32(&atkStream, 0)
-	auditPut16(&atkStream, 1)
-	atkStream.Write([]byte{7, 1, 1})
-	// COD: decomp=1, xform=2 (selects ATK index 2, leaves cod.reversible=false!)
-	atkStream.Write([]byte{0xFF, 0x52})
-	auditPut16(&atkStream, 12)
-	atkStream.Write([]byte{0, 0, 0, 1, 0, 1, 2, 2, 0, 2})
-	// ATK marker (0xFF79): index=2, reversible=1 (bit 12), coeffType=0 (int8), 1 step
-	atkStream.Write([]byte{0xFF, 0x79})
-	auditPut16(&atkStream, 10)
-	auditPut16(&atkStream, 2|(1<<12)) // index=2, reversible=true
-	atkStream.Write([]byte{1, 1, 0, 0, 1, 1})
-	// QCD
-	atkStream.Write([]byte{0xFF, 0x5C})
-	auditPut16(&atkStream, 7)
-	atkStream.Write([]byte{0x40, 0x40, 0x48, 0x48, 0x50})
-	atkStream.Write([]byte{0xFF, 0x90, 0, 10, 0, 0, 0, 0, 0, 14, 0, 1, 0xFF, 0x93, 0xFF, 0xD9})
-	_, _ = decodeJPX(atkStream.Bytes()) // must not panic!
+	// 3. Reversible ATK kernel when COD specifies xform=2 (cod.reversible starts false)
+	// WITH actual coded packet data so tc.hasData()==true and jpxInverse53 runs!
+	// Previously, b.alloc() allocated b.floats while jpxInverse53 indexed b.ints -> panic!
+	plane4 := make([]int32, 16)
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			plane4[y*4+x] = int32(40+x*30+y*20) - 128
+		}
+	}
+	baseCS := encodeJP2CodestreamLossless(4, 4, [][]int32{plane4}, 1)
+	// Patch baseCS: set COD xform byte to 2 (selects ATK index 2, so cod.reversible=false!)
+	// and insert a reversible ATK marker (index=2, bit 12 = reversible) right after COD.
+	codIdx := bytes.Index(baseCS, []byte{0xFF, 0x52})
+	if codIdx < 0 {
+		t.Fatal("missing COD marker in encoded JP2")
+	}
+	codLen := int(binary.BigEndian.Uint16(baseCS[codIdx+2:]))
+	var atkCS bytes.Buffer
+	atkCS.Write(baseCS[:codIdx+2+codLen])
+	// Set Rsiz = 2 (Part 2) in SIZ and COD xform = 2 (last byte of COD).
+	atkRaw := atkCS.Bytes()
+	if sizIdx := bytes.Index(atkRaw, []byte{0xFF, 0x51}); sizIdx >= 0 {
+		binary.BigEndian.PutUint16(atkRaw[sizIdx+4:], 2)
+	}
+	atkRaw[codIdx+2+codLen-1] = 2 // xform=2 -> atkIndex=2, cod.reversible=false before fix!
+	// Insert reversible ATK (0xFF79): L=10, Satk=2|(1<<12), 1 lifting step
+	atkCS.Write([]byte{0xFF, 0x79})
+	auditPut16(&atkCS, 10)
+	auditPut16(&atkCS, 2|(1<<12))
+	atkCS.Write([]byte{1, 1, 0, 0, 1, 1})
+	atkCS.Write(baseCS[codIdx+2+codLen:])
+	atkImg, err := decodeJPX(atkCS.Bytes())
+	if err != nil {
+		t.Fatalf("decodeJPX with reversible ATK on xform=2 failed: %v", err)
+	}
+	if atkImg.width != 4 || atkImg.height != 4 || len(atkImg.planes) != 1 || len(atkImg.planes[0]) != 16 {
+		t.Fatalf("ATK decoded dims = %dx%d planes=%d, want 4x4 1 plane", atkImg.width, atkImg.height, len(atkImg.planes))
+	}
+	nonDefault := 0
+	for _, v := range atkImg.planes[0] {
+		if v != 128 {
+			nonDefault++
+		}
+	}
+	if nonDefault == 0 {
+		t.Error("ATK decoded image was completely silent (all 128); expected decoded non-zero coefficients via jpxInverse53")
+	}
 
-	// 4. Part-2 MCT with mismatched output component sample count (dx=1 vs dx=2).
-	tc := &jpxTile{
-		comps: []*jpxTileComp{
-			{x0: 0, y0: 0, x1: 4, y1: 4},
-			{x0: 0, y0: 0, x1: 2, y1: 2},
+	// 4. Part-2 MCT with mismatched component sizes: input comp 1 (2x2 = 4 samples)
+	//    with REAL coded packet data mapped to output comp 0 (4x4 = 16 samples) via decode()!
+	//    Previously sized floats[0] to len(ints[1])=4 while comp 0 writeback indexed up to 15 -> panic!
+	plane2 := []int32{40, -30, 70, -50}
+	cs2 := encodeJP2CodestreamLossless(2, 2, [][]int32{plane2}, 0)
+	sodIdx := bytes.Index(cs2, []byte{0xFF, 0x93})
+	eocIdx := bytes.LastIndex(cs2, []byte{0xFF, 0xD9})
+	if sodIdx < 0 || eocIdx <= sodIdx+2 {
+		t.Fatal("missing SOD/EOC in encoded 2x2 JP2")
+	}
+	// LRCP packet 0 (comp 0) = empty packet 0x00; packet 1 (comp 1) = real 2x2 coded data!
+	mctTileData := append([]byte{0x00}, cs2[sodIdx+2:eocIdx]...)
+	decMCT := &jpxDecoder{
+		xsiz: 4, ysiz: 4, xt: 4, yt: 4, tilesX: 1, tilesY: 1,
+		comps: []jpxComp{
+			{depth: 8, dx: 1, dy: 1}, // 4x4 = 16 samples
+			{depth: 8, dx: 2, dy: 2}, // 2x2 = 4 samples
 		},
-		params: jpxParams{
-			cod: []jpxCoding{{reversible: true}, {reversible: true}},
-			mco: []int{1},
-			mcc: map[int]*jpxMCC{
-				1: {
-					index: 1,
-					stages: []jpxMCCStage{{
-						inputs:   []int{0},
-						outputs:  []int{1}, // 4 samples != input's 16 samples!
-						decorIdx: 1,
-					}},
+		budget:      jpxMaxPartBytes,
+		packetSteps: jpxMaxPacketSteps,
+		tiles: map[int]*jpxTile{
+			0: {
+				index: 0,
+				data:  mctTileData,
+				params: jpxParams{
+					layers: 1,
+					cod: []jpxCoding{
+						{levels: 0, cbw: 6, cbh: 6, reversible: true, ppx: []int{15}, ppy: []int{15}},
+						{levels: 0, cbw: 6, cbh: 6, reversible: true, ppx: []int{15}, ppy: []int{15}},
+					},
+					qcd: []jpxQuant{
+						{style: 0, guard: 2, exp: []int{8}, mant: []int{0}},
+						{style: 0, guard: 2, exp: []int{8}, mant: []int{0}},
+					},
+					roi: []int{0, 0},
+					mco: []int{1},
+					mcc: map[int]*jpxMCC{
+						1: {
+							index: 1,
+							stages: []jpxMCCStage{{
+								inputs:   []int{1}, // 4 samples
+								outputs:  []int{0}, // 16 samples!
+								decorIdx: 1,
+							}},
+						},
+					},
+					mctArrays: map[int]*jpxMCTArray{
+						(1 << 8) | 1: {vals: []float64{1}},
+					},
 				},
 			},
-			mctArrays: map[int]*jpxMCTArray{
-				(1 << 8) | 1: {vals: []float64{1}},
-			},
 		},
 	}
-	jpxPart2MCTTransform(tc, [][]int32{make([]int32, 16), make([]int32, 4)}, make([][]float32, 2)) // must not panic!
+	mctImg, err := decMCT.decode(&jpxImage{alpha: -1})
+	if err != nil {
+		t.Fatalf("Part-2 MCT mismatched-dimension decode failed: %v", err)
+	}
+	if len(mctImg.planes) < 2 || len(mctImg.planes[1]) != 16 || mctImg.planes[1][0] != 168 || mctImg.planes[1][2] != 98 {
+		t.Fatalf("comp 1 did not decode real 2x2 samples into ints[1]: got planes=%v", mctImg.planes)
+	}
+
+	// 5. Ordinary 7.2 MP 3-component image with 8x8 code-blocks (-b 8,8) MUST fit
+	//    the live working-set budget, and a 7,050-tile image MUST succeed because
+	//    per-tile budget is refunded after each tile is freed!
+	dec7MP := &jpxDecoder{
+		xsiz: 3000, ysiz: 2400, xt: 3000, yt: 2400, tilesX: 1, tilesY: 1,
+		comps: []jpxComp{
+			{depth: 8, dx: 1, dy: 1},
+			{depth: 8, dx: 1, dy: 1},
+			{depth: 8, dx: 1, dy: 1},
+		},
+		budget:      jpxMaxPartBytes,
+		packetSteps: jpxMaxPacketSteps,
+	}
+	tile7MP := &jpxTile{
+		index: 0,
+		params: jpxParams{
+			layers: 1,
+			cod: []jpxCoding{
+				{levels: 2, cbw: 3, cbh: 3, reversible: true, ppx: []int{15, 15, 15}, ppy: []int{15, 15, 15}},
+				{levels: 2, cbw: 3, cbh: 3, reversible: true, ppx: []int{15, 15, 15}, ppy: []int{15, 15, 15}},
+				{levels: 2, cbw: 3, cbh: 3, reversible: true, ppx: []int{15, 15, 15}, ppy: []int{15, 15, 15}},
+			},
+			qcd: []jpxQuant{
+				{style: 1, guard: 2, exp: []int{8}, mant: []int{0}},
+				{style: 1, guard: 2, exp: []int{8}, mant: []int{0}},
+				{style: 1, guard: 2, exp: []int{8}, mant: []int{0}},
+			},
+			roi: []int{0, 0, 0},
+		},
+	}
+	if err := dec7MP.layout(tile7MP); err != nil {
+		t.Fatalf("7.2 MP 8x8 code-block layout rejected by budget: %v", err)
+	}
+	tile7MP.comps = nil
+
+	// 7,050 tiles (94x75 grid of 16x16 tiles = 1504x1200) must succeed with per-tile refund!
+	const txCount, tyCount = 94, 75
+	tilesMany := make(map[int]*jpxTile, txCount*tyCount)
+	pMany := jpxParams{
+		layers: 1,
+		cod:    []jpxCoding{{levels: 1, cbw: 3, cbh: 3, reversible: true, ppx: []int{15, 15}, ppy: []int{15, 15}}},
+		qcd:    []jpxQuant{{style: 1, guard: 2, exp: []int{8}, mant: []int{0}}},
+		roi:    []int{0},
+	}
+	for i := 0; i < txCount*tyCount; i++ {
+		tilesMany[i] = &jpxTile{index: i, params: pMany}
+	}
+	decMany := &jpxDecoder{
+		xsiz: txCount * 16, ysiz: tyCount * 16, xt: 16, yt: 16,
+		tilesX: txCount, tilesY: tyCount,
+		comps:       []jpxComp{{depth: 8, dx: 1, dy: 1}},
+		tiles:       tilesMany,
+		budget:      jpxMaxPartBytes,
+		packetSteps: jpxMaxPacketSteps,
+	}
+	if _, err := decMany.decode(&jpxImage{alpha: -1}); err != nil {
+		t.Fatalf("7,050-tile decode failed (per-tile budget not refunded): %v", err)
+	}
 }
 
 // TestAuditRenderNaNAndBoundsSafety verifies that NaN/Inf/overflow inputs in
@@ -823,7 +958,8 @@ func TestAuditRenderNaNAndBoundsSafety(t *testing.T) {
 	_ = ramp.at(math.Inf(1))
 	_ = ramp.at(math.Inf(-1))
 
-	// 2. Function shading with NaN-producing PS function ("0 0 div" -> NaN)
+	// 2. Function shading with VALID PDF syntax (no scientific notation!) and a
+	//    PostScript function producing NaN (0 0 div) + huge/degenerate Matrix.
 	psProg := "{ pop pop 0 0 div 0 0 }"
 	pageStm := "/Sh1 sh\n"
 	var buf bytes.Buffer
@@ -837,7 +973,8 @@ func TestAuditRenderNaNAndBoundsSafety(t *testing.T) {
 	addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
 	addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Resources << /Shading << /Sh1 5 0 R >> >> /Contents 4 0 R >>")
 	addObj(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(pageStm), pageStm))
-	addObj(5, "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [1e200 0 0 1e200 0 0] /Function 6 0 R >>")
+	// Valid PDF numbers: /Matrix [1 0 0 1 0 0] and /Domain [0 1 0 1]; also test direct NaN Matrix via shadeFunction!
+	addObj(5, "<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [1 0 0 1 0 0] /Function 6 0 R >>")
 	addObj(6, fmt.Sprintf("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length %d >>\nstream\n%s\nendstream", len(psProg), psProg))
 	xref := buf.Len()
 	buf.WriteString("xref\n0 7\n0000000000 65535 f \n")
@@ -846,35 +983,54 @@ func TestAuditRenderNaNAndBoundsSafety(t *testing.T) {
 	}
 	fmt.Fprintf(&buf, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
 	rSh := NewReaderOrFail(t, buf.Bytes())
+	// Confirm shading dict actually parsed!
+	if _, ok := rSh.resolve(Ref{Num: 5}).(Dict); !ok {
+		t.Fatal("shading dict 5 failed to parse")
+	}
 	if _, err := rSh.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true}); err != nil {
 		t.Fatalf("RenderPage NaN function shading: %v", err)
 	}
+	// Directly test shadeFunction with NaN domain/CTM producing NaN u, v -> int(fx) index!
+	rnSh := &renderer{r: rSh, dst: image.NewNRGBA(image.Rect(0, 0, 16, 16)), w: 16, h: 16}
+	gsSh := newRenderState()
+	gsSh.ctm = matrix{math.NaN(), 0, 0, math.NaN(), 0, 0}
+	rnSh.shadeFunction(&gsSh, Dict{"Domain": Array{0.0, 1.0, 0.0, 1.0}}, &colorSpace{n: 3, family: "DeviceRGB"},
+		loadFunction(rSh, Ref{Num: 6}))
 
-	// 3. Halftone Type 16 with Width * Height integer overflow.
+	// 3. Halftone Type 16 with true 64-bit signed Width * Height overflow!
+	//    (1<<32)*(1<<32) wraps to 0 in int64, bypassing len(Thresholds) < Width*Height*2 on buggy code!
 	ht := &Halftone{
 		Type:       16,
-		Width:      1 << 31,
-		Height:     1 << 31,
+		Width:      1 << 32,
+		Height:     1 << 32,
 		Thresholds: []byte{0, 128, 0, 200},
 	}
-	_ = screenHalftoneRGB([3]float64{0.5, 0.5, 0.5}, ht, 10, 20, 72, [2]float64{}) // must not panic!
+	_ = screenHalftoneRGB([3]float64{0.5, 0.5, 0.5}, ht, 10, 20, 72, [2]float64{})
+	htNeg := &Halftone{
+		Type:       16,
+		Width:      (1 << 31) + 1,
+		Height:     1 << 32,
+		Thresholds: []byte{0, 128, 0, 200},
+	}
+	_ = screenHalftoneRGB([3]float64{0.5, 0.5, 0.5}, htNeg, 10, 20, 72, [2]float64{})
 	ht2 := &Halftone{
 		Type:       16,
 		Width:      1,
 		Height:     1,
-		Width2:     1 << 31,
-		Height2:    1 << 31,
+		Width2:     1 << 32,
+		Height2:    1 << 32,
 		Thresholds: []byte{0, 128, 0, 200},
 	}
-	_ = screenHalftoneRGB([3]float64{0.5, 0.5, 0.5}, ht2, 10, 20, 72, [2]float64{}) // must not panic!
+	_ = screenHalftoneRGB([3]float64{0.5, 0.5, 0.5}, ht2, 10, 20, 72, [2]float64{})
 
-	// 4. Indexed color space overflow & hival clamping.
+	// 4. Indexed color space overflow, explicit hival clamping, AND zero-value hival safety.
 	idxCS := &colorSpace{
-		n:       1,
-		family:  "Indexed",
-		base:    &colorSpace{n: 3, family: "DeviceRGB"},
-		hival:   1,
-		indexed: []byte{255, 0, 0, 0, 255, 0, 0, 0, 255}, // 3 entries, but hival=1 -> max valid index is 1 (green)!
+		n:        1,
+		family:   "Indexed",
+		base:     &colorSpace{n: 3, family: "DeviceRGB"},
+		hival:    1,
+		hasHival: true,
+		indexed:  []byte{255, 0, 0, 0, 255, 0, 0, 0, 255}, // 3 entries, explicit hival=1 -> max is green!
 	}
 	for _, v := range []float64{math.NaN(), math.Inf(-1), -1e30, -5} {
 		rgb := idxCS.toRGB([]float64{v}, [3]float64{})
@@ -887,6 +1043,16 @@ func TestAuditRenderNaNAndBoundsSafety(t *testing.T) {
 		if rgb != ([3]float64{0, 1, 0}) {
 			t.Errorf("Indexed(%v) = %v, want hival-clamped green [0 1 0]", v, rgb)
 		}
+	}
+	// Zero-value hasHival=false must NOT trap at hival=0!
+	idxZero := &colorSpace{
+		n:       1,
+		family:  "Indexed",
+		base:    &colorSpace{n: 3, family: "DeviceRGB"},
+		indexed: []byte{255, 0, 0, 0, 255, 0, 0, 0, 255},
+	}
+	if rgb := idxZero.toRGB([]float64{2}, [3]float64{}); rgb != ([3]float64{0, 0, 1}) {
+		t.Errorf("zero-value Indexed(2) = %v, want blue [0 0 1]", rgb)
 	}
 }
 
@@ -1239,17 +1405,27 @@ func TestAuditType3Past255AndToUnicode(t *testing.T) {
 		}
 	}
 
-	// Round-trip non-BMP emoji via PDF PageText().
+	// Round-trip non-BMP emoji AND an unmapped 256th rune via PDF PageText() & Poppler!
 	p := doc.AddPage()
 	p.SetFont(t3.Font(), 18)
-	p.Text(72, 72, "\U0001F600A")
-	r := NewReaderOrFail(t, docBytes(t, doc))
+	p.Text(72, 72, "\U0001F600A\u0300") // \u0300 was dropped past 255 -> maps cleanly to /.notdef (code 0)
+	t3PDF := docBytes(t, doc)
+	r := NewReaderOrFail(t, t3PDF)
 	txt, err := r.PageText(0)
 	if err != nil {
 		t.Fatalf("PageText: %v", err)
 	}
 	if !strings.Contains(txt, "\U0001F600A") {
 		t.Errorf("Type 3 non-BMP PageText = %q, want %q", txt, "\U0001F600A")
+	}
+	if pdftoppm, err := exec.LookPath("pdftoppm"); err == nil {
+		tmp := t.TempDir()
+		pdfPath := filepath.Join(tmp, "t3.pdf")
+		_ = os.WriteFile(pdfPath, t3PDF, 0o600)
+		out, err := exec.Command(pdftoppm, "-png", "-r", "72", pdfPath, filepath.Join(tmp, "p")).CombinedOutput()
+		if err != nil || strings.Contains(string(out), "Error") {
+			t.Errorf("pdftoppm reported error on Type 3 with /.notdef: err=%v out=%s", err, out)
+		}
 	}
 }
 
@@ -1261,8 +1437,10 @@ func TestAuditFreeTextAndStampAppearances(t *testing.T) {
 	p := doc.AddPageSize(PageSize{W: 300, H: 200})
 	p.AddFreeText(20, 20, 200, 50, "Hello FreeText", NoteOptions{Color: RGB(255, 255, 255)})
 	p.AddStamp(20, 100, 180, 50, "Approved", "Stamp note", NoteOptions{Color: RGB(200, 0, 0), Opacity: 1})
+	p.AddStamp(220, 100, 24, 12, "CONFIDENTIAL", "Tiny stamp", NoteOptions{Color: RGB(200, 0, 0), Opacity: 1})
 
-	r := NewReaderOrFail(t, docBytes(t, doc))
+	rawPDF := docBytes(t, doc)
+	r := NewReaderOrFail(t, rawPDF)
 	img, err := r.RenderPage(0, RenderOpts{
 		DPI:                72,
 		IncludeVector:      true,
@@ -1298,6 +1476,50 @@ func TestAuditFreeTextAndStampAppearances(t *testing.T) {
 	}
 	if redInStamp == 0 {
 		t.Error("AddStamp rendered an empty box with zero red stamp label pixels inside")
+	}
+	// Verify the tiny 24x12 CONFIDENTIAL stamp scales its font size below 4pt so text fits.
+	// Also verify no red text overflows outside [220..244] on the right side (x=246..290, y=100..112).
+	redOverflow := 0
+	for y := 100; y < 112; y++ {
+		for x := 246; x < 290; x++ {
+			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+			if c.R > 150 && c.G < 80 && c.B < 80 {
+				redOverflow++
+			}
+		}
+	}
+	if redOverflow > 0 {
+		t.Errorf("tiny AddStamp overflowed its 24pt box: found %d red pixels to the right", redOverflow)
+	}
+	// Verify the tiny 24x12 CONFIDENTIAL stamp scales its font size below 4pt so text fits cleanly.
+	annots, ok := r.resolve(r.pages[0].dict["Annots"]).(Array)
+	if !ok || len(annots) < 3 {
+		t.Fatalf("expected >= 3 annotations, got %T len=%d", r.resolve(r.pages[0].dict["Annots"]), len(annots))
+	}
+	stampDict, ok := r.resolve(annots[2]).(Dict)
+	if !ok {
+		t.Fatalf("tiny stamp annot not a Dict")
+	}
+	ap, ok := r.resolve(stampDict["AP"]).(Dict)
+	if !ok {
+		t.Fatalf("tiny stamp missing /AP dict")
+	}
+	stm, ok := r.resolve(ap["N"]).(*rawStream)
+	if !ok {
+		t.Fatalf("tiny stamp missing /AP /N stream")
+	}
+	apData, err := r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		t.Fatalf("decode tiny stamp AP: %v", err)
+	}
+	apStr := string(apData)
+	idx := strings.Index(apStr, "/HelvB ")
+	if idx < 0 {
+		t.Fatalf("tiny stamp AP missing /HelvB Tf: %q", apStr)
+	}
+	var fs float64
+	if _, err := fmt.Sscanf(apStr[idx:], "/HelvB %f Tf", &fs); err != nil || fs <= 0 || fs >= 4 {
+		t.Errorf("tiny stamp font size = %v (err=%v), want 0 < fs < 4 in %q", fs, err, apStr)
 	}
 }
 
@@ -1374,26 +1596,25 @@ func TestAuditColorBitmapEmojiQuadrants(t *testing.T) {
 		t.Fatal("paintColorBitmapGlyph returned false")
 	}
 
-	var sawRed, sawGreen, sawBlue, sawYellow bool
-	for y := 0; y < 64; y++ {
-		for x := 0; x < 64; x++ {
-			c := rn.dst.NRGBAAt(x, y)
-			switch {
-			case c.R > 200 && c.G < 50 && c.B < 50:
-				sawRed = true
-			case c.R < 50 && c.G > 200 && c.B < 50:
-				sawGreen = true
-			case c.R < 50 && c.G < 50 && c.B > 200:
-				sawBlue = true
-			case c.R > 200 && c.G > 200 && c.B < 50:
-				sawYellow = true
-			}
+	// Check each quadrant CENTER has its exact colour (on the old double-scaled
+	// buggy code, all 4 quadrant centers sampled clamped yellow (255,255,0)!).
+	// Remember PDF/font v=1 is top (yMax) mapped to row 0 (small py), wait:
+	// m={0.064, 0, 0, 0.064, 0, 12.8} maps v=0 (yMin=-200) -> py=0 and v=1 (yMax=800) -> py=64,
+	// so 1-v=1 (bottom of PNG: blue/yellow) is at py=16 and 1-v=0 (top of PNG: red/green) is at py=48!
+	checkPx := func(x, y int, name string, wantR, wantG, wantB bool) {
+		c := rn.dst.NRGBAAt(x, y)
+		gotR := c.R > 200
+		gotG := c.G > 200
+		gotB := c.B > 200
+		if gotR != wantR || gotG != wantG || gotB != wantB {
+			t.Errorf("quadrant %s at (%d,%d) = (%d,%d,%d), want R=%v G=%v B=%v",
+				name, x, y, c.R, c.G, c.B, wantR, wantG, wantB)
 		}
 	}
-	if !sawRed || !sawGreen || !sawBlue || !sawYellow {
-		t.Errorf("colour-bitmap glyph missing quadrant colours: red=%v green=%v blue=%v yellow=%v",
-			sawRed, sawGreen, sawBlue, sawYellow)
-	}
+	checkPx(16, 16, "bottom-left (blue)", false, false, true)
+	checkPx(48, 16, "bottom-right (yellow)", true, true, false)
+	checkPx(16, 48, "top-left (red)", true, false, false)
+	checkPx(48, 48, "top-right (green)", false, true, false)
 }
 
 // TestAuditVerticalCIDCMapSingleLookup verifies that fontInfo.verticalMetrics
@@ -1730,3 +1951,459 @@ func TestAuditStreamReaderRejectsSixSpanByteRange(t *testing.T) {
 
 // suppress unused hex import if needed
 var _ = hex.EncodeToString
+
+// TestAuditDoSNestedDistinctPatterns verifies that deeply nested distinct
+// tiling patterns (P1 -> P2 -> P3) are bounded by the shared per-page work
+// budget and finish quickly rather than multiplying work exponentially.
+func TestAuditDoSNestedDistinctPatterns(t *testing.T) {
+	pat1 := "/Pattern cs /P2 scn 0 0 60 60 re f\n"
+	pat2 := "/Pattern cs /P3 scn 0 0 60 60 re f\n"
+	pat3 := "1 0 0 rg 0 0 1 1 re f\n"
+	pageStm := "/Pattern cs /P1 scn 0 0 60 60 re f\n"
+
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n")
+	offs := make(map[int]int)
+	addObj := func(num int, body string) {
+		offs[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	addObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>")
+	addObj(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(pageStm), pageStm))
+	addObj(5, fmt.Sprintf("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /Pattern << /P2 6 0 R >> >> /Length %d >>\nstream\n%sendstream", len(pat1), pat1))
+	addObj(6, fmt.Sprintf("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /Pattern << /P3 7 0 R >> >> /Length %d >>\nstream\n%sendstream", len(pat2), pat2))
+	addObj(7, fmt.Sprintf("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >> /Length %d >>\nstream\n%sendstream", len(pat3), pat3))
+	xref := buf.Len()
+	buf.WriteString("xref\n0 8\n0000000000 65535 f \n")
+	for i := 1; i <= 7; i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offs[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+
+	r := NewReaderOrFail(t, buf.Bytes())
+	start := time.Now()
+	if _, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true}); err != nil {
+		t.Fatalf("RenderPage nested distinct patterns: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("nested distinct tiling patterns took %v (expected < 2s)", elapsed)
+	}
+
+	// Also verify a 600x800 page with 1-level 3600 overlapping full-page cells
+	// (previously ~10s) and 2-level nested distinct patterns finishes quickly.
+	bigPat1 := "/Pattern cs /P2 scn 0 0 600 800 re f\n"
+	bigPat2 := "0 0 1 rg 0 0 600 800 re f\n"
+	bigPage := "/Pattern cs /P1 scn 0 0 600 800 re f\n"
+	var bigBuf bytes.Buffer
+	bigBuf.WriteString("%PDF-1.7\n")
+	bigOffs := make(map[int]int)
+	addBig := func(num int, body string) {
+		bigOffs[num] = bigBuf.Len()
+		fmt.Fprintf(&bigBuf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	addBig(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	addBig(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	addBig(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Resources << /Pattern << /P1 5 0 R >> >> /Contents 4 0 R >>")
+	addBig(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(bigPage), bigPage))
+	addBig(5, fmt.Sprintf("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 600 800] /XStep 10 /YStep 13 /Resources << /Pattern << /P2 6 0 R >> >> /Length %d >>\nstream\n%sendstream", len(bigPat1), bigPat1))
+	addBig(6, fmt.Sprintf("<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 600 800] /XStep 10 /YStep 13 /Resources << >> /Length %d >>\nstream\n%sendstream", len(bigPat2), bigPat2))
+	bigXref := bigBuf.Len()
+	bigBuf.WriteString("xref\n0 7\n0000000000 65535 f \n")
+	for i := 1; i <= 6; i++ {
+		fmt.Fprintf(&bigBuf, "%010d 00000 n \n", bigOffs[i])
+	}
+	fmt.Fprintf(&bigBuf, "trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", bigXref)
+
+	rBig := NewReaderOrFail(t, bigBuf.Bytes())
+	startBig := time.Now()
+	if _, err := rBig.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true}); err != nil {
+		t.Fatalf("RenderPage huge overlapping nested patterns: %v", err)
+	}
+	if elapsed := time.Since(startBig); elapsed > 2*time.Second {
+		t.Errorf("huge overlapping nested patterns took %v (expected < 2s)", elapsed)
+	}
+}
+
+// TestAuditUpdateNonZeroGen verifies that incremental updates (both classic
+// xref and xref stream — including SetPageRotation and Sign) preserve non-zero
+// generation numbers on replaced objects so pages never disappear.
+func TestAuditUpdateNonZeroGen(t *testing.T) {
+	_, signerCert, signerKey, _, _ := makeLocalSignerAndTSA(t)
+
+	pageStm := "BT /F1 12 Tf 72 720 Td (GenPreserved) Tj ET\n"
+	buildNonZeroGenPDF := func(useXrefStream bool) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("%PDF-1.7\n")
+		offs := make(map[int]int)
+		gens := map[int]int{1: 2, 2: 1, 3: 3, 4: 4, 5: 1}
+		addObj := func(num int, body string) {
+			offs[num] = buf.Len()
+			fmt.Fprintf(&buf, "%d %d obj\n%s\nendobj\n", num, gens[num], body)
+		}
+		addObj(1, "<< /Type /Catalog /Pages 2 1 R >>")
+		addObj(2, "<< /Type /Pages /Kids [3 3 R] /Count 1 >>")
+		addObj(3, "<< /Type /Page /Parent 2 1 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 1 R >> >> /Contents 4 4 R >>")
+		addObj(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(pageStm), pageStm))
+		addObj(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+		xrefOff := buf.Len()
+		if !useXrefStream {
+			buf.WriteString("xref\n0 6\n0000000000 65535 f \n")
+			for i := 1; i <= 5; i++ {
+				fmt.Fprintf(&buf, "%010d %05d n \n", offs[i], gens[i])
+			}
+			fmt.Fprintf(&buf, "trailer\n<< /Size 6 /Root 1 2 R >>\nstartxref\n%d\n%%%%EOF\n", xrefOff)
+		} else {
+			var xdata bytes.Buffer
+			// obj 0 free
+			xdata.Write([]byte{0, 0, 0, 0, 0, 0xFF, 0xFF})
+			for i := 1; i <= 5; i++ {
+				off := offs[i]
+				g := gens[i]
+				xdata.Write([]byte{1, byte(off >> 24), byte(off >> 16), byte(off >> 8), byte(off), byte(g >> 8), byte(g)})
+			}
+			// obj 6 = xref stream itself
+			xdata.Write([]byte{1, byte(xrefOff >> 24), byte(xrefOff >> 16), byte(xrefOff >> 8), byte(xrefOff), 0, 0})
+			fmt.Fprintf(&buf, "6 0 obj\n<< /Type /XRef /W [1 4 2] /Size 7 /Root 1 2 R /Length %d >>\nstream\n", xdata.Len())
+			buf.Write(xdata.Bytes())
+			fmt.Fprintf(&buf, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", xrefOff)
+		}
+		return buf.Bytes()
+	}
+
+	for _, useStream := range []bool{false, true} {
+		mode := "classic-xref"
+		if useStream {
+			mode = "xref-stream"
+		}
+		t.Run(mode, func(t *testing.T) {
+			raw := buildNonZeroGenPDF(useStream)
+			r := NewReaderOrFail(t, raw)
+
+			// 1. Rotate page 0 incrementally — page 0 MUST NOT disappear!
+			uRot := Update(r)
+			if err := uRot.SetPageRotation(0, 90); err != nil {
+				t.Fatalf("SetPageRotation: %v", err)
+			}
+			var rotBuf bytes.Buffer
+			if _, err := uRot.WriteTo(&rotBuf); err != nil {
+				t.Fatalf("WriteTo rotated: %v", err)
+			}
+			rRot := NewReaderOrFail(t, rotBuf.Bytes())
+			if rRot.NumPages() != 1 {
+				t.Fatalf("rotated NumPages = %d, want 1", rRot.NumPages())
+			}
+			txt, err := rRot.PageText(0)
+			if err != nil || !strings.Contains(txt, "GenPreserved") {
+				t.Fatalf("rotated PageText = %q (err=%v), want GenPreserved", txt, err)
+			}
+			if rot := rRot.pages[0].rotate; rot != 90 {
+				t.Errorf("rotated page rotate = %d, want 90", rot)
+			}
+
+			// 2. Sign the gen != 0 PDF incrementally — catalog & page MUST stay valid and Verify() must pass!
+			uSig := Update(r)
+			if err := uSig.Sign(SignOptions{Certificate: signerCert, Key: signerKey}); err != nil {
+				t.Fatalf("Sign: %v", err)
+			}
+			var sigBuf bytes.Buffer
+			if _, err := uSig.WriteTo(&sigBuf); err != nil {
+				t.Fatalf("WriteTo signed: %v", err)
+			}
+			rSig := NewReaderOrFail(t, sigBuf.Bytes())
+			if rSig.NumPages() != 1 {
+				t.Fatalf("signed NumPages = %d, want 1", rSig.NumPages())
+			}
+			txtSig, err := rSig.PageText(0)
+			if err != nil || !strings.Contains(txtSig, "GenPreserved") {
+				t.Fatalf("signed PageText = %q (err=%v), want GenPreserved", txtSig, err)
+			}
+			sigs := rSig.Signatures()
+			if len(sigs) != 1 {
+				t.Fatalf("signed Signatures = %d, want 1", len(sigs))
+			}
+			if err := sigs[0].Verify(); err != nil {
+				t.Fatalf("signed gen!=0 Verify failed: %v", err)
+			}
+		})
+	}
+}
+
+// TestAuditSubsettedFontCoverageAndDeterminism verifies:
+//  1. Subsetted fonts whose Coverage Format 2 contains out-of-range GID ranges
+//     (>= numGlyphs) preserve exact startCoverageIndex values for subsequent ranges
+//     so kerning and ligatures are NOT shifted onto the wrong glyphs.
+//  2. Parsing GPOS kerning (multiple lookups + Format 2 class pairs) is 100%
+//     deterministic across repeated runs.
+func TestAuditSubsettedFontCoverageAndDeterminism(t *testing.T) {
+	// 1. Subsetted font with numGlyphs = 50:
+	//    Coverage Format 2 has:
+	//      Range 0: GID 100..102, startCoverageIndex = 0 (3 glyphs >= numGlyphs!)
+	//      Range 1: GID 5..5,     startCoverageIndex = 3 (1 valid subsetted glyph!)
+	//    PairPos Format 1 has 4 PairSets:
+	//      PairSet[0..2] -> kern with GID 6 = -999 (bogus for GID 5!)
+	//      PairSet[3]    -> kern with GID 6 = -75  (true kern for GID 5!)
+	var cov bytes.Buffer
+	auditPut16(&cov, 2) // Format 2
+	auditPut16(&cov, 2) // rangeCount = 2
+	auditPut16(&cov, 100)
+	auditPut16(&cov, 102)
+	auditPut16(&cov, 0) // startCoverageIndex = 0
+	auditPut16(&cov, 5)
+	auditPut16(&cov, 5)
+	auditPut16(&cov, 3) // startCoverageIndex = 3
+
+	// Build PairPos Format 1 subtable:
+	// Header: fmt(2)=1, covOff(2), vf1(2)=4(XAdvance), vf2(2)=0, pairSetCount(2)=4, pairSetOff[0..3](8) -> 18 bytes
+	// PairSet[0..2] share offset at 18+len(cov), PairSet[3] at 18+len(cov)+6.
+	var psSub bytes.Buffer
+	covOff := 18
+	psBadOff := covOff + cov.Len()
+	psGoodOff := psBadOff + 6
+	auditPut16(&psSub, 1) // Format 1
+	auditPut16(&psSub, uint16(covOff))
+	auditPut16(&psSub, 0x0004) // vf1 = XAdvance
+	auditPut16(&psSub, 0)      // vf2 = 0
+	auditPut16(&psSub, 4)      // pairSetCount = 4
+	auditPut16(&psSub, uint16(psBadOff))
+	auditPut16(&psSub, uint16(psBadOff))
+	auditPut16(&psSub, uint16(psBadOff))
+	auditPut16(&psSub, uint16(psGoodOff))
+	psSub.Write(cov.Bytes())
+	// PairSet bad: 1 pair (gid 6 -> -999)
+	badAdv := int16(-999)
+	auditPut16(&psSub, 1)
+	auditPut16(&psSub, 6)
+	auditPut16(&psSub, uint16(badAdv))
+	// PairSet good: 1 pair (gid 6 -> -75)
+	goodAdv := int16(-75)
+	auditPut16(&psSub, 1)
+	auditPut16(&psSub, 6)
+	auditPut16(&psSub, uint16(goodAdv))
+
+	tfSub := &ttfFont{numGlyphs: 50, kern: make(map[uint32]int16)}
+	budget := 1 << 18
+	tfSub.parseGPOSPairSubtable(psSub.Bytes(), 0, &budget, newOTParseBudget(tfSub.numGlyphs))
+	if got := tfSub.kern[uint32(5)<<16|6]; got != -75 {
+		t.Errorf("subsetted font GPOS Format 2 kern(5,6) = %d, want -75 (coverage index shifted!)", got)
+	}
+
+	// Same check for GSUB LigatureSubst Format 1 with the exact same subsetted Coverage Format 2!
+	// Header: fmt(2)=1, covOff(2)=14, ligSetCount(2)=4, ligSetOff[0..3](8) -> 14 bytes
+	var ligSub bytes.Buffer
+	ligCovOff := 14
+	lsBadOff := ligCovOff + cov.Len()
+	lsGoodOff := lsBadOff + 10 // 2 + 2 + 6
+	auditPut16(&ligSub, 1)
+	auditPut16(&ligSub, uint16(ligCovOff))
+	auditPut16(&ligSub, 4)
+	auditPut16(&ligSub, uint16(lsBadOff))
+	auditPut16(&ligSub, uint16(lsBadOff))
+	auditPut16(&ligSub, uint16(lsBadOff))
+	auditPut16(&ligSub, uint16(lsGoodOff))
+	ligSub.Write(cov.Bytes())
+	// Bad LigatureSet: ligCount=1, ligOff=4, ligGlyph=40, compCount=2, comp=6
+	auditPut16(&ligSub, 1)
+	auditPut16(&ligSub, 4)
+	auditPut16(&ligSub, 40)
+	auditPut16(&ligSub, 2)
+	auditPut16(&ligSub, 6)
+	// Good LigatureSet: ligCount=1, ligOff=4, ligGlyph=25, compCount=2, comp=6
+	auditPut16(&ligSub, 1)
+	auditPut16(&ligSub, 4)
+	auditPut16(&ligSub, 25)
+	auditPut16(&ligSub, 2)
+	auditPut16(&ligSub, 6)
+	lay := &otLayout{}
+	parseGSUBLigatureSubtable(ligSub.Bytes(), 0, lay, newOTParseBudget(50))
+	if len(lay.ligatures[5]) != 1 || lay.ligatures[5][0].ligGlyph != 25 {
+		t.Errorf("subsetted font GSUB ligature for GID 5 = %+v, want ligGlyph=25", lay.ligatures[5])
+	}
+
+	// 2. Reproducibility: build a GPOS table with 8 overlapping 'kern' lookups
+	//    where lookup 0..7 assign distinct values to the same pair (1, 2).
+	//    Lookup 0 MUST always win in ascending index order across 30 runs!
+	makePairSub := func(adv int16) []byte {
+		var b bytes.Buffer
+		auditPut16(&b, 1)      // fmt 1
+		auditPut16(&b, 12)     // covOff
+		auditPut16(&b, 0x0004) // vf1 = XAdvance
+		auditPut16(&b, 0)      // vf2
+		auditPut16(&b, 1)      // pairSetCount
+		auditPut16(&b, 18)     // pairSetOff
+		auditPut16(&b, 1)      // cov fmt 1
+		auditPut16(&b, 1)      // count
+		auditPut16(&b, 1)      // gid 1
+		auditPut16(&b, 1)      // pairCount
+		auditPut16(&b, 2)      // gid 2
+		auditPut16(&b, uint16(adv))
+		return b.Bytes()
+	}
+	const nLk = 8
+	var fl bytes.Buffer
+	auditPut16(&fl, 1) // featureCount = 1
+	fl.WriteString("kern")
+	auditPut16(&fl, 8) // featureOff = 8
+	auditPut16(&fl, 0) // params
+	auditPut16(&fl, nLk)
+	for i := nLk - 1; i >= 0; i-- { // intentionally reverse order in feature record!
+		auditPut16(&fl, uint16(i))
+	}
+	var ll bytes.Buffer
+	auditPut16(&ll, nLk)
+	lkBase := 2 + nLk*2
+	var lkBodies bytes.Buffer
+	for i := 0; i < nLk; i++ {
+		auditPut16(&ll, uint16(lkBase+lkBodies.Len()))
+		sub := makePairSub(int16(-10 * (i + 1)))
+		auditPut16(&lkBodies, 2) // PairPos
+		auditPut16(&lkBodies, 0) // flag
+		auditPut16(&lkBodies, 1) // subCount
+		auditPut16(&lkBodies, 8) // subOff
+		lkBodies.Write(sub)
+	}
+	ll.Write(lkBodies.Bytes())
+	var gpos bytes.Buffer
+	auditPut16(&gpos, 1)
+	auditPut16(&gpos, 0)
+	auditPut16(&gpos, 10) // scriptListOff
+	auditPut16(&gpos, 12) // featureListOff
+	auditPut16(&gpos, uint16(12+fl.Len()))
+	auditPut16(&gpos, 0) // scriptCount=0
+	gpos.Write(fl.Bytes())
+	gpos.Write(ll.Bytes())
+
+	for run := 0; run < 30; run++ {
+		tf := &ttfFont{numGlyphs: 20, tables: map[string][]byte{"GPOS": gpos.Bytes()}}
+		tf.parseGPOSKerning(newOTParseBudget(20))
+		if got := tf.kern[uint32(1)<<16|2]; got != -10 {
+			t.Fatalf("run %d: GPOS kern(1,2) = %d, want deterministic -10 from lookup 0", run, got)
+		}
+	}
+}
+
+// TestAuditSeparationNoneUncoloredPattern verifies that uncoloured tiling
+// patterns over [/Pattern [/Separation /None ...]], /None shadings with
+// /Background, and ImageMask stencils in /None paint NOTHING (never white).
+func TestAuditSeparationNoneUncoloredPattern(t *testing.T) {
+	patStm := "0 0 10 10 re f\n"
+	// Green background, then:
+	// 1. Fill & stroke an uncoloured PaintType 2 pattern with base /Separation /None
+	// 2. Paint a /Shading with /ColorSpace /CSNone and /Background [1]
+	// 3. Paint an ImageMask stencil while /CSNone is the active fill space
+	pageStm := strings.Join([]string{
+		"0 1 0 rg 0 0 100 100 re f",
+		"/CSPat cs 1 /PUncol scn 5 5 40 40 re f",
+		"/CSPat CS 1 /PUncol SCN 6 w 5 5 40 40 re S",
+		"/ShNone sh",
+		"/CSNone cs 1 scn q 40 0 0 40 50 50 cm /IM1 Do Q",
+	}, "\n") + "\n"
+
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n")
+	offs := make(map[int]int)
+	addObj := func(num int, body string) {
+		offs[num] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", num, body)
+	}
+	addObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	addObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	addObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ColorSpace << /CSNone [/Separation /None /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 0] /N 1 >>] /CSPat [/Pattern [/Separation /None /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 0] /N 1 >>]] >> /Pattern << /PUncol 5 0 R >> /Shading << /ShNone 6 0 R >> /XObject << /IM1 7 0 R >> >> /Contents 4 0 R >>")
+	addObj(4, fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(pageStm), pageStm))
+	addObj(5, fmt.Sprintf("<< /Type /Pattern /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >> /Length %d >>\nstream\n%sendstream", len(patStm), patStm))
+	addObj(6, "<< /ShadingType 2 /ColorSpace [/Separation /None /DeviceRGB << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 0] /N 1 >>] /Coords [0 0 100 100] /Background [1] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >>")
+	addObj(7, "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 1 /ImageMask true /Length 1 >>\nstream\n\x00\nendstream")
+	xref := buf.Len()
+	buf.WriteString("xref\n0 8\n0000000000 65535 f \n")
+	for i := 1; i <= 7; i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offs[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+
+	r := NewReaderOrFail(t, buf.Bytes())
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true, IncludeRasterImages: true})
+	if err != nil {
+		t.Fatalf("RenderPage: %v", err)
+	}
+	for y := 0; y < 100; y++ {
+		for x := 0; x < 100; x++ {
+			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+			if c.R != 0 || c.G != 255 || c.B != 0 {
+				t.Fatalf("/None painted non-green pixel at (%d,%d): got (%d,%d,%d), want (0,255,0)", x, y, c.R, c.G, c.B)
+			}
+		}
+	}
+}
+
+// TestAuditVerifyIncrementalChangesRejectsTamperedByteRange verifies that
+// VerifyIncrementalChanges validates the ByteRange and returns an error on
+// crafted 6-span ByteRanges instead of returning a false all-clear (nil, nil).
+func TestAuditVerifyIncrementalChangesRejectsTamperedByteRange(t *testing.T) {
+	_, signerCert, signerKey, _, _ := makeLocalSignerAndTSA(t)
+
+	doc := New()
+	p := doc.AddPage()
+	p.SetFont(Helvetica, 12)
+	p.Text(72, 72, "Original")
+	rBase := NewReaderOrFail(t, docBytes(t, doc))
+	u := Update(rBase)
+	if err := u.Sign(SignOptions{Certificate: signerCert, Key: signerKey, CertifyPermissions: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var signed bytes.Buffer
+	_, _ = u.WriteTo(&signed)
+	pdfBytes := signed.Bytes()
+
+	// Patch /ByteRange to a 6-entry array with an unsigned gap.
+	brKey := []byte("/ByteRange")
+	idx := bytes.Index(pdfBytes, brKey)
+	lbr := bytes.IndexByte(pdfBytes[idx:], '[')
+	rbr := bytes.IndexByte(pdfBytes[idx+lbr:], ']')
+	orig := pdfBytes[idx+lbr : idx+lbr+rbr+1]
+	var a, b, c, d int
+	fmt.Sscanf(string(orig), "[%d %d %d %d]", &a, &b, &c, &d)
+	six := fmt.Sprintf("[%d %d %d %d %d %d]", a, b, c, 1, c+2, d-2)
+	patched := append([]byte(nil), pdfBytes...)
+	if len(six) <= len(orig) {
+		copy(patched[idx+lbr:], six)
+		for i := idx + lbr + len(six); i < idx+lbr+rbr+1; i++ {
+			patched[i] = ' '
+		}
+	} else {
+		var tmp bytes.Buffer
+		tmp.Write(pdfBytes[:idx+lbr])
+		tmp.WriteString(six)
+		tmp.Write(pdfBytes[idx+lbr+rbr+1:])
+		patched = tmp.Bytes()
+	}
+
+	rTampered := NewReaderOrFail(t, patched)
+	sigs := rTampered.Signatures()
+	if len(sigs) != 1 {
+		t.Fatalf("expected 1 sig, got %d", len(sigs))
+	}
+	if _, err := sigs[0].VerifyIncrementalChanges(); err == nil {
+		t.Fatal("VerifyIncrementalChanges gave false all-clear on tampered 6-span ByteRange")
+	}
+}
+
+// TestAuditRepairSixDigitGen verifies that repair.go recovers object headers
+// with leading-zero six-digit generation numbers such as "1 000000 obj".
+func TestAuditRepairSixDigitGen(t *testing.T) {
+	stm := "BT /F1 12 Tf 72 720 Td (SixDigitGenRecovered) Tj ET\n"
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.7\n")
+	buf.WriteString("1 000000 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	buf.WriteString("2 000000 obj\n<< /Type /Pages /Kids [3 2 R] /Count 1 >>\nendobj\n")
+	buf.WriteString("3 000002 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n")
+	fmt.Fprintf(&buf, "4 000000 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stm), stm)
+	buf.WriteString("5 000000 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+	buf.WriteString("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n999999\n%%EOF\n")
+
+	r := NewReaderOrFail(t, buf.Bytes())
+	txt, err := r.PageText(0)
+	if err != nil || !strings.Contains(txt, "SixDigitGenRecovered") {
+		t.Fatalf("repaired 6-digit gen PageText = %q (err=%v), want SixDigitGenRecovered", txt, err)
+	}
+}

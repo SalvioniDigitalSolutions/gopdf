@@ -756,28 +756,29 @@ func (p *Page) AddStamp(x, y, w, h float64, stampName, contents string, opts Not
 	var b strings.Builder
 	fmt.Fprintf(&b, "/GS gs\n%s RG 2 w 2 2 %s %s re S\n", c.components(), fl(w-4), fl(h-4))
 	label := strings.ToUpper(stampName)
-	fontSize := h * 0.55
+	availW := w - 6
+	availH := h - 4
+	fontSize := availH * 0.65
 	if fontSize > 24 {
 		fontSize = 24
 	}
-	if fontSize < 6 {
-		fontSize = 6
-	}
-	availW := w - 10
-	if availW > 4 {
+	if availW > 0 {
 		if tw := HelveticaBold.TextWidth(label, fontSize); tw > availW && tw > 0 {
 			fontSize = fontSize * availW / tw
 		}
 	}
-	if fontSize < 4 {
-		fontSize = 4
+	if fontSize < 0.5 {
+		fontSize = 0.5
 	}
 	tw := HelveticaBold.TextWidth(label, fontSize)
 	tx := (w - tw) / 2
-	if tx < 3 {
-		tx = 3
+	if tx < 2 {
+		tx = 2
 	}
 	ty := (h - fontSize*0.72) / 2
+	if ty < 2 {
+		ty = 2
+	}
 	b.WriteString("q\n")
 	fmt.Fprintf(&b, "0 0 %s %s re W n\n", fl(w), fl(h))
 	fmt.Fprintf(&b, "BT\n/HelvB %s Tf\n%s rg\n%s %s Td\n(%s) Tj\nET\nQ\n",

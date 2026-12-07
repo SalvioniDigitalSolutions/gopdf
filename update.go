@@ -65,6 +65,17 @@ func Update(r *Reader) *Updater {
 	}
 }
 
+// objGen returns the generation number to write for num: existing direct
+// objects keep their current xref generation so existing references remain
+// valid under strict ISO 32000-1 §7.3.10 generation matching, while newly
+// allocated or object-stream objects use generation 0.
+func (u *Updater) objGen(num int) int {
+	if e, ok := u.r.xref[num]; ok && !e.inObjStm && e.offset >= 0 {
+		return e.gen
+	}
+	return 0
+}
+
 // set records a replacement for an existing object.
 func (u *Updater) set(num int, v any) {
 	if _, seen := u.changed[num]; !seen {
@@ -580,8 +591,10 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 
 	for _, num := range nums {
 		offsets[num] = ow.n
+		gen := u.objGen(num)
 		ow.obj = num
-		ow.printf("%d 0 obj\n", num)
+		ow.gen = gen
+		ow.printf("%d %d obj\n", num, gen)
 		if num == u.sigValueNum && (u.signing != nil || u.docTimestamp != nil) {
 			u.writeSignatureValue(ow, ctx, u.changed[num].(Dict))
 			ow.str("endobj\n")
@@ -625,6 +638,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		begin := func(num int) {
 			offsets[num] = ow.n
 			ow.obj = num
+			ow.gen = 0
 			nums = append(nums, num)
 			ow.printf("%d 0 obj\n", num)
 		}
@@ -637,6 +651,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	if infoNum != 0 {
 		offsets[infoNum] = ow.n
 		ow.obj = infoNum
+		ow.gen = 0
 		ow.printf("%d 0 obj\n<<", infoNum)
 		writeInfoEntry(ow, "Title", u.info.Title)
 		writeInfoEntry(ow, "Author", u.info.Author)
@@ -681,7 +696,7 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 		}
 		ow.printf("%d %d\n", nums[i], j-i+1)
 		for k := i; k <= j; k++ {
-			ow.printf("%010d 00000 n \n", offsets[nums[k]])
+			ow.printf("%010d %05d n \n", offsets[nums[k]], u.objGen(nums[k]))
 		}
 		i = j + 1
 	}
@@ -737,10 +752,11 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 		fmt.Fprintf(&index, "%d %d ", entries[i], j-i+1)
 		for k := i; k <= j; k++ {
 			off := offsets[entries[k]]
+			gen := u.objGen(entries[k])
 			data.Write([]byte{
 				1,
 				byte(off >> 24), byte(off >> 16), byte(off >> 8), byte(off),
-				0, 0,
+				byte(gen >> 8), byte(gen),
 			})
 		}
 		i = j + 1

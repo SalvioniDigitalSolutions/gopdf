@@ -158,15 +158,15 @@ func objectHeaderBefore(data []byte, at int) (num int, gen int, off int64, ok bo
 		i--
 	}
 	genStart := i + 1
-	if genStart == genEnd || genEnd-genStart > 5 {
+	if genStart == genEnd {
 		return 0, 0, 0, false
 	}
 	g := 0
 	for _, c := range data[genStart:genEnd] {
 		g = g*10 + int(c-'0')
-	}
-	if g > 65535 {
-		return 0, 0, 0, false
+		if g > 65535 {
+			return 0, 0, 0, false
+		}
 	}
 	if i < 0 || !isWS(data[i]) {
 		return 0, 0, 0, false
@@ -179,7 +179,7 @@ func objectHeaderBefore(data []byte, at int) (num int, gen int, off int64, ok bo
 		i--
 	}
 	numStart := i + 1
-	if numStart == numEnd || numEnd-numStart > 10 {
+	if numStart == numEnd {
 		return 0, 0, 0, false
 	}
 	// The number must start a token, not end a longer one.
@@ -189,8 +189,11 @@ func objectHeaderBefore(data []byte, at int) (num int, gen int, off int64, ok bo
 	n := 0
 	for _, c := range data[numStart:numEnd] {
 		n = n*10 + int(c-'0')
+		if n > maxObjects {
+			return 0, 0, 0, false
+		}
 	}
-	if n <= 0 || n > maxObjects {
+	if n <= 0 {
 		return 0, 0, 0, false
 	}
 	return n, g, int64(numStart), true

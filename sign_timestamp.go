@@ -134,8 +134,11 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 	}
 
 	hAlg := opts.Hash
+	if hAlg == crypto.SHA1 {
+		return nil, errors.New("gopdf: refusing to sign RFC 3161 timestamp with weak hash SHA-1")
+	}
 	switch hAlg {
-	case crypto.SHA1, crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_384, crypto.SHA3_512:
+	case crypto.SHA384, crypto.SHA512, crypto.SHA3_256, crypto.SHA3_384, crypto.SHA3_512:
 	default:
 		hAlg = crypto.SHA256
 	}
