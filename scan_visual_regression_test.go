@@ -478,6 +478,28 @@ func TestRealScanImprovementsBulletsSerifMonoUnderlineAndReOCR(t *testing.T) {
 	if helvWords[0].style.serif {
 		t.Errorf("expected Helvetica-metric body words to classify as serif=false")
 	}
+
+	// 7. Detected QR/barcodes protect overlapping OCR hallucinations from being
+	//    rendered or inpainted over scannable barcode modules while preserving
+	//    nearby captions underneath.
+	bcs := []ConvertedBarcode{{Format: "QR", Value: "https://example.com", X: 100, Y: 200, W: 60, H: 60}}
+	qrWords := []analyzedWord{
+		{text: "ner", inkX0: 110, inkY0: 248, inkX1: 145, inkY1: 261},     // overlaps bottom of QR
+		{text: "F", inkX0: 112, inkY0: 215, inkX1: 124, inkY1: 230},       // inside QR
+		{text: "Caption", inkX0: 105, inkY0: 270, inkX1: 155, inkY1: 282}, // cleanly below QR
+	}
+	filtered := filterWordsOverlappingBarcodes(qrWords, 595, 842, 595, 842, bcs)
+	if len(filtered) != 1 || filtered[0].text != "Caption" {
+		t.Errorf("filterWordsOverlappingBarcodes kept %+v, want only Caption", filtered)
+	}
+
+	// 8. Multilingual lowercase prose guard and accented uppercase detection.
+	if !isAllLowercaseLetters("è") || !isAllLowercaseLetters("e") || isAllLowercaseLetters("2nd") || isAllLowercaseLetters("TM") {
+		t.Errorf("unexpected isAllLowercaseLetters classification")
+	}
+	if !hasAccentedUpperRune("DISPONIBILITÀ") || hasAccentedUpperRune("FORMAZIONE") {
+		t.Errorf("unexpected hasAccentedUpperRune classification")
+	}
 }
 
 type ocrFunc func(ctx context.Context, img image.Image) (OCRPageLayout, error)

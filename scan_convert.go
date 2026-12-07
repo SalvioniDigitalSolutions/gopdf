@@ -2257,6 +2257,13 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	// Analyze local ink/background colors, tight bounds, and typography.
 	analyzed := analyzeOCRWords(img, rawWords, sl, opts.MinConfidence)
 
+	// Protect detected 1D/2D barcodes & QR codes from OCR hallucinations so
+	// spurious tokens inside barcode modules never inpaint or corrupt scannable codes.
+	if len(res.report.Barcodes) > 0 && len(analyzed) > 0 {
+		b := img.Bounds()
+		analyzed = filterWordsOverlappingBarcodes(analyzed, b.Dx(), b.Dy(), res.pageW, res.pageH, res.report.Barcodes)
+	}
+
 	// True vector preservation on upright, unskewed hybrid pages: drop any OCR
 	// word or vertical margin label overlapping existing born-digital text so
 	// preserved digital text is neither duplicated nor inpainted out.
@@ -2427,6 +2434,54 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	}
 
 	return res
+}
+
+// filterWordsOverlappingBarcodes drops OCR words that overlap any detected
+// 1D/2D barcode or QR code bounding box so OCR hallucinations inside barcode
+// modules never erase or overwrite scannable codes on the backdrop.
+func filterWordsOverlappingBarcodes(words []analyzedWord, imgW, imgH int, pageW, pageH float64, barcodes []ConvertedBarcode) []analyzedWord {
+	if len(words) == 0 || len(barcodes) == 0 || imgW <= 0 || imgH <= 0 || pageW <= 0 || pageH <= 0 {
+		return words
+	}
+	sx := pageW / float64(imgW)
+	sy := pageH / float64(imgH)
+	kept := make([]analyzedWord, 0, len(words))
+	for _, w := range words {
+		wx0 := float64(w.inkX0) * sx
+		wy0 := float64(w.inkY0) * sy
+		wx1 := float64(w.inkX1+1) * sx
+		wy1 := float64(w.inkY1+1) * sy
+		wArea := (wx1 - wx0) * (wy1 - wy0)
+		if wArea <= 0 {
+			kept = append(kept, w)
+			continue
+		}
+		overlaps := false
+		for _, bc := range barcodes {
+			if bc.W <= 0 || bc.H <= 0 {
+				continue
+			}
+			// Expand slightly (2pt) to catch edge hallucinations resting on QR
+			// finder modules without touching separate captions underneath.
+			bx0, by0 := bc.X-2, bc.Y-2
+			bx1, by1 := bc.X+bc.W+2, bc.Y+bc.H+2
+			ix0 := math.Max(wx0, bx0)
+			iy0 := math.Max(wy0, by0)
+			ix1 := math.Min(wx1, bx1)
+			iy1 := math.Min(wy1, by1)
+			if ix1 > ix0 && iy1 > iy0 {
+				inter := (ix1 - ix0) * (iy1 - iy0)
+				if inter >= wArea*0.20 {
+					overlaps = true
+					break
+				}
+			}
+		}
+		if !overlaps {
+			kept = append(kept, w)
+		}
+	}
+	return kept
 }
 
 // filterMarginTextsOverlappingDigital removes sideways vertical margin hits

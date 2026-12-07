@@ -1132,11 +1132,11 @@ func detectLineWordDecorations(img *image.NRGBA, line convLine, sl *structuralLi
 		if len(line.words) >= 2 && bodyH > 0 {
 			rc := utf8.RuneCountInString(b.text)
 			if rc >= 1 && rc <= 4 && float64(b.h) < 0.75*bodyH {
-				// Reject ordinary lowercase prose articles/prepositions ("a",
-				// "an", "in", "of", "to", ...) separated by a normal word gap
+				// Reject ordinary lowercase prose words (e.g. "a", "e", "è",
+				// "in", "of", "to", "à", "y") separated by a normal word gap
 				// so minor scan baseline jitter never turns prose into super/subscripts.
-				normalGap := i > 0 && float64(b.x0-boxes[i-1].x1) > 0.30*bodyH
-				proseWord := isCommonLowerProseWord(b.text) && normalGap
+				normalGap := i > 0 && float64(b.x0-boxes[i-1].x1) > 0.25*bodyH
+				proseWord := (isCommonLowerProseWord(b.text) || isAllLowercaseLetters(b.text)) && normalGap
 				if !proseWord && isSuperscriptToken(b.text) && float64(b.y1) < bodyBasePx-0.28*bodyH {
 					isSup = true
 				} else if !proseWord && isSubscriptToken(b.text) &&
@@ -1277,6 +1277,18 @@ func isCommonLowerProseWord(s string) bool {
 		return true
 	}
 	return false
+}
+
+func isAllLowercaseLetters(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsLower(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func isSubscriptToken(s string) bool {

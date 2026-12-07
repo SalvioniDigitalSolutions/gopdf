@@ -588,6 +588,9 @@ func finalizeLine(words []analyzedWord, scaleX, scaleY float64) (convLine, bool)
 			continue
 		}
 		if w.hasCapOrAsc {
+			if hasAccentedUpperRune(w.text) {
+				topH /= 1.22
+			}
 			capHeights = append(capHeights, topH)
 		} else if w.allLowerShort {
 			xHeights = append(xHeights, topH)
@@ -981,6 +984,20 @@ func medianFloat(vals []float64) float64 {
 		return cp[mid]
 	}
 	return 0.5 * (cp[mid-1] + cp[mid])
+}
+
+func hasAccentedUpperRune(s string) bool {
+	for _, r := range s {
+		switch r {
+		case 'À', 'Á', 'Â', 'Ã', 'Ä', 'Å', 'È', 'É', 'Ê', 'Ë',
+			'Ì', 'Í', 'Î', 'Ï', 'Ñ', 'Ò', 'Ó', 'Ô', 'Õ', 'Ö',
+			'Ù', 'Ú', 'Û', 'Ü', 'Ý', 'Ā', 'Ă', 'Ć', 'Č', 'Ď',
+			'Ē', 'Ě', 'Ğ', 'Ī', 'Ł', 'Ń', 'Ň', 'Ō', 'Ő', 'Ř',
+			'Ś', 'Š', 'Ť', 'Ū', 'Ů', 'Ű', 'Ź', 'Ż', 'Ž':
+			return true
+		}
+	}
+	return false
 }
 
 func lineYRange(l convLine) (float64, float64) {
