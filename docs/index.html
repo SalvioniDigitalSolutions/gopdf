@@ -1190,7 +1190,12 @@ offline using Go's verifier and require an explicit, non-nil
 <code>x509.NewCertPool()</code> in <code>opts.Roots</code>. Passing
 <code>nil</code> roots or an OS-backed <code>x509.SystemCertPool()</code> is
 refused so verification can never delegate to platform trust engines that
-might perform outbound AIA, OCSP or CRL network fetches.</p>
+might perform outbound AIA, OCSP or CRL network fetches.
+<code>VerifyWith</code> also loads intermediate certificates from
+<code>/DSS</code> and <code>/DSS/VRI</code>, enforces signing
+<code>KeyUsage</code>, and checks embedded CRL and OCSP revocation data
+offline; <code>VerifyTimestampWith</code> enforces
+<code>x509.ExtKeyUsageTimeStamping</code> by default.</p>
 </div>
 <p>gopdf never contacts a remote time-stamping authority or revocation server
 on its own: timestamps and <code>/DSS</code> validation data are constructed,
