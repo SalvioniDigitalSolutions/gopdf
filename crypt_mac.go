@@ -44,11 +44,12 @@ const (
 var ErrMACTampered = errors.New("gopdf: ISO/TS 32004 MAC integrity verification failed")
 
 var (
-	oidAuthData   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 2}
-	oidPDFMacData = asn1.ObjectIdentifier{1, 0, 32004, 1, 0} // ISO/TS 32004 AttachedToSig CMS unsigned attribute
-	oidHMACSHA256 = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 9}
-	oidHMACSHA384 = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 10}
-	oidHMACSHA512 = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 11}
+	oidAuthData           = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 16, 1, 2}
+	oidPDFMacData         = asn1.ObjectIdentifier{1, 0, 32004, 1, 0} // ISO/TS 32004 AttachedToSig CMS unsigned attribute
+	oidPDFSignatureDigest = asn1.ObjectIdentifier{1, 0, 32004, 1, 1} // ISO/TS 32004 signature value digest authenticated attribute
+	oidHMACSHA256         = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 9}
+	oidHMACSHA384         = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 10}
+	oidHMACSHA512         = asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 11}
 )
 
 const (
@@ -72,18 +73,22 @@ func (r *Reader) HasMAC() bool {
 }
 
 // MACRequired reports whether the document's /Encrypt dictionary mandates
-// ISO/TS 32004:2024 MAC integrity protection (V=5/R=6 with permission bit 13
-// cleared to 0, or /KDFSalt present).
+// ISO/TS 32004:2024 MAC integrity protection (V>=5 with permission bit 13
+// cleared to 0 in /P or authenticated public-key recipient permissions, or
+// /KDFSalt present).
 func (r *Reader) MACRequired() bool {
 	enc, ok := r.resolve(r.trailer["Encrypt"]).(Dict)
 	if !ok {
 		return false
 	}
 	v, _ := toInt(r.resolve(enc["V"]))
-	if v < 5 {
+	if v < 5 && (r.crypt == nil || r.crypt.r < 5) {
 		return false
 	}
 	if _, ok := r.resolve(enc["KDFSalt"]).(String); ok {
+		return true
+	}
+	if r.crypt != nil && r.crypt.hasRecipPerms && (r.crypt.recipPerms&(1<<12)) == 0 {
 		return true
 	}
 	if pVal, ok := toInt(r.resolve(enc["P"])); ok {
@@ -182,11 +187,20 @@ func (r *Reader) verifyAttachedToSigMAC(salt []byte) error {
 	if len(macBlob) == 0 {
 		return fmt.Errorf("%w: signature is missing ISO/TS 32004 PDF MAC attribute", ErrMACTampered)
 	}
-	return r.verifyMACBlob(macBlob, best.ByteRange, salt)
+	if err := r.verifyMACBlobWithSig(macBlob, best.ByteRange, salt, sd.SignerInfos[0].Signature); err != nil {
+		return err
+	}
+	if err := best.Verify(); err != nil {
+		return fmt.Errorf("%w: attached signature integrity verification failed: %v", ErrMACTampered, err)
+	}
+	return nil
 }
 
 func (r *Reader) verifyMACBlob(blob []byte, br []int, salt []byte) error {
+	return r.verifyMACBlobWithSig(blob, br, salt, nil)
+}
 
+func (r *Reader) verifyMACBlobWithSig(blob []byte, br []int, salt, sigValue []byte) error {
 	var ci contentInfo
 	if _, err := asn1.Unmarshal(blob, &ci); err != nil || !ci.ContentType.Equal(oidAuthData) {
 		return fmt.Errorf("%w: malformed CMS AuthenticatedData ContentInfo", ErrMACTampered)
@@ -238,17 +252,39 @@ func (r *Reader) verifyMACBlob(blob []byte, br []int, salt []byte) error {
 	if _, err := asn1.Unmarshal(seqAttrs, &attrs); err != nil {
 		return fmt.Errorf("%w: malformed authAttrs: %v", ErrMACTampered, err)
 	}
-	var gotDigest []byte
+	var (
+		gotDigest    []byte
+		gotSigDigest []byte
+		hasSigDigest bool
+	)
 	for _, a := range attrs {
-		if a.Type.Equal(oidMessageDigest) {
+		switch {
+		case a.Type.Equal(oidMessageDigest):
 			var d []byte
 			if _, err := asn1.Unmarshal(a.Values.Bytes, &d); err == nil {
 				gotDigest = d
 			}
+		case a.Type.Equal(oidPDFSignatureDigest):
+			var d []byte
+			if _, err := asn1.Unmarshal(a.Values.Bytes, &d); err != nil {
+				return fmt.Errorf("%w: malformed signatureDigest attribute", ErrMACTampered)
+			}
+			gotSigDigest = d
+			hasSigDigest = true
 		}
 	}
 	if !hmac.Equal(gotDigest, fileDigest) {
 		return fmt.Errorf("%w: document digest mismatch", ErrMACTampered)
+	}
+	if hasSigDigest {
+		if len(sigValue) == 0 {
+			return fmt.Errorf("%w: signature digest present without signature value", ErrMACTampered)
+		}
+		sh := newDigest()
+		sh.Write(sigValue)
+		if !hmac.Equal(gotSigDigest, sh.Sum(nil)) {
+			return fmt.Errorf("%w: signature digest mismatch", ErrMACTampered)
+		}
 	}
 
 	// RFC 5652 §9.2: MAC is computed over DER SET OF (tag 0x31) of authAttrs.
@@ -341,6 +377,13 @@ func hkdfExpand(prk []byte, hFn func() hash.Hash, info []byte, length int) []byt
 // buildPDFMACAuthData builds the RFC 5652 §9 CMS AuthenticatedData token for
 // ISO/TS 32004:2024 over fileDigest.
 func buildPDFMACAuthData(fileKey, salt, fileDigest []byte, alg MACAlgorithm) ([]byte, error) {
+	return buildPDFMACAuthDataWithSigDigest(fileKey, salt, fileDigest, nil, alg)
+}
+
+// buildPDFMACAuthDataWithSigDigest builds an RFC 5652 §9 CMS AuthenticatedData
+// token over fileDigest and, when non-empty, binds sigDigest (digest of
+// SignerInfo.Signature) into the authenticated attributes for /AttachedToSig.
+func buildPDFMACAuthDataWithSigDigest(fileKey, salt, fileDigest, sigDigest []byte, alg MACAlgorithm) ([]byte, error) {
 	macOID, digOID, hFn, keyLen := macAlgParams(alg)
 	macKey := make([]byte, keyLen)
 	if _, err := rand.Read(macKey); err != nil {
@@ -378,11 +421,19 @@ func buildPDFMACAuthData(fileKey, salt, fileDigest []byte, alg MACAlgorithm) ([]
 	if err != nil {
 		return nil, err
 	}
-	var encodedAttrs [][]byte
-	for _, a := range []attribute{
+	attrList := []attribute{
 		{Type: oidContentType, Values: ctVal},
 		{Type: oidMessageDigest, Values: mdVal},
-	} {
+	}
+	if len(sigDigest) > 0 {
+		sdVal, err := rawAttrVal(sigDigest)
+		if err != nil {
+			return nil, err
+		}
+		attrList = append(attrList, attribute{Type: oidPDFSignatureDigest, Values: sdVal})
+	}
+	var encodedAttrs [][]byte
+	for _, a := range attrList {
 		b, err := asn1.Marshal(a)
 		if err != nil {
 			return nil, err
@@ -451,7 +502,7 @@ func findUnsignedPDFMacAttr(ua asn1.RawValue) []byte {
 	return nil
 }
 
-// macSaltAndAlg extracts the /Encrypt /KDFSalt and preferred MACAlgorithm from
+// macSaltAndAlg extracts the /Encrypt /KDFSalt and active MACAlgorithm from
 // an encrypted Reader for ISO/TS 32004 incremental updates and AttachedToSig.
 func (r *Reader) macSaltAndAlg() ([]byte, MACAlgorithm, bool) {
 	if r == nil || r.crypt == nil || !r.MACRequired() {
@@ -465,7 +516,90 @@ func (r *Reader) macSaltAndAlg() ([]byte, MACAlgorithm, bool) {
 	if !ok || len(saltStr) < 16 {
 		return nil, MACNone, false
 	}
-	return []byte(saltStr), MACSHA256, true
+	return []byte(saltStr), r.detectMACAlgorithm(), true
+}
+
+func (r *Reader) detectMACAlgorithm() MACAlgorithm {
+	if authCode, ok := r.resolve(r.trailer["AuthCode"]).(Dict); ok {
+		if loc, _ := r.resolve(authCode["MACLocation"]).(Name); loc == "AttachedToSig" {
+			sigs := r.Signatures()
+			var best *Signature
+			var bestEnd int64
+			for i := range sigs {
+				br := sigs[i].ByteRange
+				if len(br) != 4 || br[0] != 0 {
+					continue
+				}
+				end := int64(br[2] + br[3])
+				if end >= bestEnd {
+					bestEnd = end
+					best = &sigs[i]
+				}
+			}
+			if best != nil {
+				if sd, err := parseCMSSignedData(best.blob); err == nil && len(sd.SignerInfos) > 0 {
+					if macBlob := findUnsignedPDFMacAttr(sd.SignerInfos[0].UnsignedAttrs); len(macBlob) > 0 {
+						if alg, ok := macAlgorithmFromBlob(macBlob); ok {
+							return alg
+						}
+					}
+				}
+			}
+		} else {
+			if arr, ok := r.resolve(authCode["ByteRange"]).(Array); ok && len(arr) == 4 {
+				br := make([]int, 4)
+				allInt := true
+				for i, e := range arr {
+					v, ok := toInt(r.resolve(e))
+					if !ok {
+						allInt = false
+						break
+					}
+					br[i] = v
+				}
+				if allInt && r.validateByteRangeOnReader(br) == nil {
+					if rawGap, err := r.readAtRange(int64(br[1]), int64(br[2]-br[1])); err == nil &&
+						len(rawGap) >= 2 && rawGap[0] == '<' && rawGap[len(rawGap)-1] == '>' {
+						if blob, ok := decodeHexString(rawGap[1 : len(rawGap)-1]); ok && len(blob) > 0 {
+							if alg, ok := macAlgorithmFromBlob(blob); ok {
+								return alg
+							}
+						}
+					}
+				}
+			}
+			if macStr, ok := r.resolve(authCode["MAC"]).(String); ok && len(macStr) > 0 {
+				if alg, ok := macAlgorithmFromBlob([]byte(macStr)); ok {
+					return alg
+				}
+			}
+		}
+	}
+	if r.crypt != nil && r.crypt.macAlg != MACNone {
+		return r.crypt.macAlg
+	}
+	return MACSHA256
+}
+
+func macAlgorithmFromBlob(blob []byte) (MACAlgorithm, bool) {
+	var ci contentInfo
+	if _, err := asn1.Unmarshal(blob, &ci); err != nil || !ci.ContentType.Equal(oidAuthData) {
+		return MACNone, false
+	}
+	var ad cmsAuthenticatedData
+	if _, err := asn1.Unmarshal(ci.Content.Bytes, &ad); err != nil {
+		return MACNone, false
+	}
+	switch {
+	case ad.MacAlgorithm.Algorithm.Equal(oidHMACSHA256):
+		return MACSHA256, true
+	case ad.MacAlgorithm.Algorithm.Equal(oidHMACSHA384):
+		return MACSHA384, true
+	case ad.MacAlgorithm.Algorithm.Equal(oidHMACSHA512):
+		return MACSHA512, true
+	default:
+		return MACNone, false
+	}
 }
 
 // patchPDFMAC locates the /AuthCode placeholder in file, fills in /ByteRange,

@@ -47,32 +47,48 @@ func (f *Font) WithCustomCMap(cmapName string, vertical bool) *Font {
 	if f == nil || f.ttf == nil {
 		return f
 	}
-	if cmapName == "" {
-		cmapName = "GOPDF-UTF16-H"
+	clean := sanitizeName(cmapName)
+	if clean == "" {
+		clean = "GOPDF-UTF16-H"
 		if vertical {
-			cmapName = "GOPDF-UTF16-V"
+			clean = "GOPDF-UTF16-V"
 		}
 	}
 	cp := *f
-	cp.customCMap = sanitizeName(cmapName)
+	cp.customCMap = clean
 	cp.predefCMap = ""
 	cp.vertical = vertical
 	return &cp
 }
 
-// WithPredefinedCMap returns a copy of an embedded CID font declaring a
+// WithPredefinedCMap returns a copy of an embedded CID font configured for a
 // predefined ISO 32000-1 Table 118 CMap name (such as "Identity-H",
 // "Identity-V", "UniJIS-UTF16-H", "UniGB-UTF16-H", "UniCNS-UTF16-H", or
-// "UniKS-UTF16-H") together with its matching /CIDSystemInfo ROS.
+// "UniKS-UTF16-H"). Unknown or invalid CMap names are ignored. Because embedded
+// TrueType/OpenType font programs are indexed by their own glyph IDs
+// (Adobe-Identity-0) rather than a CJK ROS CID ordering, non-Identity
+// predefined CMaps preserve their horizontal/vertical writing mode and
+// serialize with Identity-H/Identity-V and matching GID codes so both external
+// viewers and gopdf render every glyph accurately.
 func (f *Font) WithPredefinedCMap(cmapName string) *Font {
 	if f == nil || f.ttf == nil || cmapName == "" {
 		return f
 	}
+	clean := sanitizeName(cmapName)
+	if clean == "" || clean != cmapName {
+		return f
+	}
+	spec, ok := lookupPredefinedCMap(Name(clean))
+	if !ok {
+		return f
+	}
 	cp := *f
-	cp.predefCMap = cmapName
 	cp.customCMap = ""
-	if spec, ok := lookupPredefinedCMap(Name(cmapName)); ok {
-		cp.vertical = spec.vertical
+	cp.vertical = spec.vertical
+	if spec.vertical {
+		cp.predefCMap = "Identity-V"
+	} else {
+		cp.predefCMap = "Identity-H"
 	}
 	return &cp
 }
@@ -169,7 +185,9 @@ func (f *Font) TextWidth(s string, size float64) float64 {
 		prev, first := uint16(0), true
 		for _, r := range s {
 			gid := f.ttf.cmap[r]
-			total += f.ttf.toEm(int(f.ttf.advances[gid]))
+			if int(gid) < len(f.ttf.advances) {
+				total += f.ttf.toEm(int(f.ttf.advances[gid]))
+			}
 			if !first {
 				total += f.ttf.toEm(f.ttf.kerning(prev, gid))
 			}

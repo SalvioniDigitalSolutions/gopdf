@@ -93,6 +93,20 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	}
 	if f.ftype == "Btn" && f.flags&(1<<16) == 0 {
 		ow.printf(" /V /%s /DV /%s", escapeName(f.value), escapeName(f.value))
+	} else if f.ftype == "Ch" && f.flags&(1<<21) != 0 && strings.Contains(f.value, "\n") {
+		ow.str(" /V [")
+		first := true
+		for _, part := range strings.Split(f.value, "\n") {
+			if part == "" {
+				continue
+			}
+			if !first {
+				ow.str(" ")
+			}
+			ow.pdfString(part)
+			first = false
+		}
+		ow.str("]")
 	} else if f.ftype != "Sig" && f.ftype != "Btn" {
 		ow.str(" /V ")
 		ow.pdfString(f.value)

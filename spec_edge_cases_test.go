@@ -1004,13 +1004,14 @@ func TestExtendedPDF20AFAndJPXPart2CodestreamMarkers(t *testing.T) {
 		binary.Write(&mctOff, binary.BigEndian, math.Float32bits(f))
 	}
 	jpxReadMCT(&params, mctOff.Bytes())
-	// MCC idx=1: 1 stage, inputs=[0,1], outputs=[0,1], decorIdx=1, offsetIdx=2
+	// MCC idx=1: 1 stage (Xmcc=1 decorrelation array), inputs=[0,1], outputs=[0,1],
+	// Tmcc (ISO/IEC 15444-2 Table A.26): rev=0, offsetIdx=2, decorIdx=1.
 	mccBody := []byte{
 		0, 0, 1, 0, 0, 0, 1, // Zmcc, Imcc=1, Ymcc, Qmcc=1
-		0,          // flags (irreversible)
+		1,          // Xmcc=1 (decorrelation array)
 		0, 2, 0, 1, // 2 inputs: 0, 1
 		0, 2, 0, 1, // 2 outputs: 0, 1
-		1, 2, 0, // decorIdx=1, offsetIdx=2, flags=0
+		0, 2, 1, // rev=0, offsetIdx=2, decorIdx=1
 	}
 	jpxReadMCC(&params, mccBody)
 	jpxReadMCO(&params, []byte{1, 1}) // 1 stage: MCC 1

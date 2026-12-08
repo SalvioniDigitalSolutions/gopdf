@@ -279,30 +279,25 @@ func (u *Updater) prepareDocumentTimestamp() error {
 		"F":       int64(132),
 	})
 
-	rootRef, ok := u.r.trailer["Root"].(Ref)
-	if !ok {
-		return errors.New("gopdf: the catalog is not an indirect object")
+	catNum, root, err := u.catalogForEdit()
+	if err != nil {
+		return err
 	}
-	root, ok := u.r.resolve(rootRef).(Dict)
-	if !ok {
-		return errors.New("gopdf: document has no catalog")
-	}
-	acro, _ := u.r.resolve(root["AcroForm"]).(Dict)
+	acro, _ := u.resolveForEdit(root["AcroForm"]).(Dict)
 	newAcro := cloneDict(acro)
-	fields, _ := u.r.resolve(newAcro["Fields"]).(Array)
+	fields, _ := u.resolveForEdit(newAcro["Fields"]).(Array)
 	newAcro["Fields"] = append(append(Array{}, fields...), Ref{Num: u.sigFieldNum})
 	newAcro["SigFlags"] = int64(3)
 
-	newRoot := cloneDict(root)
-	newRoot["AcroForm"] = newAcro
-	u.set(rootRef.Num, newRoot)
+	root["AcroForm"] = newAcro
+	u.set(catNum, root)
 
 	pageNum, ok := u.r.pageObjectNumber(0)
 	if !ok {
 		return errors.New("gopdf: the first page is not an indirect object")
 	}
 	pageDict := cloneDict(u.pageDict(pageNum, 0))
-	annots, _ := u.r.resolve(pageDict["Annots"]).(Array)
+	annots, _ := u.resolveForEdit(pageDict["Annots"]).(Array)
 	pageDict["Annots"] = append(append(Array{}, annots...), Ref{Num: u.sigFieldNum})
 	u.set(pageNum, pageDict)
 	return nil

@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"sort"
+	"sync"
 )
 
 // OpenType Variable Fonts (fvar, avar, gvar) and Color Fonts (CPAL, COLR v0).
@@ -43,6 +45,67 @@ type otVarData struct {
 	axes      []VariationAxis
 	avar      [][]avarPair // per-axis segment maps
 	varCoords []float64    // active normalized coords in [-1, 1] per axis
+
+	// Immutable default (origin) metrics captured at parse time so chained
+	// WithVariations calls always apply deltas relative to the font's defaults.
+	hasBaseMetrics bool
+	baseAdvances   []uint16
+	baseAscent     int
+	baseDescent    int
+	baseCapHeight  int
+
+	// Cached variation subtables parsed once per font rather than per glyph.
+	hvarStore        *otItemVarStore
+	hvarParsed       bool
+	vvarStore        *otItemVarStore
+	vvarParsed       bool
+	mvarStore        *otItemVarStore
+	mvarParsed       bool
+	gvarShared       [][]float64
+	gvarSharedParsed bool
+}
+
+// colorBitmapCache memoizes decoded sbix/CBDT colour bitmap glyphs with a
+// memory budget so repeated glyph draws do not re-decode PNGs.
+type colorBitmapCache struct {
+	mu      sync.Mutex
+	entries map[uint16]colorBitmapEntry
+	pixels  int64
+}
+
+type colorBitmapEntry struct {
+	img image.Image
+	ok  bool
+}
+
+const (
+	maxColorBitmapDim         = 2048
+	maxColorBitmapPixels      = 4 * 1024 * 1024  // 4M pixels (~16 MB RGBA) per glyph
+	maxColorBitmapCachePixels = 16 * 1024 * 1024 // 16M pixels (~64 MB RGBA) total cache per font
+	maxColorBitmapCacheCount  = 256
+	maxCBLCSubtables          = 65536
+	maxItemVarStoreRegionIdxs = 65536
+)
+
+func newColorBitmapCache() *colorBitmapCache {
+	return &colorBitmapCache{entries: make(map[uint16]colorBitmapEntry)}
+}
+
+type cblcSubRange struct {
+	firstGID uint16
+	lastGID  uint16
+	subOff   int
+}
+
+type cblcStrike struct {
+	ppem        int
+	origIdx     int
+	subs        []cblcSubRange
+	overlapping bool
+}
+
+type otCBLCIndex struct {
+	strikes []cblcStrike
 }
 
 type colrBaseRec struct {
@@ -125,44 +188,76 @@ func (f *Font) WithVariations(coords map[string]float64) *Font {
 	norm := f.ttf.normalizeVarCoords(coords)
 	ttfCopy := *f.ttf
 	vdCopy := *f.ttf.varData
+	if !vdCopy.hasBaseMetrics {
+		vdCopy.hasBaseMetrics = true
+		vdCopy.baseAscent = f.ttf.ascent
+		vdCopy.baseDescent = f.ttf.descent
+		vdCopy.baseCapHeight = f.ttf.capHeight
+		if len(f.ttf.advances) > 0 {
+			vdCopy.baseAdvances = append([]uint16(nil), f.ttf.advances...)
+		}
+	}
 	vdCopy.varCoords = norm
 	ttfCopy.varData = &vdCopy
-	// Update advance widths via HVAR (works for both CFF2 and TrueType variable
-	// fonts) or fallback to gvar phantom-point width deltas.
-	if len(f.ttf.advances) > 0 && (f.ttf.tables["HVAR"] != nil || f.ttf.tables["gvar"] != nil) {
-		adv := make([]uint16, len(f.ttf.advances))
-		copy(adv, f.ttf.advances)
-		hasHVAR := f.ttf.tables["HVAR"] != nil
-		for gid := 0; gid < len(adv); gid++ {
-			var dw float64
+
+	// Reset metrics to immutable defaults before applying deltas for norm.
+	ttfCopy.ascent = vdCopy.baseAscent
+	ttfCopy.descent = vdCopy.baseDescent
+	ttfCopy.capHeight = vdCopy.baseCapHeight
+	if len(vdCopy.baseAdvances) > 0 {
+		adv := make([]uint16, len(vdCopy.baseAdvances))
+		copy(adv, vdCopy.baseAdvances)
+		if ttfCopy.hasActiveVariations() && (f.ttf.tables["HVAR"] != nil || f.ttf.tables["gvar"] != nil) {
+			hasHVAR := f.ttf.tables["HVAR"] != nil
+			var hvarVS *otItemVarStore
+			var hvar []byte
+			var advMapOff int
 			if hasHVAR {
-				dw = ttfCopy.hvarAdvanceDelta(uint16(gid))
+				hvar = f.ttf.tables["HVAR"]
+				if len(hvar) >= 20 && be16(hvar, 0) == 1 {
+					advMapOff = int(be32(hvar, 8))
+					hvarVS = ttfCopy.getHVARStore()
+				}
 			} else {
-				dw = ttfCopy.gvarAdvanceDelta(uint16(gid))
+				// Pre-populate cached gvar shared tuples once outside the glyph loop.
+				_ = ttfCopy.getGvarSharedTuples()
 			}
-			if dw != 0 {
-				nw := int(adv[gid]) + int(math.Round(dw))
-				if nw < 0 {
-					nw = 0
+			for gid := 0; gid < len(adv); gid++ {
+				var dw float64
+				if hasHVAR {
+					if hvarVS != nil {
+						if outer, inner, ok := lookupDeltaSetIndexMap(hvar, advMapOff, uint16(gid)); ok {
+							dw = hvarVS.evalDelta(outer, inner, vdCopy.varCoords)
+						}
+					}
+				} else {
+					dw = ttfCopy.gvarAdvanceDelta(uint16(gid))
 				}
-				if nw > 65535 {
-					nw = 65535
+				if dw != 0 {
+					nw := int(adv[gid]) + int(math.Round(dw))
+					if nw < 0 {
+						nw = 0
+					}
+					if nw > 65535 {
+						nw = 65535
+					}
+					adv[gid] = uint16(nw)
 				}
-				adv[gid] = uint16(nw)
 			}
 		}
 		ttfCopy.advances = adv
 	}
-	// Apply MVAR global font metric deltas (ascender, descender, cap height).
-	if f.ttf.tables["MVAR"] != nil {
+	// Apply MVAR global font metric deltas (ascender, descender, cap height)
+	// relative to immutable defaults.
+	if ttfCopy.hasActiveVariations() && f.ttf.tables["MVAR"] != nil {
 		if d := ttfCopy.mvarMetricDelta("hasc"); d != 0 {
-			ttfCopy.ascent += int(math.Round(d))
+			ttfCopy.ascent = vdCopy.baseAscent + int(math.Round(d))
 		}
 		if d := ttfCopy.mvarMetricDelta("hdsc"); d != 0 {
-			ttfCopy.descent += int(math.Round(d))
+			ttfCopy.descent = vdCopy.baseDescent + int(math.Round(d))
 		}
 		if d := ttfCopy.mvarMetricDelta("cpht"); d != 0 {
-			ttfCopy.capHeight += int(math.Round(d))
+			ttfCopy.capHeight = vdCopy.baseCapHeight + int(math.Round(d))
 		}
 	}
 	cp := *f
@@ -246,6 +341,12 @@ func (f *ttfFont) hasActiveVariations() bool {
 func (f *ttfFont) parseVariationAndColorTables() {
 	f.parseFvarAvar()
 	f.parseCPALCOLR()
+	if f.tables["CBLC"] != nil {
+		f.cblcIndex = parseCBLCIndex(f.tables["CBLC"])
+	}
+	if f.tables["sbix"] != nil || (f.tables["CBLC"] != nil && f.tables["CBDT"] != nil) {
+		f.bitmapCache = newColorBitmapCache()
+	}
 }
 
 // --- fvar & avar ---
@@ -271,7 +372,16 @@ func (f *ttfFont) parseFvarAvar() {
 			Max:     float64(int32(be32(fvar, rec+12))) / 65536.0,
 		}
 	}
-	vd := &otVarData{axes: axes}
+	vd := &otVarData{
+		axes:           axes,
+		hasBaseMetrics: true,
+		baseAscent:     f.ascent,
+		baseDescent:    f.descent,
+		baseCapHeight:  f.capHeight,
+	}
+	if len(f.advances) > 0 {
+		vd.baseAdvances = append([]uint16(nil), f.advances...)
+	}
 
 	// Optional avar table (axis variation segment maps).
 	if avar := f.tables["avar"]; len(avar) >= 8 {
@@ -298,6 +408,11 @@ func (f *ttfFont) parseFvarAvar() {
 		}
 	}
 	f.varData = vd
+	// Pre-parse variation stores and gvar shared tuples once per font.
+	_ = f.getHVARStore()
+	_ = f.getVVARStore()
+	_ = f.getMVARStore()
+	_ = f.getGvarSharedTuples()
 }
 
 func (f *ttfFont) normalizeVarCoords(coords map[string]float64) []float64 {
@@ -352,14 +467,42 @@ func applyAvarSegmentMap(v float64, pairs []avarPair) float64 {
 
 // --- gvar (Glyph Variations) ---
 
+func (f *ttfFont) getGvarSharedTuples() [][]float64 {
+	if f == nil || f.varData == nil {
+		return nil
+	}
+	if f.varData.gvarSharedParsed {
+		return f.varData.gvarShared
+	}
+	f.varData.gvarSharedParsed = true
+	gvar := f.tables["gvar"]
+	if len(gvar) < 20 {
+		return nil
+	}
+	axisCount := int(be16(gvar, 4))
+	sharedCount := int(be16(gvar, 6))
+	sharedOff := int(be32(gvar, 8))
+	if axisCount <= 0 || sharedCount <= 0 || sharedOff+sharedCount*axisCount*2 > len(gvar) {
+		return nil
+	}
+	sharedTuples := make([][]float64, sharedCount)
+	for i := 0; i < sharedCount; i++ {
+		tup := make([]float64, axisCount)
+		for a := 0; a < axisCount; a++ {
+			tup[a] = float64(int16(be16(gvar, sharedOff+(i*axisCount+a)*2))) / 16384.0
+		}
+		sharedTuples[i] = tup
+	}
+	f.varData.gvarShared = sharedTuples
+	return sharedTuples
+}
+
 func (f *ttfFont) gvarGlyphData(gid uint16) (data []byte, axisCount int, sharedTuples [][]float64, ok bool) {
 	gvar := f.tables["gvar"]
 	if len(gvar) < 20 || f.varData == nil || len(f.varData.varCoords) == 0 {
 		return nil, 0, nil, false
 	}
 	axisCount = int(be16(gvar, 4))
-	sharedCount := int(be16(gvar, 6))
-	sharedOff := int(be32(gvar, 8))
 	glyphCount := int(be16(gvar, 12))
 	flags := be16(gvar, 14)
 	dataArrOff := int(be32(gvar, 16))
@@ -383,22 +526,21 @@ func (f *ttfFont) gvarGlyphData(gid uint16) (data []byte, axisCount int, sharedT
 	if end <= start || dataArrOff+end > len(gvar) {
 		return nil, 0, nil, false
 	}
-	if sharedCount > 0 && sharedOff+sharedCount*axisCount*2 <= len(gvar) {
-		sharedTuples = make([][]float64, sharedCount)
-		for i := 0; i < sharedCount; i++ {
-			tup := make([]float64, axisCount)
-			for a := 0; a < axisCount; a++ {
-				tup[a] = float64(int16(be16(gvar, sharedOff+(i*axisCount+a)*2))) / 16384.0
-			}
-			sharedTuples[i] = tup
-		}
-	}
+	sharedTuples = f.getGvarSharedTuples()
 	return gvar[dataArrOff+start : dataArrOff+end], axisCount, sharedTuples, true
 }
 
 // gvarDeltas computes accumulated (dx, dy) deltas for numPts glyph points plus
-// the 4 phantom points (numPts+4 total).
+// the 4 phantom points (numPts+4 total) without contour IUP.
 func (f *ttfFont) gvarDeltas(gid uint16, numPts int) ([]float64, []float64, bool) {
+	return f.gvarDeltasWithIUP(gid, numPts, nil, nil, nil)
+}
+
+// gvarDeltasWithIUP computes accumulated (dx, dy) deltas for numPts glyph
+// points plus the 4 phantom points (numPts+4 total). When origX, origY, and
+// contourEnds are provided, sparse-point tuples run OpenType IUP
+// (Interpolation of Untouched Points) per contour independently on X and Y.
+func (f *ttfFont) gvarDeltasWithIUP(gid uint16, numPts int, origX, origY []float64, contourEnds []int) ([]float64, []float64, bool) {
 	gd, axisCount, sharedTuples, ok := f.gvarGlyphData(gid)
 	if !ok || len(gd) < 4 {
 		return nil, nil, false
@@ -427,6 +569,9 @@ func (f *ttfFont) gvarDeltas(gid uint16, numPts int) ([]float64, []float64, bool
 	hdrPos := 4
 	coords := f.varData.varCoords
 	anyApplied := false
+	doIUP := len(origX) >= numPts && len(origY) >= numPts && len(contourEnds) > 0
+	var tx, ty []float64
+	var touched []bool
 
 	for t := 0; t < tupleCount; t++ {
 		if hdrPos+4 > len(gd) {
@@ -503,6 +648,36 @@ func (f *ttfFont) gvarDeltas(gid uint16, numPts int) ([]float64, []float64, bool
 				dx[i] += float64(xD[i]) * scalar
 				dy[i] += float64(yD[i]) * scalar
 			}
+		} else if doIUP {
+			if tx == nil {
+				tx = make([]float64, totalPts)
+				ty = make([]float64, totalPts)
+				touched = make([]bool, totalPts)
+			} else {
+				clear(tx)
+				clear(ty)
+				clear(touched)
+			}
+			for i, ptIdx := range pts {
+				if ptIdx >= 0 && ptIdx < totalPts && i < len(xD) {
+					tx[ptIdx] = float64(xD[i])
+					ty[ptIdx] = float64(yD[i])
+					touched[ptIdx] = true
+				}
+			}
+			start := 0
+			for _, end := range contourEnds {
+				if end < start || end >= numPts {
+					break
+				}
+				gvarIUPContourAxis(origX, tx, touched, start, end)
+				gvarIUPContourAxis(origY, ty, touched, start, end)
+				start = end + 1
+			}
+			for i := 0; i < totalPts; i++ {
+				dx[i] += tx[i] * scalar
+				dy[i] += ty[i] * scalar
+			}
 		} else {
 			for i, ptIdx := range pts {
 				if ptIdx >= 0 && ptIdx < totalPts && i < len(xD) {
@@ -513,6 +688,65 @@ func (f *ttfFont) gvarDeltas(gid uint16, numPts int) ([]float64, []float64, bool
 		}
 	}
 	return dx, dy, anyApplied
+}
+
+// gvarIUPContourAxis performs OpenType gvar Interpolation of Untouched Points
+// (ISO/IEC 14496-22) along a single coordinate axis for contour [start..end].
+func gvarIUPContourAxis(coords, deltas []float64, touched []bool, start, end int) {
+	var tIdxs []int
+	for i := start; i <= end; i++ {
+		if touched[i] {
+			tIdxs = append(tIdxs, i)
+		}
+	}
+	switch len(tIdxs) {
+	case 0:
+		return
+	case 1:
+		d := deltas[tIdxs[0]]
+		for i := start; i <= end; i++ {
+			if !touched[i] {
+				deltas[i] = d
+			}
+		}
+		return
+	}
+	n := len(tIdxs)
+	nextIdx := func(i int) int {
+		if i == end {
+			return start
+		}
+		return i + 1
+	}
+	for t := 0; t < n; t++ {
+		p1 := tIdxs[t]
+		p2 := tIdxs[(t+1)%n]
+		c1, d1 := coords[p1], deltas[p1]
+		c2, d2 := coords[p2], deltas[p2]
+		if c1 > c2 {
+			c1, c2 = c2, c1
+			d1, d2 = d2, d1
+		}
+		for k := nextIdx(p1); k != p2; k = nextIdx(k) {
+			if c1 == c2 {
+				if d1 == d2 {
+					deltas[k] = d1
+				} else {
+					deltas[k] = 0
+				}
+				continue
+			}
+			ck := coords[k]
+			switch {
+			case ck <= c1:
+				deltas[k] = d1
+			case ck >= c2:
+				deltas[k] = d2
+			default:
+				deltas[k] = d1 + (d2-d1)*(ck-c1)/(c2-c1)
+			}
+		}
+	}
 }
 
 func (f *ttfFont) gvarAdvanceDelta(gid uint16) float64 {
@@ -892,26 +1126,133 @@ func (f *ttfFont) colrPaletteColor(palIdx uint16, alpha float64, fg [3]float64, 
 	return [3]float64{0, 0, 0}, alpha, false
 }
 
-func (f *ttfFont) parseColrColorLine(off int, fg [3]float64, fgAlpha float64) (uint8, []colrStop) {
+func (f *ttfFont) parseColrColorLine(off int, isVar bool, fg [3]float64, fgAlpha float64) (uint8, []colrStop) {
 	d := f.colorData.v1Raw
 	if off < 0 || off+3 > len(d) {
 		return 0, nil
 	}
 	extend := d[off]
 	nStops := int(be16(d, off+1))
-	if nStops <= 0 || off+3+nStops*6 > len(d) {
+	stride := 6
+	if isVar {
+		stride = 10 // VarColorStop appends uint32 varIndexBase
+	}
+	if nStops <= 0 || off+3+nStops*stride > len(d) {
 		return extend, nil
 	}
 	stops := make([]colrStop, nStops)
 	for i := 0; i < nStops; i++ {
-		rec := off + 3 + i*6
+		rec := off + 3 + i*stride
 		pos := f2dot14(d, rec)
 		palIdx := be16(d, rec+2)
 		alpha := f2dot14(d, rec+4)
 		rgb, a, _ := f.colrPaletteColor(palIdx, alpha, fg, fgAlpha)
 		stops[i] = colrStop{pos: pos, rgb: rgb, a: a}
 	}
+	sort.SliceStable(stops, func(i, j int) bool { return stops[i].pos < stops[j].pos })
 	return extend, stops
+}
+
+// parseColrV1Transform decodes COLR v1 affine transform paint nodes
+// (formats 12..31: Transform, Translate, Scale*, Rotate*, Skew*), returning
+// the child paint offset and local transformation matrix.
+func parseColrV1Transform(d []byte, off int) (child int, m matrix, ok bool) {
+	if off < 0 || off >= len(d) {
+		return 0, matrix{}, false
+	}
+	switch d[off] {
+	case 12, 13: // PaintTransform / PaintVarTransform
+		if off+7 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		tOff := off + be24(d, off+4)
+		if tOff+24 > len(d) {
+			return 0, matrix{}, false
+		}
+		m = matrix{
+			fixed1616(d, tOff), fixed1616(d, tOff+4),
+			fixed1616(d, tOff+8), fixed1616(d, tOff+12),
+			fixed1616(d, tOff+16), fixed1616(d, tOff+20),
+		}
+		return child, m, true
+	case 14, 15: // PaintTranslate / PaintVarTranslate
+		if off+8 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		dx := float64(int16(be16(d, off+4)))
+		dy := float64(int16(be16(d, off+6)))
+		return child, matrix{1, 0, 0, 1, dx, dy}, true
+	case 16, 17: // PaintScale / PaintVarScale
+		if off+8 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		sx, sy := f2dot14(d, off+4), f2dot14(d, off+6)
+		return child, matrix{sx, 0, 0, sy, 0, 0}, true
+	case 18, 19: // PaintScaleAroundCenter / PaintVarScaleAroundCenter
+		if off+12 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		sx, sy := f2dot14(d, off+4), f2dot14(d, off+6)
+		cx, cy := float64(int16(be16(d, off+8))), float64(int16(be16(d, off+10)))
+		return child, matrix{sx, 0, 0, sy, cx - sx*cx, cy - sy*cy}, true
+	case 20, 21: // PaintScaleUniform / PaintVarScaleUniform
+		if off+6 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		s := f2dot14(d, off+4)
+		return child, matrix{s, 0, 0, s, 0, 0}, true
+	case 22, 23: // PaintScaleUniformAroundCenter / PaintVarScaleUniformAroundCenter
+		if off+10 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		s := f2dot14(d, off+4)
+		cx, cy := float64(int16(be16(d, off+6))), float64(int16(be16(d, off+8)))
+		return child, matrix{s, 0, 0, s, cx - s*cx, cy - s*cy}, true
+	case 24, 25: // PaintRotate / PaintVarRotate
+		if off+6 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		rad := f2dot14(d, off+4) * math.Pi
+		c, s := math.Cos(rad), math.Sin(rad)
+		return child, matrix{c, s, -s, c, 0, 0}, true
+	case 26, 27: // PaintRotateAroundCenter / PaintVarRotateAroundCenter
+		if off+10 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		rad := f2dot14(d, off+4) * math.Pi
+		cx, cy := float64(int16(be16(d, off+6))), float64(int16(be16(d, off+8)))
+		c, s := math.Cos(rad), math.Sin(rad)
+		m = matrix{1, 0, 0, 1, -cx, -cy}.mul(matrix{c, s, -s, c, 0, 0}).mul(matrix{1, 0, 0, 1, cx, cy})
+		return child, m, true
+	case 28, 29: // PaintSkew / PaintVarSkew
+		if off+8 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		tx := math.Tan(-f2dot14(d, off+4) * math.Pi)
+		ty := math.Tan(f2dot14(d, off+6) * math.Pi)
+		return child, matrix{1, ty, tx, 1, 0, 0}, true
+	case 30, 31: // PaintSkewAroundCenter / PaintVarSkewAroundCenter
+		if off+12 > len(d) {
+			return 0, matrix{}, false
+		}
+		child = off + be24(d, off+1)
+		tx := math.Tan(-f2dot14(d, off+4) * math.Pi)
+		ty := math.Tan(f2dot14(d, off+6) * math.Pi)
+		cx, cy := float64(int16(be16(d, off+8))), float64(int16(be16(d, off+10)))
+		m = matrix{1, 0, 0, 1, -cx, -cy}.mul(matrix{1, ty, tx, 1, 0, 0}).mul(matrix{1, 0, 0, 1, cx, cy})
+		return child, m, true
+	default:
+		return 0, matrix{}, false
+	}
 }
 
 func colrCompositeToBlend(mode uint8) blendMode {
@@ -986,96 +1327,10 @@ func (f *ttfFont) walkColrV1(off int, curMat matrix, mode blendMode, fg [3]float
 		if pOff, ok := cd.v1Bases[gid]; ok {
 			f.walkColrV1(pOff, curMat, mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
-	case 12, 13: // PaintTransform / PaintVarTransform
-		if off+7 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		tOff := off + be24(d, off+4)
-		if tOff+24 <= len(d) {
-			m := matrix{
-				fixed1616(d, tOff), fixed1616(d, tOff+4),
-				fixed1616(d, tOff+8), fixed1616(d, tOff+12),
-				fixed1616(d, tOff+16), fixed1616(d, tOff+20),
-			}
+	case 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31:
+		if child, m, ok := parseColrV1Transform(d, off); ok {
 			f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
-	case 14, 15: // PaintTranslate / PaintVarTranslate
-		if off+8 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		dx := float64(int16(be16(d, off+4)))
-		dy := float64(int16(be16(d, off+6)))
-		f.walkColrV1(child, matrix{1, 0, 0, 1, dx, dy}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 16, 17: // PaintScale / PaintVarScale
-		if off+8 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		sx, sy := f2dot14(d, off+4), f2dot14(d, off+6)
-		f.walkColrV1(child, matrix{sx, 0, 0, sy, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 18, 19: // PaintScaleAroundCenter
-		if off+12 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		sx, sy := f2dot14(d, off+4), f2dot14(d, off+6)
-		cx, cy := float64(int16(be16(d, off+8))), float64(int16(be16(d, off+10)))
-		m := matrix{sx, 0, 0, sy, cx - sx*cx, cy - sy*cy}
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 20, 21: // PaintScaleUniform
-		if off+6 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		s := f2dot14(d, off+4)
-		f.walkColrV1(child, matrix{s, 0, 0, s, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 22, 23: // PaintScaleUniformAroundCenter
-		if off+10 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		s := f2dot14(d, off+4)
-		cx, cy := float64(int16(be16(d, off+6))), float64(int16(be16(d, off+8)))
-		m := matrix{s, 0, 0, s, cx - s*cx, cy - s*cy}
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 24, 25: // PaintRotate
-		if off+6 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		rad := f2dot14(d, off+4) * math.Pi
-		c, s := math.Cos(rad), math.Sin(rad)
-		f.walkColrV1(child, matrix{c, s, -s, c, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 26, 27: // PaintRotateAroundCenter
-		if off+10 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		rad := f2dot14(d, off+4) * math.Pi
-		cx, cy := float64(int16(be16(d, off+6))), float64(int16(be16(d, off+8)))
-		c, s := math.Cos(rad), math.Sin(rad)
-		m := matrix{1, 0, 0, 1, -cx, -cy}.mul(matrix{c, s, -s, c, 0, 0}).mul(matrix{1, 0, 0, 1, cx, cy})
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 28, 29: // PaintSkew
-		if off+8 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		tx := math.Tan(-f2dot14(d, off+4) * math.Pi)
-		ty := math.Tan(f2dot14(d, off+6) * math.Pi)
-		f.walkColrV1(child, matrix{1, ty, tx, 1, 0, 0}.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-	case 30, 31: // PaintSkewAroundCenter
-		if off+12 > len(d) {
-			return
-		}
-		child := off + be24(d, off+1)
-		tx := math.Tan(-f2dot14(d, off+4) * math.Pi)
-		ty := math.Tan(f2dot14(d, off+6) * math.Pi)
-		cx, cy := float64(int16(be16(d, off+8))), float64(int16(be16(d, off+10)))
-		m := matrix{1, 0, 0, 1, -cx, -cy}.mul(matrix{1, ty, tx, 1, 0, 0}).mul(matrix{1, 0, 0, 1, cx, cy})
-		f.walkColrV1(child, m.mul(curMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 	case 32: // PaintComposite
 		if off+8 > len(d) {
 			return
@@ -1120,7 +1375,7 @@ func (f *ttfFont) emitColrV1GlyphPaint(gid uint16, glyphMat matrix, paintOff int
 			return
 		}
 		clOff := paintOff + be24(d, paintOff+1)
-		extend, stops := f.parseColrColorLine(clOff, fg, fgAlpha)
+		extend, stops := f.parseColrColorLine(clOff, d[paintOff] == 5, fg, fgAlpha)
 		if len(stops) == 0 {
 			return
 		}
@@ -1144,7 +1399,7 @@ func (f *ttfFont) emitColrV1GlyphPaint(gid uint16, glyphMat matrix, paintOff int
 			return
 		}
 		clOff := paintOff + be24(d, paintOff+1)
-		extend, stops := f.parseColrColorLine(clOff, fg, fgAlpha)
+		extend, stops := f.parseColrColorLine(clOff, d[paintOff] == 7, fg, fgAlpha)
 		if len(stops) == 0 {
 			return
 		}
@@ -1163,47 +1418,74 @@ func (f *ttfFont) emitColrV1GlyphPaint(gid uint16, glyphMat matrix, paintOff int
 			r1:        float64(be16(d, paintOff+14)),
 			blendMode: mode,
 		})
-	case 12, 13: // Transform nested under PaintGlyph (transforms the fill/gradient space)
-		if paintOff+7 <= len(d) {
-			child := paintOff + be24(d, paintOff+1)
-			tOff := paintOff + be24(d, paintOff+4)
-			if tOff+24 <= len(d) {
-				m := matrix{
-					fixed1616(d, tOff), fixed1616(d, tOff+4),
-					fixed1616(d, tOff+8), fixed1616(d, tOff+12),
-					fixed1616(d, tOff+16), fixed1616(d, tOff+20),
-				}
-				f.emitColrV1GlyphPaint(gid, glyphMat, child, m.mul(paintMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
-			}
-		}
-	case 14, 15: // Translate nested under PaintGlyph
-		if paintOff+8 <= len(d) {
-			child := paintOff + be24(d, paintOff+1)
-			dx, dy := float64(int16(be16(d, paintOff+4))), float64(int16(be16(d, paintOff+6)))
-			f.emitColrV1GlyphPaint(gid, glyphMat, child, matrix{1, 0, 0, 1, dx, dy}.mul(paintMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
+	case 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31:
+		// Transform / Translate / Scale / Rotate / Skew nested under PaintGlyph
+		if child, m, ok := parseColrV1Transform(d, paintOff); ok {
+			f.emitColrV1GlyphPaint(gid, glyphMat, child, m.mul(paintMat), mode, fg, fgAlpha, out, onStack, budget, depth+1)
 		}
 	}
 }
 
 // --- sbix and CBDT/CBLC bitmap colour glyphs ---
 
+func decodeSafeColorPNG(pngData []byte) (image.Image, bool) {
+	cfg, err := png.DecodeConfig(bytes.NewReader(pngData))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > maxColorBitmapDim || cfg.Height > maxColorBitmapDim ||
+		int64(cfg.Width)*int64(cfg.Height) > maxColorBitmapPixels {
+		return nil, false
+	}
+	img, err := png.Decode(bytes.NewReader(pngData))
+	if err != nil {
+		return nil, false
+	}
+	return img, true
+}
+
 // colorBitmap extracts a decoded PNG colour bitmap glyph from sbix or
 // CBDT/CBLC tables (selecting the highest-resolution strike available).
+// Decoded bitmaps (and negative lookups) are cached per glyph ID with strict
+// dimension and total-memory caps.
 func (f *ttfFont) colorBitmap(gid uint16) (image.Image, bool) {
 	if f == nil {
 		return nil, false
 	}
-	if pngData, ok := f.sbixPNG(gid); ok {
-		if img, err := png.Decode(bytes.NewReader(pngData)); err == nil {
-			return img, true
+	if f.bitmapCache != nil {
+		f.bitmapCache.mu.Lock()
+		entry, found := f.bitmapCache.entries[gid]
+		f.bitmapCache.mu.Unlock()
+		if found {
+			return entry.img, entry.ok
 		}
 	}
-	if pngData, ok := f.cbdtPNG(gid); ok {
-		if img, err := png.Decode(bytes.NewReader(pngData)); err == nil {
-			return img, true
+	var img image.Image
+	var ok bool
+	if pngData, has := f.sbixPNG(gid); has {
+		img, ok = decodeSafeColorPNG(pngData)
+	}
+	if !ok {
+		if pngData, has := f.cbdtPNG(gid); has {
+			img, ok = decodeSafeColorPNG(pngData)
 		}
 	}
-	return nil, false
+	if f.bitmapCache != nil {
+		var px int64
+		if ok && img != nil {
+			b := img.Bounds()
+			px = int64(b.Dx()) * int64(b.Dy())
+		}
+		f.bitmapCache.mu.Lock()
+		if f.bitmapCache.entries == nil {
+			f.bitmapCache.entries = make(map[uint16]colorBitmapEntry)
+		}
+		if len(f.bitmapCache.entries) < maxColorBitmapCacheCount &&
+			f.bitmapCache.pixels+px <= maxColorBitmapCachePixels {
+			f.bitmapCache.entries[gid] = colorBitmapEntry{img: img, ok: ok}
+			f.bitmapCache.pixels += px
+		}
+		f.bitmapCache.mu.Unlock()
+	}
+	return img, ok
 }
 
 // sbixPNG extracts PNG bytes for gid from an OpenType sbix table.
@@ -1238,6 +1520,164 @@ func (f *ttfFont) sbixPNG(gid uint16) ([]byte, bool) {
 	return best, len(best) > 0
 }
 
+// parseCBLCIndex parses OpenType CBLC BitmapSize strikes once into a compact,
+// deduplicated, sorted index so per-glyph CBDT lookup is O(log N) and immune
+// to aliased IndexSubTableArray quadratic CPU DoS.
+func parseCBLCIndex(cblc []byte) *otCBLCIndex {
+	if len(cblc) < 8 {
+		return nil
+	}
+	numSizes := int(be32(cblc, 4))
+	if numSizes <= 0 || numSizes > 256 || 8+numSizes*48 > len(cblc) {
+		return nil
+	}
+	// Deduplicate aliased (arrOff, numSub) strikes, keeping the highest ppem.
+	type strikeKey struct {
+		arrOff int
+		numSub int
+	}
+	type rawStrike struct {
+		arrOff  int
+		numSub  int
+		ppem    int
+		origIdx int
+	}
+	dedup := make(map[strikeKey]rawStrike, numSizes)
+	for s := 0; s < numSizes; s++ {
+		szOff := 8 + s*48
+		arrOff := int(be32(cblc, szOff))
+		numSub := int(be32(cblc, szOff+8))
+		ppem := int(cblc[szOff+44])
+		if numSub <= 0 || arrOff < 0 || arrOff > len(cblc) || (len(cblc)-arrOff)/8 < numSub {
+			continue
+		}
+		k := strikeKey{arrOff: arrOff, numSub: numSub}
+		if prev, ok := dedup[k]; !ok || ppem >= prev.ppem {
+			dedup[k] = rawStrike{arrOff: arrOff, numSub: numSub, ppem: ppem, origIdx: s}
+		}
+	}
+	rawList := make([]rawStrike, 0, len(dedup))
+	for _, st := range dedup {
+		rawList = append(rawList, st)
+	}
+	// Process highest-resolution strikes first so the first match wins.
+	sort.Slice(rawList, func(i, j int) bool {
+		if rawList[i].ppem != rawList[j].ppem {
+			return rawList[i].ppem > rawList[j].ppem
+		}
+		return rawList[i].origIdx > rawList[j].origIdx
+	})
+
+	budget := maxCBLCSubtables
+	var strikes []cblcStrike
+	for _, rs := range rawList {
+		if budget <= 0 {
+			break
+		}
+		var subs []cblcSubRange
+		seenSub := make(map[cblcSubRange]bool)
+		for i := 0; i < rs.numSub && budget > 0; i++ {
+			budget--
+			rec := rs.arrOff + i*8
+			firstGID := be16(cblc, rec)
+			lastGID := be16(cblc, rec+2)
+			if lastGID < firstGID {
+				continue
+			}
+			subOff := rs.arrOff + int(be32(cblc, rec+4))
+			if subOff < 0 || subOff+8 > len(cblc) {
+				continue
+			}
+			idxFmt := be16(cblc, subOff)
+			imgFmt := be16(cblc, subOff+2)
+			if (idxFmt != 1 && idxFmt != 2 && idxFmt != 3) || (imgFmt != 17 && imgFmt != 18 && imgFmt != 19) {
+				continue
+			}
+			sr := cblcSubRange{firstGID: firstGID, lastGID: lastGID, subOff: subOff}
+			if seenSub[sr] {
+				continue
+			}
+			seenSub[sr] = true
+			subs = append(subs, sr)
+		}
+		if len(subs) == 0 {
+			continue
+		}
+		sort.SliceStable(subs, func(i, j int) bool {
+			return subs[i].firstGID < subs[j].firstGID
+		})
+		overlapping := false
+		for i := 1; i < len(subs); i++ {
+			if subs[i].firstGID <= subs[i-1].lastGID {
+				overlapping = true
+				break
+			}
+		}
+		strikes = append(strikes, cblcStrike{
+			ppem:        rs.ppem,
+			origIdx:     rs.origIdx,
+			subs:        subs,
+			overlapping: overlapping,
+		})
+	}
+	return &otCBLCIndex{strikes: strikes}
+}
+
+func extractCBDTSubtablePNG(cblc, cbdt []byte, sr cblcSubRange, gid uint16) ([]byte, bool) {
+	subOff := sr.subOff
+	idxFmt := be16(cblc, subOff)
+	imgFmt := be16(cblc, subOff+2)
+	imgDataOff := int(be32(cblc, subOff+4))
+	idx := int(gid - sr.firstGID)
+	var start, end int
+	switch idxFmt {
+	case 1: // 32-bit offsets
+		if subOff+8+(idx+2)*4 > len(cblc) {
+			return nil, false
+		}
+		start = int(be32(cblc, subOff+8+idx*4))
+		end = int(be32(cblc, subOff+8+(idx+1)*4))
+	case 2: // constant size
+		if subOff+20 > len(cblc) {
+			return nil, false
+		}
+		imgSize := int(be32(cblc, subOff+8))
+		start = idx * imgSize
+		end = start + imgSize
+	case 3: // 16-bit offsets
+		if subOff+8+(idx+2)*2 > len(cblc) {
+			return nil, false
+		}
+		start = int(be16(cblc, subOff+8+idx*2))
+		end = int(be16(cblc, subOff+8+(idx+1)*2))
+	default:
+		return nil, false
+	}
+	if end <= start || imgDataOff < 0 || imgDataOff+end > len(cbdt) {
+		return nil, false
+	}
+	blob := cbdt[imgDataOff+start : imgDataOff+end]
+	var hdr int
+	switch imgFmt {
+	case 17: // SmallGlyphMetrics (5) + uint32 dataLen + PNG
+		hdr = 5
+	case 18: // BigGlyphMetrics (8) + uint32 dataLen + PNG
+		hdr = 8
+	case 19: // uint32 dataLen + PNG
+		hdr = 0
+	default:
+		return nil, false
+	}
+	if hdr+4 > len(blob) {
+		return nil, false
+	}
+	dataLen := int(be32(blob, hdr))
+	if dataLen <= 0 || hdr+4+dataLen > len(blob) {
+		return nil, false
+	}
+	return blob[hdr+4 : hdr+4+dataLen], true
+}
+
 // cbdtPNG extracts PNG bytes for gid from OpenType CBLC + CBDT tables
 // (bitmap image formats 17, 18, 19; index subtable formats 1, 2, 3).
 func (f *ttfFont) cbdtPNG(gid uint16) ([]byte, bool) {
@@ -1246,98 +1686,55 @@ func (f *ttfFont) cbdtPNG(gid uint16) ([]byte, bool) {
 	if len(cblc) < 8 || len(cbdt) < 4 {
 		return nil, false
 	}
-	numSizes := int(be32(cblc, 4))
-	if numSizes <= 0 || numSizes > 256 || 8+numSizes*48 > len(cblc) {
-		return nil, false
+	idx := f.cblcIndex
+	if idx == nil {
+		idx = parseCBLCIndex(cblc)
+		if idx == nil {
+			return nil, false
+		}
 	}
-	var best []byte
-	bestPPEM := -1
-	for s := 0; s < numSizes; s++ {
-		szOff := 8 + s*48
-		arrOff := int(be32(cblc, szOff))
-		numSub := int(be32(cblc, szOff+8))
-		ppem := int(cblc[szOff+44])
-		if numSub <= 0 || arrOff+numSub*8 > len(cblc) {
+	for _, st := range idx.strikes {
+		if !st.overlapping {
+			// Binary search for the last subrange with firstGID <= gid.
+			pos := sort.Search(len(st.subs), func(i int) bool {
+				return st.subs[i].firstGID > gid
+			}) - 1
+			if pos >= 0 && gid <= st.subs[pos].lastGID {
+				if data, ok := extractCBDTSubtablePNG(cblc, cbdt, st.subs[pos], gid); ok {
+					return data, true
+				}
+			}
 			continue
 		}
-		for i := 0; i < numSub; i++ {
-			rec := arrOff + i*8
-			firstGID := be16(cblc, rec)
-			lastGID := be16(cblc, rec+2)
-			if gid < firstGID || gid > lastGID {
+		for _, sr := range st.subs {
+			if gid < sr.firstGID {
+				break
+			}
+			if gid > sr.lastGID {
 				continue
 			}
-			subOff := arrOff + int(be32(cblc, rec+4))
-			if subOff+8 > len(cblc) {
-				continue
-			}
-			idxFmt := be16(cblc, subOff)
-			imgFmt := be16(cblc, subOff+2)
-			imgDataOff := int(be32(cblc, subOff+4))
-			idx := int(gid - firstGID)
-			var start, end int
-			switch idxFmt {
-			case 1: // 32-bit offsets
-				if subOff+8+(idx+2)*4 > len(cblc) {
-					continue
-				}
-				start = int(be32(cblc, subOff+8+idx*4))
-				end = int(be32(cblc, subOff+8+(idx+1)*4))
-			case 2: // constant size
-				if subOff+20 > len(cblc) {
-					continue
-				}
-				imgSize := int(be32(cblc, subOff+8))
-				start = idx * imgSize
-				end = start + imgSize
-			case 3: // 16-bit offsets
-				if subOff+8+(idx+2)*2 > len(cblc) {
-					continue
-				}
-				start = int(be16(cblc, subOff+8+idx*2))
-				end = int(be16(cblc, subOff+8+(idx+1)*2))
-			default:
-				continue
-			}
-			if end <= start || imgDataOff+end > len(cbdt) {
-				continue
-			}
-			blob := cbdt[imgDataOff+start : imgDataOff+end]
-			var hdr int
-			switch imgFmt {
-			case 17: // SmallGlyphMetrics (5) + uint32 dataLen + PNG
-				hdr = 5
-			case 18: // BigGlyphMetrics (8) + uint32 dataLen + PNG
-				hdr = 8
-			case 19: // uint32 dataLen + PNG
-				hdr = 0
-			default:
-				continue
-			}
-			if hdr+4 > len(blob) {
-				continue
-			}
-			dataLen := int(be32(blob, hdr))
-			if hdr+4+dataLen > len(blob) {
-				continue
-			}
-			if ppem >= bestPPEM {
-				bestPPEM = ppem
-				best = blob[hdr+4 : hdr+4+dataLen]
+			if data, ok := extractCBDTSubtablePNG(cblc, cbdt, sr, gid); ok {
+				return data, true
 			}
 		}
 	}
-	return best, len(best) > 0
+	return nil, false
 }
 
 // --- OpenType Variable Font Metric Tables (HVAR, VVAR, MVAR) ---
 
 type otVarDataTable struct {
 	regionIndexes []int
-	rows          [][]int32
+	rows          [][]int32 // optional pre-materialized rows (left nil by parseItemVarStore)
+	itemCount     int
+	shortCount    int
+	longWords     bool
+	rowBytes      int
+	dataOff       int // byte offset into store.buf where delta rows start
 }
 
 type otItemVarStore struct {
+	buf       []byte
 	axisCount int
 	regions   [][]cff2AxisRegion
 	data      []otVarDataTable
@@ -1349,12 +1746,12 @@ func parseItemVarStore(buf []byte, off int) *otItemVarStore {
 	}
 	regListOff := off + int(be32(buf, off+2))
 	dataCount := int(be16(buf, off+6))
-	if regListOff+4 > len(buf) || off+8+dataCount*4 > len(buf) {
+	if regListOff < 0 || regListOff+4 > len(buf) || off+8+dataCount*4 > len(buf) {
 		return nil
 	}
 	axisCount := int(be16(buf, regListOff))
 	regCount := int(be16(buf, regListOff+2))
-	if axisCount <= 0 || regCount < 0 || regListOff+4+regCount*axisCount*6 > len(buf) {
+	if axisCount <= 0 || axisCount > 64 || regCount < 0 || (len(buf)-regListOff-4)/(axisCount*6) < regCount {
 		return nil
 	}
 	regions := make([][]cff2AxisRegion, regCount)
@@ -1372,13 +1769,20 @@ func parseItemVarStore(buf []byte, off int) *otItemVarStore {
 		regions[r] = axes
 	}
 	tables := make([]otVarDataTable, dataCount)
+	seen := make(map[int]otVarDataTable)
+	regIdxBudget := maxItemVarStoreRegionIdxs
 	for i := 0; i < dataCount; i++ {
 		rel := int(be32(buf, off+8+i*4))
 		if rel == 0 {
 			continue
 		}
 		dOff := off + rel
-		if dOff+6 > len(buf) {
+		if prev, ok := seen[dOff]; ok {
+			tables[i] = prev
+			continue
+		}
+		if dOff < 0 || dOff+6 > len(buf) {
+			seen[dOff] = otVarDataTable{}
 			continue
 		}
 		itemCount := int(be16(buf, dOff))
@@ -1386,12 +1790,13 @@ func parseItemVarStore(buf []byte, off int) *otItemVarStore {
 		longWords := wordDeltaCount&0x8000 != 0
 		shortCount := int(wordDeltaCount & 0x7FFF)
 		regIdxCount := int(be16(buf, dOff+4))
-		if shortCount > regIdxCount || dOff+6+regIdxCount*2 > len(buf) {
+		if itemCount == 0 || regIdxCount == 0 || shortCount > regIdxCount || dOff+6+regIdxCount*2 > len(buf) {
+			seen[dOff] = otVarDataTable{}
 			continue
 		}
-		regIdxs := make([]int, regIdxCount)
-		for k := 0; k < regIdxCount; k++ {
-			regIdxs[k] = int(be16(buf, dOff+6+k*2))
+		if regIdxCount > regIdxBudget {
+			seen[dOff] = otVarDataTable{}
+			continue
 		}
 		p := dOff + 6 + regIdxCount*2
 		var rowBytes int
@@ -1400,51 +1805,40 @@ func parseItemVarStore(buf []byte, off int) *otItemVarStore {
 		} else {
 			rowBytes = shortCount*2 + (regIdxCount - shortCount)
 		}
-		if p+itemCount*rowBytes > len(buf) {
+		if rowBytes <= 0 || (len(buf)-p)/rowBytes < itemCount {
+			seen[dOff] = otVarDataTable{}
 			continue
 		}
-		rows := make([][]int32, itemCount)
-		for row := 0; row < itemCount; row++ {
-			vals := make([]int32, regIdxCount)
-			for k := 0; k < regIdxCount; k++ {
-				if longWords {
-					if k < shortCount {
-						vals[k] = int32(be32(buf, p))
-						p += 4
-					} else {
-						vals[k] = int32(int16(be16(buf, p)))
-						p += 2
-					}
-				} else {
-					if k < shortCount {
-						vals[k] = int32(int16(be16(buf, p)))
-						p += 2
-					} else {
-						vals[k] = int32(int8(buf[p]))
-						p++
-					}
-				}
-			}
-			rows[row] = vals
+		regIdxBudget -= regIdxCount
+		regIdxs := make([]int, regIdxCount)
+		for k := 0; k < regIdxCount; k++ {
+			regIdxs[k] = int(be16(buf, dOff+6+k*2))
 		}
-		tables[i] = otVarDataTable{regionIndexes: regIdxs, rows: rows}
+		dt := otVarDataTable{
+			regionIndexes: regIdxs,
+			itemCount:     itemCount,
+			shortCount:    shortCount,
+			longWords:     longWords,
+			rowBytes:      rowBytes,
+			dataOff:       p,
+		}
+		seen[dOff] = dt
+		tables[i] = dt
 	}
-	return &otItemVarStore{axisCount: axisCount, regions: regions, data: tables}
+	return &otItemVarStore{buf: buf, axisCount: axisCount, regions: regions, data: tables}
 }
 
 func (vs *otItemVarStore) evalDelta(outer, inner int, coords []float64) float64 {
 	if vs == nil || outer < 0 || outer >= len(vs.data) {
 		return 0
 	}
-	dt := vs.data[outer]
-	if inner < 0 || inner >= len(dt.rows) {
+	dt := &vs.data[outer]
+	if len(dt.regionIndexes) == 0 {
 		return 0
 	}
-	row := dt.rows[inner]
-	var total float64
-	for k, rIdx := range dt.regionIndexes {
-		if rIdx < 0 || rIdx >= len(vs.regions) || k >= len(row) {
-			continue
+	regionScalar := func(rIdx int) float64 {
+		if rIdx < 0 || rIdx >= len(vs.regions) {
+			return 0
 		}
 		scalar := 1.0
 		for a, reg := range vs.regions[rIdx] {
@@ -1456,8 +1850,7 @@ func (vs *otItemVarStore) evalDelta(outer, inner int, coords []float64) float64 
 				continue
 			}
 			if c < reg.start || c > reg.end {
-				scalar = 0
-				break
+				return 0
 			}
 			if c == reg.peak {
 				continue
@@ -1468,7 +1861,53 @@ func (vs *otItemVarStore) evalDelta(outer, inner int, coords []float64) float64 
 				scalar *= (reg.end - c) / (reg.end - reg.peak)
 			}
 		}
-		total += float64(row[k]) * scalar
+		return scalar
+	}
+	if len(dt.rows) > 0 {
+		if inner < 0 || inner >= len(dt.rows) {
+			return 0
+		}
+		row := dt.rows[inner]
+		var total float64
+		for k, rIdx := range dt.regionIndexes {
+			if k >= len(row) || row[k] == 0 {
+				continue
+			}
+			total += float64(row[k]) * regionScalar(rIdx)
+		}
+		return total
+	}
+	if inner < 0 || inner >= dt.itemCount {
+		return 0
+	}
+	p := dt.dataOff + inner*dt.rowBytes
+	if p < 0 || p+dt.rowBytes > len(vs.buf) {
+		return 0
+	}
+	var total float64
+	for k, rIdx := range dt.regionIndexes {
+		var val int32
+		if dt.longWords {
+			if k < dt.shortCount {
+				val = int32(be32(vs.buf, p))
+				p += 4
+			} else {
+				val = int32(int16(be16(vs.buf, p)))
+				p += 2
+			}
+		} else {
+			if k < dt.shortCount {
+				val = int32(int16(be16(vs.buf, p)))
+				p += 2
+			} else {
+				val = int32(int8(vs.buf[p]))
+				p++
+			}
+		}
+		if val == 0 {
+			continue
+		}
+		total += float64(val) * regionScalar(rIdx)
 	}
 	return total
 }
@@ -1512,6 +1951,54 @@ func lookupDeltaSetIndexMap(buf []byte, off int, gid uint16) (outer, inner int, 
 	return int(raw >> innerBits), int(raw & mask), true
 }
 
+func (f *ttfFont) getHVARStore() *otItemVarStore {
+	if f == nil || f.varData == nil {
+		return nil
+	}
+	if f.varData.hvarParsed {
+		return f.varData.hvarStore
+	}
+	f.varData.hvarParsed = true
+	hvar := f.tables["HVAR"]
+	if len(hvar) < 20 || be16(hvar, 0) != 1 {
+		return nil
+	}
+	f.varData.hvarStore = parseItemVarStore(hvar, int(be32(hvar, 4)))
+	return f.varData.hvarStore
+}
+
+func (f *ttfFont) getVVARStore() *otItemVarStore {
+	if f == nil || f.varData == nil {
+		return nil
+	}
+	if f.varData.vvarParsed {
+		return f.varData.vvarStore
+	}
+	f.varData.vvarParsed = true
+	vvar := f.tables["VVAR"]
+	if len(vvar) < 20 || be16(vvar, 0) != 1 {
+		return nil
+	}
+	f.varData.vvarStore = parseItemVarStore(vvar, int(be32(vvar, 4)))
+	return f.varData.vvarStore
+}
+
+func (f *ttfFont) getMVARStore() *otItemVarStore {
+	if f == nil || f.varData == nil {
+		return nil
+	}
+	if f.varData.mvarParsed {
+		return f.varData.mvarStore
+	}
+	f.varData.mvarParsed = true
+	mvar := f.tables["MVAR"]
+	if len(mvar) < 12 || be16(mvar, 0) != 1 {
+		return nil
+	}
+	f.varData.mvarStore = parseItemVarStore(mvar, int(be16(mvar, 10)))
+	return f.varData.mvarStore
+}
+
 func (f *ttfFont) hvarAdvanceDelta(gid uint16) float64 {
 	if !f.hasActiveVariations() {
 		return 0
@@ -1520,9 +2007,8 @@ func (f *ttfFont) hvarAdvanceDelta(gid uint16) float64 {
 	if len(hvar) < 20 || be16(hvar, 0) != 1 {
 		return 0
 	}
-	vsOff := int(be32(hvar, 4))
 	advMapOff := int(be32(hvar, 8))
-	vs := parseItemVarStore(hvar, vsOff)
+	vs := f.getHVARStore()
 	if vs == nil {
 		return 0
 	}
@@ -1541,9 +2027,8 @@ func (f *ttfFont) vvarAdvanceDelta(gid uint16) float64 {
 	if len(vvar) < 20 || be16(vvar, 0) != 1 {
 		return 0
 	}
-	vsOff := int(be32(vvar, 4))
 	advMapOff := int(be32(vvar, 8))
-	vs := parseItemVarStore(vvar, vsOff)
+	vs := f.getVVARStore()
 	if vs == nil {
 		return 0
 	}
@@ -1564,11 +2049,10 @@ func (f *ttfFont) mvarMetricDelta(tag string) float64 {
 	}
 	recSize := int(be16(mvar, 6))
 	recCount := int(be16(mvar, 8))
-	vsOff := int(be16(mvar, 10))
 	if recSize < 8 || 12+recCount*recSize > len(mvar) {
 		return 0
 	}
-	vs := parseItemVarStore(mvar, vsOff)
+	vs := f.getMVARStore()
 	if vs == nil {
 		return 0
 	}

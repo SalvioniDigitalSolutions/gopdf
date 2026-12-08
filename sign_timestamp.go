@@ -11,10 +11,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"math/big"
+	"strings"
 	"time"
 )
 
@@ -187,7 +189,8 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 		cmsSumFn = func(b []byte) []byte { return shake256(64, b) }
 	}
 
-	// Build SignedAttributes referencing oidTSTInfo and digest(tstBytes).
+	// Build SignedAttributes referencing oidTSTInfo, digest(tstBytes), and
+	// RFC 3161 §2.4.2 / RFC 5816 mandatory id-aa-signingCertificateV2.
 	rawAttrVal := func(v any) (asn1.RawValue, error) {
 		b, err := asn1.Marshal(v)
 		if err != nil {
@@ -203,10 +206,17 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 	if err != nil {
 		return nil, err
 	}
+	scVal, err := rawAttrVal(signingCertificateV2{
+		Certs: []essCertIDv2{{CertHash: sha256Sum(opts.Certificate.Raw)}},
+	})
+	if err != nil {
+		return nil, err
+	}
 	var encAttrs [][]byte
 	for _, a := range []attribute{
 		{Type: oidContentType, Values: ctVal},
 		{Type: oidMessageDigest, Values: mdVal},
+		{Type: oidSigningCertV2, Values: scVal},
 	} {
 		b, err := asn1.Marshal(a)
 		if err != nil {
@@ -254,8 +264,7 @@ func BuildTimestampToken(opts LocalTimestampOptions, message []byte) ([]byte, er
 					Algorithm:  oidMGF1,
 					Parameters: asn1.RawValue{FullBytes: mgfParam},
 				},
-				SaltLength:   cmsHash.Size(),
-				TrailerField: 1,
+				SaltLength: cmsHash.Size(),
 			})
 			if mErr != nil {
 				return nil, mErr
@@ -422,6 +431,58 @@ func (s Signature) VerifyTimestamp() error {
 	return err
 }
 
+func certHasExtKeyUsage(cert *x509.Certificate, want x509.ExtKeyUsage) bool {
+	if cert == nil {
+		return false
+	}
+	for _, u := range cert.ExtKeyUsage {
+		if u == want {
+			return true
+		}
+	}
+	return false
+}
+
+func vriKeyForBytes(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	sum := sha1.Sum(raw)
+	return strings.ToUpper(hex.EncodeToString(sum[:]))
+}
+
+func (s Signature) dssCertsForTimestamp() []*x509.Certificate {
+	if s.r == nil {
+		return nil
+	}
+	dss := s.r.DSS()
+	if dss == nil {
+		return nil
+	}
+	var out []*x509.Certificate
+	add := func(raws [][]byte) {
+		for _, raw := range raws {
+			if c, err := parseCertificateCompat(raw); err == nil {
+				out = append(out, c)
+			}
+		}
+	}
+	add(dss.Certs)
+	if vk := s.VRIKey(); vk != "" {
+		if vri, ok := dss.VRI[vk]; ok {
+			add(vri.Certs)
+		}
+	}
+	if s.Timestamp != nil && len(s.Timestamp.Raw) > 0 {
+		if tvk := vriKeyForBytes(s.Timestamp.Raw); tvk != "" && tvk != s.VRIKey() {
+			if vri, ok := dss.VRI[tvk]; ok {
+				add(vri.Certs)
+			}
+		}
+	}
+	return out
+}
+
 // VerifyTimestampWith verifies the timestamp cryptographically (as
 // VerifyTimestamp does) and validates the TSA certificate chain strictly
 // offline against opts.Roots. opts.Roots must be an explicit, non-nil
@@ -436,6 +497,9 @@ func (s Signature) VerifyTimestampWith(opts x509.VerifyOptions) ([][]*x509.Certi
 	if err != nil {
 		return nil, err
 	}
+	if err := checkLeafSigningKeyUsage(tsa); err != nil {
+		return nil, err
+	}
 	if opts.Intermediates == nil {
 		opts.Intermediates = x509.NewCertPool()
 	} else {
@@ -446,12 +510,23 @@ func (s Signature) VerifyTimestampWith(opts x509.VerifyOptions) ([][]*x509.Certi
 			opts.Intermediates.AddCert(c)
 		}
 	}
+	for _, c := range s.dssCertsForTimestamp() {
+		if !bytes.Equal(c.Raw, tsa.Raw) {
+			opts.Intermediates.AddCert(c)
+		}
+	}
 	if len(opts.KeyUsages) == 0 {
-		opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping, x509.ExtKeyUsageAny}
+		opts.KeyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping}
+		if !certHasExtKeyUsage(tsa, x509.ExtKeyUsageTimeStamping) {
+			return nil, errors.New("gopdf: TSA certificate lacks required id-kp-timeStamping extended key usage")
+		}
 	}
 	chains, err := tsa.Verify(opts)
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: TSA certificate verification failed: %w", err)
+	}
+	if status, revErr := s.CheckRevocation(chains, opts.CurrentTime); status == RevocationRevoked {
+		return nil, revErr
 	}
 	return chains, nil
 }
@@ -467,13 +542,39 @@ func (s Signature) VerifyTimestampChain(roots, intermediates []*x509.Certificate
 	if err != nil {
 		return nil, err
 	}
+	if err := checkLeafSigningKeyUsage(tsa); err != nil {
+		return nil, err
+	}
+	// RFC 3161 §2.3 requires id-kp-timeStamping EKU on the TSA certificate.
+	// Tolerate EKU-less certificates only for pure ISO/TS 32002 leaf certificates
+	// generated without extensions (e.g. BuildISO32002Certificate), while still
+	// rejecting any certificate carrying a non-TSA EKU (including ExtKeyUsageAny).
+	if len(tsa.ExtKeyUsage) > 0 || len(tsa.UnknownExtKeyUsage) > 0 {
+		if !certHasExtKeyUsage(tsa, x509.ExtKeyUsageTimeStamping) {
+			return nil, errors.New("gopdf: TSA certificate lacks required id-kp-timeStamping extended key usage")
+		}
+	} else if !isISO32002Cert(tsa) {
+		return nil, errors.New("gopdf: TSA certificate lacks required id-kp-timeStamping extended key usage")
+	}
 	combinedInter := append([]*x509.Certificate(nil), intermediates...)
 	for _, c := range allCerts {
 		if !bytes.Equal(c.Raw, tsa.Raw) {
 			combinedInter = append(combinedInter, c)
 		}
 	}
-	return verifyCertChainCompat(tsa, roots, combinedInter, at)
+	for _, c := range s.dssCertsForTimestamp() {
+		if !bytes.Equal(c.Raw, tsa.Raw) {
+			combinedInter = append(combinedInter, c)
+		}
+	}
+	chains, err := verifyCertChainCompatOpts(tsa, roots, combinedInter, at, []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping})
+	if err != nil {
+		return nil, err
+	}
+	if status, revErr := s.CheckRevocation(chains, at); status == RevocationRevoked {
+		return nil, revErr
+	}
+	return chains, nil
 }
 
 func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate, error) {
@@ -484,8 +585,8 @@ func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate,
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(sd.SignerInfos) == 0 {
-		return nil, nil, errors.New("gopdf: timestamp token has no SignerInfo")
+	if len(sd.SignerInfos) != 1 {
+		return nil, nil, fmt.Errorf("gopdf: timestamp token must contain exactly one SignerInfo (got %d)", len(sd.SignerInfos))
 	}
 	si := sd.SignerInfos[0]
 	if ts.TSA == nil {
@@ -494,8 +595,8 @@ func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate,
 
 	// 1. Verify TSTInfo encapsulated content digest and TSA CMS signature.
 	var tstOctets []byte
-	if _, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &tstOctets); err != nil {
-		return nil, nil, err
+	if rest, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &tstOctets); err != nil || len(rest) != 0 {
+		return nil, nil, fmt.Errorf("gopdf: malformed TSTInfo octet string: %v", err)
 	}
 	hashAlg, newHash, err := cmsDigestHash(si.DigestAlgorithm.Algorithm)
 	if err != nil {
@@ -515,16 +616,43 @@ func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate,
 		seqForm := append([]byte(nil), si.SignedAttrs.FullBytes...)
 		seqForm[0] = 0x30
 		var attrs []attribute
-		if _, err := asn1.Unmarshal(seqForm, &attrs); err != nil {
-			return nil, nil, err
+		if rest, err := asn1.Unmarshal(seqForm, &attrs); err != nil || len(rest) != 0 {
+			return nil, nil, fmt.Errorf("gopdf: malformed timestamp signed attributes: %v", err)
 		}
 		var gotDigest []byte
+		digestCount := 0
+		contentTypeCount := 0
 		for _, a := range attrs {
-			if a.Type.Equal(oidMessageDigest) {
-				if _, err := asn1.Unmarshal(a.Values.Bytes, &gotDigest); err != nil {
+			switch {
+			case a.Type.Equal(oidMessageDigest):
+				digestCount++
+				if rest, err := asn1.Unmarshal(a.Values.Bytes, &gotDigest); err != nil || len(rest) != 0 {
+					return nil, nil, errors.New("gopdf: malformed or multi-valued timestamp messageDigest attribute")
+				}
+			case a.Type.Equal(oidContentType):
+				contentTypeCount++
+				var ct asn1.ObjectIdentifier
+				if rest, err := asn1.Unmarshal(a.Values.Bytes, &ct); err != nil || len(rest) != 0 {
+					return nil, nil, errors.New("gopdf: malformed or multi-valued timestamp contentType attribute")
+				}
+				if !ct.Equal(oidTSTInfo) {
+					return nil, nil, errors.New("gopdf: timestamp contentType attribute does not match id-ct-TSTInfo")
+				}
+			case a.Type.Equal(oidSigningCertV2):
+				if err := verifySigningCertificateV2Attr(a.Values.Bytes, ts.TSA); err != nil {
+					return nil, nil, err
+				}
+			case a.Type.Equal(oidSigningCertV1):
+				if err := verifySigningCertificateV1Attr(a.Values.Bytes, ts.TSA); err != nil {
 					return nil, nil, err
 				}
 			}
+		}
+		if digestCount != 1 {
+			return nil, nil, errors.New("gopdf: timestamp signed attributes must contain exactly one messageDigest")
+		}
+		if contentTypeCount != 1 {
+			return nil, nil, errors.New("gopdf: timestamp signed attributes must contain exactly one contentType")
 		}
 		if !bytes.Equal(gotDigest, tstDigest) {
 			return nil, nil, errors.New("gopdf: timestamp token TSTInfo digest mismatch")
@@ -551,14 +679,16 @@ func (s Signature) verifyTimestampCMS() (*x509.Certificate, []*x509.Certificate,
 			return nil, nil, err
 		}
 		impHash = impNewHash()
-	} else {
+	} else if ts.DigestAlgorithm != 0 {
 		impHash = newHashForCrypto(ts.DigestAlgorithm)
+	} else {
+		return nil, nil, errors.New("gopdf: timestamp MessageImprint has unsupported digest algorithm")
 	}
 	if s.subFilter == "ETSI.RFC3161" {
 		if s.r == nil {
 			return nil, nil, errors.New("gopdf: signature not bound to document")
 		}
-		if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
+		if err := s.validateByteRange(); err != nil {
 			return nil, nil, err
 		}
 		if err := s.r.writeByteRangeTo(impHash, s.ByteRange); err != nil {

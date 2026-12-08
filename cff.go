@@ -374,6 +374,9 @@ func subsetCFF(cff []byte, keep map[uint16]bool, nGlyphs int) ([]byte, error) {
 		}
 		if sub := dictEntry(priv, cffOpSubrs); sub != nil && len(sub.values) == 1 {
 			localSubrsRel = sub.values[0]
+			if localSubrsRel < len(privateDict) || localSubrsRel > len(cff)-privOff {
+				return nil, errCFF
+			}
 			idx, err := parseCFFIndex(cff, privOff+localSubrsRel)
 			if err != nil {
 				return nil, err

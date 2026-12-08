@@ -50,8 +50,12 @@ func (im ImageRef) decodeFax(filters []Name, parms []any) (image.Image, error) {
 	if rows <= 0 {
 		rows = intParm("Rows", 0)
 	}
-	if cols > 1<<16 || rows <= 0 || rows > 1<<20 {
+	const maxFaxPixels = 1 << 28
+	if cols > 1<<16 || rows <= 0 || rows > 1<<20 || int64(cols)*int64(rows) > maxFaxPixels {
 		return nil, fmt.Errorf("gopdf: CCITT image has unreasonable dimensions %dx%d", cols, rows)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("gopdf: decode CCITT image: empty stream")
 	}
 
 	// The fax codecs carry runs of black and white, not sample values;

@@ -321,6 +321,18 @@ func (rd *Redactor) checkRemoved(out []byte) error {
 		text.WriteString(r.annotationText(i))
 		text.WriteString("\n")
 	}
+	if st := r.StructText(); st != "" {
+		text.WriteString(st)
+		text.WriteString("\n")
+	}
+	if stStr := structTreeStrings(r); stStr != "" {
+		text.WriteString(stStr)
+		text.WriteString("\n")
+	}
+	if outStr := outlineStrings(r); outStr != "" {
+		text.WriteString(outStr)
+		text.WriteString("\n")
+	}
 	// A word the document split across a line break is one word, and the
 	// matcher joins the halves before deciding anything about them. The
 	// check has to read the page the same way or the two disagree in
@@ -371,11 +383,7 @@ func (rd *Redactor) checkAttachments(out []byte) error {
 	if err != nil {
 		return nil // the document itself was already checked
 	}
-	for _, a := range r.Attachments() {
-		data, err := a.Data()
-		if err != nil {
-			continue
-		}
+	checkBlob := func(name string, data []byte) error {
 		text := string(data)
 		for _, lit := range rd.literals {
 			if !containsBounded(text, lit, rd.mode()) {
@@ -384,18 +392,153 @@ func (rd *Redactor) checkAttachments(out []byte) error {
 			return fmt.Errorf("gopdf: %q is still in the attached file %q, which "+
 				"redaction does not reach into; stop keeping the attachments "+
 				"or take that one out yourself, and the output has been "+
-				"withheld", lit, a.Name)
+				"withheld", lit, name)
 		}
 		for _, re := range rd.patterns {
 			if m := re.FindString(text); m != "" {
 				return fmt.Errorf("gopdf: %q in the attached file %q still matches "+
 					"%v; redaction does not reach into an attachment, so stop "+
 					"keeping them or take that one out yourself, and the output "+
-					"has been withheld", m, a.Name, re)
+					"has been withheld", m, name, re)
+			}
+		}
+		return nil
+	}
+	checked := make(map[*rawStream]bool)
+	for _, a := range r.Attachments() {
+		if a.stream != nil {
+			checked[a.stream] = true
+		}
+		if data, err := a.Data(); err == nil {
+			if err := checkBlob(a.Name, data); err != nil {
+				return err
+			}
+		}
+		for _, rf := range a.RelatedFiles {
+			if rf.stream != nil {
+				checked[rf.stream] = true
+			}
+			if data, err := rf.Data(); err == nil {
+				rfName := rf.Name
+				if rfName == "" {
+					rfName = a.Name
+				}
+				if err := checkBlob(rfName, data); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	for _, entry := range collectEmbeddedStreams(r) {
+		if checked[entry.stream] {
+			continue
+		}
+		checked[entry.stream] = true
+		data, err := r.decodeStream(entry.stream.dict, entry.stream.data)
+		if err != nil {
+			continue
+		}
+		name := entry.name
+		if name == "" {
+			name = "associated file"
+		}
+		if err := checkBlob(name, data); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// structTreeStrings collects /Alt, /ActualText, /E, and /T strings from the
+// document's /StructTreeRoot hierarchy for redaction verification.
+func structTreeStrings(r *Reader) string {
+	cat := r.Catalog()
+	if cat == nil || cat["StructTreeRoot"] == nil {
+		return ""
+	}
+	var sb strings.Builder
+	seen := make(map[int]bool)
+	visited := 0
+	const maxNodes = 1 << 15
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > 64 || visited >= maxNodes {
+			return
+		}
+		if ref, ok := v.(Ref); ok {
+			if seen[ref.Num] {
+				return
+			}
+			seen[ref.Num] = true
+		}
+		visited++
+		switch t := r.resolve(v).(type) {
+		case Dict:
+			for _, key := range []Name{"Alt", "ActualText", "E", "T"} {
+				if s, ok := r.resolve(t[key]).(String); ok {
+					if dec := decodeTextString(s); dec != "" {
+						sb.WriteString(dec)
+						sb.WriteByte('\n')
+					}
+				}
+			}
+			if k, has := t["K"]; has {
+				walk(k, depth+1)
+			}
+		case Array:
+			for _, elem := range t {
+				walk(elem, depth+1)
+			}
+		}
+	}
+	walk(cat["StructTreeRoot"], 0)
+	return sb.String()
+}
+
+// outlineStrings collects /Title strings from the document's /Outlines tree
+// for redaction verification.
+func outlineStrings(r *Reader) string {
+	cat := r.Catalog()
+	if cat == nil || cat["Outlines"] == nil {
+		return ""
+	}
+	var sb strings.Builder
+	seen := make(map[int]bool)
+	visited := 0
+	const maxNodes = 1 << 14
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > 64 || visited >= maxNodes {
+			return
+		}
+		for cur := v; cur != nil && visited < maxNodes; {
+			if ref, ok := cur.(Ref); ok {
+				if seen[ref.Num] {
+					return
+				}
+				seen[ref.Num] = true
+			}
+			visited++
+			d, ok := r.resolve(cur).(Dict)
+			if !ok {
+				return
+			}
+			if s, ok := r.resolve(d["Title"]).(String); ok {
+				if dec := decodeTextString(s); dec != "" {
+					sb.WriteString(dec)
+					sb.WriteByte('\n')
+				}
+			}
+			if first, has := d["First"]; has {
+				walk(first, depth+1)
+			}
+			cur = d["Next"]
+		}
+	}
+	if root, ok := r.resolve(cat["Outlines"]).(Dict); ok {
+		walk(root["First"], 0)
+	}
+	return sb.String()
 }
 
 // --- planning ---
@@ -445,6 +588,16 @@ func (rd *Redactor) addDocumentSpellings() {
 // file for anyone who looked.
 func (rd *Redactor) dropAttachments() {
 	r := rd.r
+	if cat := r.Catalog(); cat != nil {
+		if af, hasAF := cat["AF"]; hasAF {
+			dropAFValueRW(rd.rw, af)
+			newRoot := rd.pendingRoot(cat)
+			delete(newRoot, "AF")
+			if num := refNumOr(r.trailer["Root"]); num != 0 {
+				rd.rw.replace[num] = newRoot
+			}
+		}
+	}
 	names, _ := r.resolve(r.Catalog()["Names"]).(Dict)
 	if names != nil {
 		if _, has := names["EmbeddedFiles"]; has {
@@ -462,8 +615,11 @@ func (rd *Redactor) dropAttachments() {
 		}
 		dropTree(r, rd.rw, names["EmbeddedFiles"], 0)
 	}
-	// And the ones a page carries as a paperclip.
+	// And the ones a page carries as a paperclip or page-level /AF.
 	for page := 0; page < len(r.pages); page++ {
+		if af, hasAF := r.pages[page].dict["AF"]; hasAF {
+			dropAFValueRW(rd.rw, af)
+		}
 		annots, ok := r.resolve(r.pages[page].dict["Annots"]).(Array)
 		if !ok {
 			continue
@@ -503,24 +659,9 @@ func dropTree(r *Reader, rw *rewriter, v any, depth int) {
 	}
 }
 
-// dropFilespec marks a file specification and its stream for removal.
+// dropFilespec marks a file specification and its /EF and /RF streams for removal.
 func dropFilespec(r *Reader, rw *rewriter, v any) {
-	if num := refNumOr(v); num != 0 {
-		rw.drop[num] = true
-	}
-	spec, ok := r.resolve(v).(Dict)
-	if !ok {
-		return
-	}
-	ef, ok := r.resolve(spec["EF"]).(Dict)
-	if !ok {
-		return
-	}
-	for _, key := range []Name{"F", "UF", "DOS", "Mac", "Unix"} {
-		if num := refNumOr(ef[key]); num != 0 {
-			rw.drop[num] = true
-		}
-	}
+	dropFilespecRW(rw, v)
 }
 
 func (rd *Redactor) newObject(v any) Ref {
@@ -557,9 +698,15 @@ func (rd *Redactor) buildPlan() error {
 		rd.stripDocumentMetadata()
 	}
 	// Strings neither the page rewrite nor the object scrub reaches:
-	// the inline dictionaries of marked content (/ActualText, /Alt) and
-	// the XML of an XFA packet. Here they are deleted, since a
-	// redaction has no replacement to offer (pseudonymize_content.go).
+	// /StructTreeRoot (/Alt, /ActualText, /E), /Outlines (/Title), the
+	// inline dictionaries of marked content (/ActualText, /Alt), and the
+	// XML of an XFA packet. Here they are deleted, since a redaction has
+	// no replacement to offer.
+	if len(rd.literals) > 0 || len(rd.patterns) > 0 {
+		if err := rd.scrubRedactedStrings(); err != nil {
+			return err
+		}
+	}
 	subs := make([]Pseudonym, 0, len(rd.literals))
 	for _, lit := range rd.literals {
 		subs = append(subs, Pseudonym{From: lit, To: ""})
@@ -575,12 +722,150 @@ func (rd *Redactor) buildPlan() error {
 			return err
 		}
 	}
-	// Every image the document still reaches sheds its alternates and
-	// its own XMP, whether or not a page drew it into a redacted area.
+	// Every image and page sheds its alternates, thumbnails, private data
+	// and XMP, and the entire reachable graph sheds all PDF 2.0 /AF
+	// Associated Files (Catalog, Pages, StructTreeRoot, XObjects, Annots,
+	// marked-content properties).
 	if err := stripLeakRoutesInGraph(rd.rw); err != nil {
 		return err
 	}
+	if err := stripAssociatedFilesInGraph(rd.rw); err != nil {
+		return err
+	}
 	return nil
+}
+
+// scrubRedactedStrings deletes matches of rd.literals (honoring rd.mode()) and
+// rd.patterns from strings across the reachable object graph (such as
+// /StructTreeRoot /Alt and /ActualText, /Outlines /Title, annotations, and
+// form values), leaving binary signature blobs and CIDSystemInfo intact.
+func (rd *Redactor) scrubRedactedStrings() error {
+	live, err := rd.rw.reachableFromTrailer()
+	if err != nil {
+		return err
+	}
+	mode := rd.mode()
+	var walk func(v any, depth int) (any, bool)
+	walk = func(v any, depth int) (any, bool) {
+		if depth > maxCopyDepth {
+			return v, false
+		}
+		switch t := v.(type) {
+		case String:
+			text := decodeTextString(t)
+			got := redactString(text, rd.literals, rd.patterns, mode)
+			if got == text {
+				return t, false
+			}
+			return String(textStringBytes(got)), true
+		case Dict:
+			isSig := r_isSignature(t)
+			_, hasSup := t["Supplement"]
+			isCIDInfo := hasSup && (t["Registry"] != nil || t["Ordering"] != nil)
+			if isCIDInfo {
+				return t, false
+			}
+			var out Dict
+			for _, k := range sortedKeys(t) {
+				if isSig && (k == "Contents" || k == "ByteRange") {
+					continue
+				}
+				cp, ch := walk(t[k], depth+1)
+				if !ch {
+					continue
+				}
+				if out == nil {
+					out = cloneDict(t)
+				}
+				out[k] = cp
+			}
+			if out == nil {
+				return t, false
+			}
+			if isAnnotation(t) {
+				delete(out, "AP")
+				out["NeedAppearances"] = true
+			}
+			return out, true
+		case Array:
+			var out Array
+			for i, elem := range t {
+				cp, ch := walk(elem, depth+1)
+				if !ch {
+					continue
+				}
+				if out == nil {
+					out = append(Array{}, t...)
+				}
+				out[i] = cp
+			}
+			if out == nil {
+				return t, false
+			}
+			return out, true
+		case *rawStream:
+			d, ch := walk(t.dict, depth+1)
+			nd, _ := d.(Dict)
+			if nd == nil {
+				nd = t.dict
+			}
+			if (t.dict["Subtype"] == Name("XML") || t.dict["Type"] == Name("Metadata")) && t.dict["Filter"] == nil {
+				orig := string(t.data)
+				got := redactString(orig, rd.literals, rd.patterns, mode)
+				if got != orig {
+					return &rawStream{dict: nd, data: []byte(got)}, true
+				}
+			}
+			if ch {
+				return &rawStream{dict: nd, data: t.data}, true
+			}
+			return t, false
+		}
+		return v, false
+	}
+	for num := range live {
+		obj, err := rd.rw.object(num)
+		if err != nil || obj == nil {
+			continue
+		}
+		if out, changed := walk(obj, 0); changed {
+			rd.rw.replace[num] = out
+		}
+	}
+	return nil
+}
+
+func redactString(text string, literals []string, patterns []*regexp.Regexp, mode matchMode) string {
+	if text == "" {
+		return text
+	}
+	var ranges [][2]int
+	for _, lit := range literals {
+		if lit == "" {
+			continue
+		}
+		ranges = append(ranges, literalRanges(text, lit, mode)...)
+	}
+	for _, re := range patterns {
+		if re == nil {
+			continue
+		}
+		for _, loc := range re.FindAllStringIndex(text, -1) {
+			ranges = append(ranges, [2]int{loc[0], loc[1]})
+		}
+	}
+	if len(ranges) == 0 {
+		return text
+	}
+	merged := mergeRanges(ranges, len(text))
+	var b strings.Builder
+	prev := 0
+	for _, rg := range merged {
+		b.WriteString(text[prev:rg[0]])
+		prev = rg[1]
+	}
+	b.WriteString(text[prev:])
+	return b.String()
 }
 
 // planPage works out every change to one page.
@@ -759,6 +1044,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		rd.rw.replace[ref.Num] = compressedStreamWith(target.stream.dict, data)
 	}
 
+	rd.stripFileAttachmentAnnots(pageDict)
 	if !rd.keepAnnots && len(areas) > 0 {
 		rd.dropAnnotations(page, pageDict, areas)
 	}
@@ -922,6 +1208,37 @@ func prefixWidth(run *TextRun, s string) float64 {
 }
 
 func (rd *Redactor) mark(m RedactionMark) { rd.marks = append(rd.marks, m) }
+
+// stripFileAttachmentAnnots removes every /FileAttachment annotation (inline
+// or indirect) from pageDict's /Annots array and drops its filespec streams.
+func (rd *Redactor) stripFileAttachmentAnnots(pageDict Dict) {
+	arr, ok := rd.r.resolve(pageDict["Annots"]).(Array)
+	if !ok {
+		return
+	}
+	kept := make(Array, 0, len(arr))
+	removed := false
+	for _, entry := range arr {
+		ad, ok := rd.r.resolve(entry).(Dict)
+		if ok && rd.r.resolve(ad["Subtype"]) == Name("FileAttachment") {
+			removed = true
+			if num := refNumOr(entry); num != 0 {
+				rd.rw.drop[num] = true
+			}
+			dropFilespec(rd.r, rd.rw, ad["FS"])
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if !removed {
+		return
+	}
+	if len(kept) == 0 {
+		delete(pageDict, "Annots")
+	} else {
+		pageDict["Annots"] = kept
+	}
+}
 
 // dropAnnotations removes annotations that fall inside a redacted area.
 func (rd *Redactor) dropAnnotations(page int, pageDict Dict, areas []rect) {
@@ -1487,12 +1804,23 @@ func redactedOps(run *TextRun, ranges [][2]int) ([]byte, string, error) {
 // each move before it, and a table's header row taken partly out drew
 // what it kept in the next column. ok is false when the codes do not
 // account for the run.
-func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText string, ok bool) {
-	step := run.codeStep
-	if step < 1 {
-		step = 1
+// codeByteLen returns the raw input byte length of code index i in run.codes.
+func (run *TextRun) codeByteLen(i int) int {
+	if i >= 0 && i < len(run.codeBytes) && run.codeBytes[i] > 0 {
+		return run.codeBytes[i]
 	}
-	if len(run.codeText)*step != len(run.codes) {
+	if run.codeStep >= 1 {
+		return run.codeStep
+	}
+	return 1
+}
+
+func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText string, ok bool) {
+	totalBytes := 0
+	for i := range run.codeText {
+		totalBytes += run.codeByteLen(i)
+	}
+	if totalBytes != len(run.codes) {
 		return nil, "", false
 	}
 	var b, removed strings.Builder
@@ -1512,8 +1840,11 @@ func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText s
 			fmt.Fprintf(&b, " %s ", fl(-d))
 		}
 	}
-	pen, at := 0.0, 0
+	pen, at, byteOff := 0.0, 0, 0
 	for i, n := range run.codeText {
+		cb := run.codeByteLen(i)
+		start, end := byteOff, byteOff+cb
+		byteOff = end
 		gone := false
 		for _, r := range ranges {
 			// As codeSlice decides what a range holds.
@@ -1524,7 +1855,7 @@ func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText s
 		}
 		if !gone {
 			move(run.codeAt[i] - pen)
-			kept = append(kept, run.codes[i*step:(i+1)*step]...)
+			kept = append(kept, run.codes[start:end]...)
 			pen = run.codeAt[i] + run.codeW[i]
 		}
 		at += n
@@ -1547,14 +1878,12 @@ var errNoCodes = errors.New("gopdf: the run's character codes are unknown")
 // each code produced, so a ligature or a multi-character code maps
 // correctly rather than by assuming one code per character.
 func (run *TextRun) codeSlice(lo, hi int) []byte {
-	step := run.codeStep
-	if step < 1 {
-		step = 1
-	}
 	var out []byte
-	at := 0
+	at, byteOff := 0, 0
 	for i, n := range run.codeText {
-		start, end := i*step, (i+1)*step
+		cb := run.codeByteLen(i)
+		start, end := byteOff, byteOff+cb
+		byteOff = end
 		if end > len(run.codes) {
 			break
 		}

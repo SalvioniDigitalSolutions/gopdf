@@ -9,6 +9,13 @@ import (
 // sub-bands, precincts and code-blocks, and the packets that say which
 // code-block gets which bytes.
 
+type jpxTilePart struct {
+	data    []byte
+	headers []byte
+	packed  bool
+	poc     []jpxProgression
+}
+
 type jpxTile struct {
 	index  int
 	params jpxParams
@@ -17,6 +24,7 @@ type jpxTile struct {
 	// them apart from the packets; packed says that it does.
 	headers        []byte
 	packed         bool
+	parts          []jpxTilePart
 	hdr            *jpxBits
 	x0, y0, x1, y1 int
 	comps          []*jpxTileComp
@@ -439,33 +447,51 @@ func (b *jpxBits) align() {
 // 65,535 layers over precincts that hold nothing costs its resolutions
 // and components once, not once a layer.
 func (d *jpxDecoder) readPackets(t *jpxTile) {
-	br := &jpxBits{data: t.data}
-	t.hdr = br
-	if t.packed {
-		t.hdr = &jpxBits{data: t.headers}
-	}
 	maxRes := 0
 	for _, tc := range t.comps {
 		maxRes = max(maxRes, len(tc.res))
 	}
-	stretches := t.params.poc
-	if len(stretches) == 0 {
-		stretches = []jpxProgression{{
-			prog: t.params.prog, res1: maxRes, comp1: len(t.comps), layers: t.params.layers,
+	parts := t.parts
+	if len(parts) == 0 {
+		parts = []jpxTilePart{{
+			data:    t.data,
+			headers: t.headers,
+			packed:  t.packed,
+			poc:     t.params.poc,
 		}}
 	}
-	for _, s := range stretches {
-		if !d.spend(1) || d.tileOutOfBytes(t, br) {
-			return
+	for pi := range parts {
+		part := &parts[pi]
+		br := &jpxBits{data: part.data}
+		t.hdr = br
+		if part.packed {
+			t.hdr = &jpxBits{data: part.headers}
 		}
-		s.res1 = min(s.res1, maxRes)
-		s.comp1 = min(s.comp1, len(t.comps))
-		s.layers = min(s.layers, t.params.layers)
-		if s.res0 < 0 || s.comp0 < 0 || s.res0 >= s.res1 || s.comp0 >= s.comp1 || s.layers <= 0 {
-			continue
+		stretches := part.poc
+		if len(stretches) == 0 {
+			stretches = []jpxProgression{{
+				prog: t.params.prog, res1: maxRes, comp1: len(t.comps), layers: t.params.layers,
+			}}
 		}
-		if !d.readStretch(t, br, s) {
-			return
+		for _, s := range stretches {
+			if !d.spend(1) || d.tileOutOfBytes(t, br) {
+				if d.workOut {
+					return
+				}
+				break
+			}
+			s.res1 = min(s.res1, maxRes)
+			s.comp1 = min(s.comp1, len(t.comps))
+			s.layers = min(s.layers, t.params.layers)
+			if s.res0 < 0 || s.comp0 < 0 || s.res0 >= s.res1 || s.comp0 >= s.comp1 || s.layers <= 0 {
+				continue
+			}
+			if !d.readStretch(t, br, s) {
+				if d.workOut {
+					return
+				}
+				break
+			}
 		}
 	}
 }
@@ -649,6 +675,9 @@ func (d *jpxDecoder) readPacket(t *jpxTile, body *jpxBits, tc *jpxTileComp, r, p
 		for bi := range pr.bands {
 			pb := &pr.bands[bi]
 			for k := range pb.blocks {
+				if !d.spend(1) {
+					return false
+				}
 				blk := &pb.blocks[k]
 				x, y := k%pb.cw, k/pb.cw
 				var in bool
@@ -687,6 +716,9 @@ func (d *jpxDecoder) readPacket(t *jpxTile, body *jpxBits, tc *jpxTileComp, r, p
 				// The passes go into segments. Most code-blocks have one;
 				// the styles that end the coder early have more.
 				for passes > 0 {
+					if !d.spend(1) {
+						return false
+					}
 					if n := len(blk.segs); n == 0 || blk.segs[n-1].passes == blk.segs[n-1].max {
 						blk.segs = append(blk.segs, jpxSeg{max: jpxSegLimit(style, blk.segs)})
 					}

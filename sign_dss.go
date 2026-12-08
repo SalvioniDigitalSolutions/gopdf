@@ -102,14 +102,14 @@ func (u *Updater) AddDSS(data DSSData) error {
 		return err
 	}
 	var dss Dict
-	if existing, ok := u.r.resolve(cat["DSS"]).(Dict); ok {
+	if existing, ok := u.resolveForEdit(cat["DSS"]).(Dict); ok {
 		dss = cloneDict(existing)
 	} else {
 		dss = Dict{"Type": Name("DSS")}
 	}
 	addStreamRefs := func(existing any, blobs [][]byte) Array {
 		var refs Array
-		if arr, ok := u.r.resolve(existing).(Array); ok {
+		if arr, ok := u.resolveForEdit(existing).(Array); ok {
 			refs = append(refs, arr...)
 		}
 		for _, b := range blobs {
@@ -132,30 +132,49 @@ func (u *Updater) AddDSS(data DSSData) error {
 	}
 	if len(data.VRI) > 0 {
 		var vri Dict
-		if existing, ok := u.r.resolve(dss["VRI"]).(Dict); ok {
+		if existing, ok := u.resolveForEdit(dss["VRI"]).(Dict); ok {
 			vri = cloneDict(existing)
 		} else {
 			vri = Dict{}
 		}
 		for key, ent := range data.VRI {
-			vd := Dict{}
+			normKey := Name(strings.ToUpper(key))
+			var vd Dict
+			if existingVD, ok := u.resolveForEdit(vri[normKey]).(Dict); ok {
+				vd = cloneDict(existingVD)
+			} else {
+				vd = Dict{}
+			}
 			if len(ent.Certs) > 0 {
-				vd["Cert"] = addStreamRefs(nil, ent.Certs)
+				vd["Cert"] = addStreamRefs(vd["Cert"], ent.Certs)
 			}
 			if len(ent.CRLs) > 0 {
-				vd["CRL"] = addStreamRefs(nil, ent.CRLs)
+				vd["CRL"] = addStreamRefs(vd["CRL"], ent.CRLs)
 			}
 			if len(ent.OCSPs) > 0 {
-				vd["OCSP"] = addStreamRefs(nil, ent.OCSPs)
+				vd["OCSP"] = addStreamRefs(vd["OCSP"], ent.OCSPs)
 			}
 			if !ent.Timestamp.IsZero() {
 				vd["TU"] = String(strings.Trim(pdfDate(ent.Timestamp), "()"))
 			}
-			vri[Name(strings.ToUpper(key))] = Ref{Num: u.add(vd)}
+			if existingRef, ok := vri[normKey].(Ref); ok {
+				if _, pending := u.changed[existingRef.Num]; pending {
+					u.set(existingRef.Num, vd)
+					continue
+				}
+			}
+			vri[normKey] = Ref{Num: u.add(vd)}
 		}
 		dss["VRI"] = vri
 	}
 
+	if existingRef, ok := cat["DSS"].(Ref); ok {
+		if _, pending := u.changed[existingRef.Num]; pending {
+			u.set(existingRef.Num, dss)
+			u.set(catNum, cat)
+			return nil
+		}
+	}
 	dssNum := u.add(dss)
 	cat["DSS"] = Ref{Num: dssNum}
 	u.set(catNum, cat)

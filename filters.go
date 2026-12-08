@@ -274,15 +274,32 @@ func applyPredictor(data []byte, parm Dict, r *Reader) ([]byte, error) {
 		colors = v
 	}
 	bpc := 8
-	if v, ok := toInt(r.resolve(parm["BitsPerComponent"])); ok && v > 0 {
-		bpc = v
+	if v, ok := toInt(r.resolve(parm["BitsPerComponent"])); ok {
+		switch v {
+		case 1, 2, 4, 8, 16:
+			bpc = v
+		default:
+			return nil, errSyntax
+		}
 	}
 	columns := 1
 	if v, ok := toInt(r.resolve(parm["Columns"])); ok && v > 0 {
 		columns = v
 	}
-	bpp := (colors*bpc + 7) / 8
-	rowLen := (colors*bpc*columns + 7) / 8
+	const maxRowBits = int64(maxDecodedStream) * 8
+	if int64(colors) > maxRowBits/int64(bpc) {
+		return nil, errSyntax
+	}
+	pixelBits := int64(colors) * int64(bpc)
+	bpp := int((pixelBits + 7) / 8)
+	if bpp <= 0 || bpp > maxDecodedStream {
+		return nil, errSyntax
+	}
+	if int64(columns) > maxRowBits/pixelBits {
+		return nil, errSyntax
+	}
+	rowBits := pixelBits * int64(columns)
+	rowLen := int((rowBits + 7) / 8)
 	if rowLen <= 0 || rowLen > maxDecodedStream {
 		return nil, errSyntax
 	}
@@ -292,6 +309,9 @@ func applyPredictor(data []byte, parm Dict, r *Reader) ([]byte, error) {
 	}
 
 	// PNG predictors: each row is prefixed by a filter-type byte.
+	if len(data) < rowLen+1 {
+		return []byte{}, nil
+	}
 	nRows := len(data) / (rowLen + 1)
 	out := make([]byte, 0, nRows*rowLen)
 	var prior []byte
@@ -330,6 +350,9 @@ func applyPredictor(data []byte, parm Dict, r *Reader) ([]byte, error) {
 }
 
 func applyTIFFPredictor(data []byte, colors, bpc, columns, rowLen int) ([]byte, error) {
+	if len(data) < rowLen || columns <= 1 {
+		return append([]byte(nil), data...), nil
+	}
 	out := append([]byte(nil), data...)
 	switch bpc {
 	case 8:
@@ -354,28 +377,23 @@ func applyTIFFPredictor(data []byte, colors, bpc, columns, rowLen int) ([]byte, 
 	case 1, 2, 4:
 		mask := uint8((1 << uint(bpc)) - 1)
 		nSamples := colors * columns
-		samples := make([]uint8, nSamples)
+		remBits := (nSamples * bpc) % 8
 		for row := 0; row+rowLen <= len(out); row += rowLen {
-			// Unpack MSB-first samples.
-			bitPos := 0
-			for s := 0; s < nSamples; s++ {
-				b := out[row+bitPos/8]
-				shift := 8 - bpc - (bitPos % 8)
-				samples[s] = (b >> uint(shift)) & mask
-				bitPos += bpc
-			}
+			// Decode MSB-first samples in place using the already-decoded
+			// sample colors positions earlier in the row (O(1) scratch space).
 			for s := colors; s < nSamples; s++ {
-				samples[s] = (samples[s] + samples[s-colors]) & mask
+				prevBit := (s - colors) * bpc
+				curBit := s * bpc
+				prevShift := uint(8 - bpc - (prevBit % 8))
+				curShift := uint(8 - bpc - (curBit % 8))
+				prevVal := (out[row+prevBit/8] >> prevShift) & mask
+				curIdx := row + curBit/8
+				curVal := (out[curIdx] >> curShift) & mask
+				sum := (curVal + prevVal) & mask
+				out[curIdx] = (out[curIdx] &^ (mask << curShift)) | (sum << curShift)
 			}
-			// Clear and repack row MSB-first.
-			for j := 0; j < rowLen; j++ {
-				out[row+j] = 0
-			}
-			bitPos = 0
-			for s := 0; s < nSamples; s++ {
-				shift := 8 - bpc - (bitPos % 8)
-				out[row+bitPos/8] |= (samples[s] & mask) << uint(shift)
-				bitPos += bpc
+			if remBits != 0 {
+				out[row+rowLen-1] &^= byte(1<<uint(8-remBits)) - 1
 			}
 		}
 		return out, nil
@@ -556,8 +574,12 @@ func EncodeLZW(data []byte) []byte {
 
 // EncodeCCITTFaxG4 encodes a bi-level bitmap (one byte per pixel: 0=white,
 // non-zero=black) using CCITT Group 4 / MMR compression with an EOFB marker
-// (ISO 32000-1 §7.4.6, K=-1).
+// (ISO 32000-1 §7.4.6, K=-1). Returns nil if dimensions are invalid or pix is
+// shorter than width*height.
 func EncodeCCITTFaxG4(pix []byte, width, height int) []byte {
+	if width <= 0 || height <= 0 || len(pix)/width < height {
+		return nil
+	}
 	return ccitt.EncodeMMR(pix, width, height, true)
 }
 
@@ -569,6 +591,8 @@ func NewFilteredStream(d Dict, raw []byte, filters ...StreamFilter) (*Stream, er
 	if d != nil {
 		outDict = d.Clone()
 	}
+	delete(outDict, "Filter")
+	delete(outDict, "DecodeParms")
 	data := raw
 	var applied []Name
 	for _, f := range filters {

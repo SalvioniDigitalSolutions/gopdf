@@ -107,6 +107,14 @@ func EncodeJPEG2000WithOptions(m image.Image, opts JPEG2000Options) ([]byte, err
 			}
 		}
 		planes = [][]int32{p}
+		if opts.EmbedAlpha {
+			aPlane := make([]int32, w*h)
+			for i := range aPlane {
+				aPlane[i] = 127 // 255 - 128 (fully opaque)
+			}
+			planes = append(planes, aPlane)
+			alphaChan = 1
+		}
 	} else {
 		rPlane := make([]int32, w*h)
 		gPlane := make([]int32, w*h)
@@ -137,10 +145,10 @@ func EncodeJPEG2000WithOptions(m image.Image, opts JPEG2000Options) ([]byte, err
 	var cs []byte
 	if opts.Lossy {
 		q := opts.Quality
-		if q <= 0 {
+		if math.IsNaN(q) || q <= 0 {
 			q = 80
 		}
-		if q > 100 {
+		if math.IsInf(q, 1) || q > 100 {
 			q = 100
 		}
 		cs = encodeJP2CodestreamLossy(w, h, planes, levels, q)
@@ -524,8 +532,18 @@ func encodeJP2CodestreamLossless(w, h int, planes [][]int32, levels int) []byte 
 	}
 
 	var tileData bytes.Buffer
-	// LRCP: layer=0, r=0..levels, c=0..nc-1, precinct=0.
+	// LRCP: layer=0, r=0..levels, c=0..nc-1, precinct=(py, px) in raster order.
+	// With default COD Scod=0x00, precinct exponents are PPx=PPy=15 (32768).
 	for r := 0; r <= levels; r++ {
+		sh := uint(levels - r)
+		resW := jpxCeilPow2(w, sh)
+		resH := jpxCeilPow2(h, sh)
+		pw := jpxCeilPow2(resW, 15)
+		ph := jpxCeilPow2(resH, 15)
+		gx, gy := uint(15), uint(15)
+		if r > 0 {
+			gx, gy = 14, 14
+		}
 		for ci := 0; ci < nc; ci++ {
 			var resBands []jpxEncSubband
 			var bandBps []int
@@ -541,7 +559,11 @@ func encodeJP2CodestreamLossless(w, h int, planes [][]int32, levels int) []byte 
 					exps[base+2] + guardBits - 1,
 				}
 			}
-			writeJPXResPacket(&tileData, cbSize, resBands, bandBps)
+			for py := 0; py < ph; py++ {
+				for px := 0; px < pw; px++ {
+					writeJPXResPacket(&tileData, cbSize, resBands, bandBps, px, py, gx, gy)
+				}
+			}
 		}
 	}
 
@@ -646,6 +668,15 @@ func encodeJP2CodestreamLossy(w, h int, planes [][]int32, levels int, quality fl
 	)
 	var tileData bytes.Buffer
 	for r := 0; r <= levels; r++ {
+		sh := uint(levels - r)
+		resW := jpxCeilPow2(w, sh)
+		resH := jpxCeilPow2(h, sh)
+		pw := jpxCeilPow2(resW, 15)
+		ph := jpxCeilPow2(resH, 15)
+		gx, gy := uint(15), uint(15)
+		if r > 0 {
+			gx, gy = 14, 14
+		}
 		for ci := 0; ci < nc; ci++ {
 			var resBands []jpxEncSubband
 			var bandBps []int
@@ -661,7 +692,11 @@ func encodeJP2CodestreamLossy(w, h int, planes [][]int32, levels int, quality fl
 					exps[base+2] + guardBits - 1,
 				}
 			}
-			writeJPXResPacket(&tileData, cbSize, resBands, bandBps)
+			for py := 0; py < ph; py++ {
+				for px := 0; px < pw; px++ {
+					writeJPXResPacket(&tileData, cbSize, resBands, bandBps, px, py, gx, gy)
+				}
+			}
 		}
 	}
 
@@ -789,7 +824,7 @@ type jpxEncodedCB struct {
 	data     []byte
 }
 
-func writeJPXResPacket(dst *bytes.Buffer, cbSize int, bands []jpxEncSubband, bandBps []int) {
+func writeJPXResPacket(dst *bytes.Buffer, cbSize int, bands []jpxEncSubband, bandBps []int, px, py int, gx, gy uint) {
 	type bandBlocks struct {
 		cw, ch   int
 		cbs      []jpxEncodedCB
@@ -800,20 +835,24 @@ func writeJPXResPacket(dst *bytes.Buffer, cbSize int, bands []jpxEncSubband, ban
 	anyIncluded := false
 
 	for bi, sb := range bands {
-		if sb.w <= 0 || sb.h <= 0 {
+		bxStart := px << gx
+		byStart := py << gy
+		bxEnd := min((px+1)<<gx, sb.w)
+		byEnd := min((py+1)<<gy, sb.h)
+		if bxEnd <= bxStart || byEnd <= byStart {
 			continue
 		}
-		cw := (sb.w + cbSize - 1) / cbSize
-		ch := (sb.h + cbSize - 1) / cbSize
+		cw := (bxEnd - bxStart + cbSize - 1) / cbSize
+		ch := (byEnd - byStart + cbSize - 1) / cbSize
 		cbs := make([]jpxEncodedCB, cw*ch)
 		inclVals := make([]int32, cw*ch)
 		zeroVals := make([]int32, cw*ch)
 		for by := 0; by < ch; by++ {
-			y0 := by * cbSize
-			y1 := min(y0+cbSize, sb.h)
+			y0 := byStart + by*cbSize
+			y1 := min(y0+cbSize, byEnd)
 			for bx := 0; bx < cw; bx++ {
-				x0 := bx * cbSize
-				x1 := min(x0+cbSize, sb.w)
+				x0 := bxStart + bx*cbSize
+				x1 := min(x0+cbSize, bxEnd)
 				idx := by*cw + bx
 				cb := jpxEncodeCodeBlock(sb.ints, sb.w, x0, y0, x1-x0, y1-y0, bandBps[bi], sb.orient)
 				cbs[idx] = cb

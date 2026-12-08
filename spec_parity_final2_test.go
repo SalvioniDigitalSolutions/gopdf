@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -71,7 +72,8 @@ func TestFinal2PageGroupDCTInline16BpcAndAnnots(t *testing.T) {
 	}
 	jpgBytes := jpgBuf.Bytes()
 
-	// ColorTransform 0 injects Adobe APP14 transform=0 before SOF; patching existing APP14 flips transform byte.
+	// ColorTransform 0 injects Adobe APP14 transform=0 before SOF when absent;
+	// per ISO 32000-1 §7.4.8 Table 13, an existing Adobe APP14 marker takes precedence.
 	ct0 := applyDCTColorTransform(&Reader{}, jpgBytes, Dict{"ColorTransform": int64(0)})
 	off0, comps0, _ := jpegInspectAPP14AndComps(ct0)
 	if off0 < 0 || ct0[off0] != 0 || comps0 != 3 {
@@ -79,8 +81,8 @@ func TestFinal2PageGroupDCTInline16BpcAndAnnots(t *testing.T) {
 	}
 	ct1 := applyDCTColorTransform(&Reader{}, ct0, Dict{"ColorTransform": int64(1)})
 	off1, _, _ := jpegInspectAPP14AndComps(ct1)
-	if off1 < 0 || ct1[off1] != 1 {
-		t.Errorf("applyDCTColorTransform(1) on existing APP14: transform=%d", ct1[off1])
+	if off1 < 0 || ct1[off1] != 0 {
+		t.Errorf("applyDCTColorTransform(1) should preserve existing APP14: transform=%d", ct1[off1])
 	}
 
 	// Inverted RGB JPEG via /Decode [1 0 1 0 1 0] -> solid red becomes cyan.
@@ -1079,14 +1081,66 @@ func TestFinal2SHA3And32002TSACAChainAndAttachedToSigMAC(t *testing.T) {
 			if err := r2.VerifyMAC(); err != nil {
 				t.Fatalf("AttachedToSig r2.VerifyMAC(): %v", err)
 			}
-			// 1-bit tamper in signed encrypted PDF fails BOTH Verify() and VerifyMAC()!
+			// 1-bit tamper in an actual content-stream/body byte fails BOTH Verify() and VerifyMAC()!
 			tampered := append([]byte(nil), sigBuf.Bytes()...)
-			tampered[25] ^= 0x01
+			contentsRef, ok := r2.pages[0].dict["Contents"].(Ref)
+			if !ok {
+				t.Fatalf("page 0 /Contents is not an indirect Ref: %T", r2.pages[0].dict["Contents"])
+			}
+			ent, ok := r2.xref[contentsRef.Num]
+			if !ok {
+				t.Fatalf("missing xref entry for content stream obj %d", contentsRef.Num)
+			}
+			stmRel := bytes.Index(tampered[ent.offset:], []byte("stream\n"))
+			if stmRel < 0 {
+				t.Fatalf("content stream obj %d missing stream keyword", contentsRef.Num)
+			}
+			tampered[int(ent.offset)+stmRel+len("stream\n")+4] ^= 0x01
 			rTam, err := NewReaderPassword(tampered, "user")
-			if err == nil {
-				if err := rTam.VerifyMAC(); !errors.Is(err, ErrMACTampered) {
-					t.Errorf("tampered AttachedToSig VerifyMAC = %v, want ErrMACTampered", err)
-				}
+			if err != nil {
+				t.Fatalf("NewReaderPassword(body-tampered AttachedToSig): %v", err)
+			}
+			if err := rTam.Signatures()[0].Verify(); err == nil {
+				t.Error("body-tampered AttachedToSig sig.Verify() = nil, want error")
+			}
+			if err := rTam.VerifyMAC(); !errors.Is(err, ErrMACTampered) {
+				t.Errorf("body-tampered AttachedToSig VerifyMAC = %v, want ErrMACTampered", err)
+			}
+
+			// 1-bit tamper inside the CMS AuthenticatedData MAC value (leaving document
+			// digest intact) must hit the HMAC mismatch branch and return ErrMACTampered!
+			sd, err := parseCMSSignedData(sigs[0].blob)
+			if err != nil || len(sd.SignerInfos) == 0 {
+				t.Fatalf("parseCMSSignedData: %v", err)
+			}
+			macBlob := findUnsignedPDFMacAttr(sd.SignerInfos[0].UnsignedAttrs)
+			var ci contentInfo
+			if _, err := asn1.Unmarshal(macBlob, &ci); err != nil {
+				t.Fatalf("unmarshal MAC ContentInfo: %v", err)
+			}
+			var ad cmsAuthenticatedData
+			if _, err := asn1.Unmarshal(ci.Content.Bytes, &ad); err != nil || len(ad.Mac) == 0 {
+				t.Fatalf("unmarshal AuthenticatedData: %v (mac len=%d)", err, len(ad.Mac))
+			}
+			macHex := []byte(strings.ToUpper(hex.EncodeToString(ad.Mac)))
+			macTampered := append([]byte(nil), sigBuf.Bytes()...)
+			sigBR := sigs[0].ByteRange
+			gap := macTampered[sigBR[1]:sigBR[2]]
+			macPos := bytes.Index(gap, macHex)
+			if macPos < 0 {
+				t.Fatal("could not locate CMS AuthenticatedData MAC hex inside /Contents")
+			}
+			if gap[macPos] == '0' {
+				gap[macPos] = '1'
+			} else {
+				gap[macPos] = '0'
+			}
+			rMacTam, err := NewReaderPassword(macTampered, "user")
+			if err != nil {
+				t.Fatalf("NewReaderPassword(MAC-tampered AttachedToSig): %v", err)
+			}
+			if err := rMacTam.VerifyMAC(); !errors.Is(err, ErrMACTampered) || !strings.Contains(err.Error(), "HMAC mismatch") {
+				t.Errorf("MAC-tampered AttachedToSig VerifyMAC = %v, want ErrMACTampered (HMAC mismatch)", err)
 			}
 		})
 	}

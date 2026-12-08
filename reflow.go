@@ -148,7 +148,10 @@ func (b *TextBlock) finish() {
 	b.Text = strings.Join(texts, " ")
 	if len(b.lines) > 1 {
 		b.LineHeight = b.lines[1].Y - b.lines[0].Y
-		b.leadingTS = b.lines[1].tm[5] - b.lines[0].tm[5]
+		b.leadingTS = -b.LineHeight / textScale(first)
+	} else if first.FontSize > 0 {
+		b.LineHeight = first.FontSize * 1.35
+		b.leadingTS = -b.LineHeight / textScale(first)
 	}
 }
 

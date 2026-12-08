@@ -187,11 +187,57 @@ func (r *Reader) materialize() ([]byte, error) {
 	return r.data, nil
 }
 
+const (
+	// maxSigGapBytes caps the unsigned ByteRange /Contents gap read into memory
+	// so crafted streaming PDFs cannot trigger unbounded allocations.
+	maxSigGapBytes = 1 << 20
+	// maxStreamObjWindow bounds streaming window growth when parsing an indirect
+	// object header/body or classic xref section from an io.ReaderAt.
+	maxStreamObjWindow = maxDecodedStream
+)
+
+// nearWindowEnd reports whether parser position pos hit (or rolled back from)
+// the end of a streaming read window buf. It avoids treating early mid-buffer
+// syntax errors as truncated windows while still detecting split tokens,
+// comments, and rolled-back "N G R" indirect reference lookahead.
+func nearWindowEnd(buf []byte, pos int) bool {
+	if pos >= len(buf)-8 {
+		return true
+	}
+	q := &parser{data: buf, pos: pos}
+	q.skipWS()
+	if q.pos >= len(buf)-8 {
+		return true
+	}
+	if buf[q.pos] >= '0' && buf[q.pos] <= '9' {
+		for q.pos < len(buf) && buf[q.pos] >= '0' && buf[q.pos] <= '9' {
+			q.pos++
+		}
+		q.skipWS()
+		if q.pos >= len(buf)-8 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasKeywordPrefix reports whether b begins with the standalone PDF keyword kw
+// (terminated by EOF or a non-regular delimiter/whitespace byte).
+func hasKeywordPrefix(b []byte, kw string) bool {
+	if len(b) < len(kw) || string(b[:len(kw)]) != kw {
+		return false
+	}
+	return len(b) == len(kw) || !isRegular(b[len(kw)])
+}
+
 // parseClassicXrefStream reads a classic "xref ... trailer <<...>>" section
 // starting at off from r.src using an exponentially growing window.
 func (r *Reader) parseClassicXrefStream(off int64) (Dict, error) {
 	sz := r.fileSize()
 	for win := int64(64 << 10); ; win *= 2 {
+		if win > maxStreamObjWindow {
+			win = maxStreamObjWindow
+		}
 		if off+win > sz {
 			win = sz - off
 		}
@@ -205,7 +251,10 @@ func (r *Reader) parseClassicXrefStream(off int64) (Dict, error) {
 		if err == nil {
 			return trailer, nil
 		}
-		if off+win >= sz {
+		if off+win >= sz || win >= maxStreamObjWindow {
+			return nil, err
+		}
+		if !errors.Is(err, io.EOF) && !nearWindowEnd(buf, p.pos) {
 			return nil, err
 		}
 	}
@@ -228,40 +277,55 @@ func (r *Reader) parseIndirectStreamAt(off int64) (any, int, error) {
 		streamOff int64
 	)
 	for win := int64(4096); ; win *= 2 {
+		if win > maxStreamObjWindow {
+			win = maxStreamObjWindow
+		}
 		if off+win > sz {
 			win = sz - off
 		}
+		canGrow := off+win < sz && win < maxStreamObjWindow
 		buf, err := r.readAtRange(off, win)
 		if err != nil {
 			return nil, 0, errSyntax
 		}
 		p := &parser{data: buf, pos: 0, r: r}
 		if _, err := p.expectInt(); err != nil {
+			if canGrow && (errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos)) {
+				continue
+			}
 			return nil, 0, errSyntax
 		}
 		gen64, err := p.expectInt()
 		if err != nil {
+			if canGrow && (errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos)) {
+				continue
+			}
 			return nil, 0, errSyntax
 		}
 		gen = int(gen64)
 		if err := p.expectKeyword("obj"); err != nil {
+			if canGrow && (errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos)) {
+				continue
+			}
 			return nil, 0, errSyntax
 		}
 		val, err := p.next()
 		if err != nil {
-			if off+win < sz {
-				continue // dictionary or array spanned beyond current window
+			if canGrow && (errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos)) {
+				continue // dictionary, array, string, or header spanned beyond current window
 			}
 			return nil, 0, errSyntax
 		}
 		p.skipWS()
-		// Need at least 8 bytes after val to check for "stream\r\n" or "endobj".
-		if p.pos+8 > len(buf) && off+win < sz {
-			continue
-		}
-		v = val
-		if bytes.HasPrefix(buf[p.pos:], []byte("stream")) {
-			d, ok := v.(Dict)
+		// Require seeing either "stream" (with enough trailing bytes for EOL)
+		// or "endobj" before accepting val while more bytes remain in the file,
+		// so a bare Ref ("N G R") split across the window boundary cannot be
+		// truncated into int64(N).
+		if hasKeywordPrefix(buf[p.pos:], "stream") {
+			if p.pos+8 > len(buf) && canGrow {
+				continue
+			}
+			d, ok := val.(Dict)
 			if !ok {
 				return nil, 0, errSyntax
 			}
@@ -275,7 +339,17 @@ func (r *Reader) parseIndirectStreamAt(off int64) (any, int, error) {
 			}
 			isStream = true
 			streamOff = off + int64(p.pos)
+			v = val
+			break
 		}
+		if hasKeywordPrefix(buf[p.pos:], "endobj") {
+			v = val
+			break
+		}
+		if canGrow && nearWindowEnd(buf, p.pos) {
+			continue
+		}
+		v = val
 		break
 	}
 	if !isStream {
@@ -343,18 +417,17 @@ func (r *Reader) validateByteRangeOnReader(br []int) error {
 		return errors.New("gopdf: signature ByteRange is out of bounds")
 	}
 	gapLen := b2 - b1
-	if gapLen < 2 || gapLen > 1<<20 {
+	if gapLen < 2 || gapLen > maxSigGapBytes {
 		return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
 	}
 	rawGap, err := r.readAtRange(b1, gapLen)
 	if err != nil {
 		return err
 	}
-	gap := bytes.TrimSpace(rawGap)
-	if len(gap) < 2 || gap[0] != '<' || gap[len(gap)-1] != '>' {
+	if len(rawGap) < 2 || rawGap[0] != '<' || rawGap[len(rawGap)-1] != '>' {
 		return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
 	}
-	if _, ok := decodeHexString(gap[1 : len(gap)-1]); !ok {
+	if _, ok := decodeHexString(rawGap[1 : len(rawGap)-1]); !ok {
 		return errors.New("gopdf: unsigned gap in ByteRange contains non-hexadecimal data")
 	}
 	return nil

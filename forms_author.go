@@ -3,6 +3,7 @@ package gopdf
 import (
 	"fmt"
 	"strings"
+	"unicode/utf16"
 )
 
 // FieldOptions configures a form field being added to a page. The zero
@@ -219,7 +220,7 @@ func (p *Page) AddListBox(name string, x, y, w, h float64, options []string, opt
 		if yPos < 1 {
 			break
 		}
-		fmt.Fprintf(&b, "1 0 0 1 3 %s Tm (%s) Tj\n", fl(yPos), escapeString(winAnsiEncode(opt)))
+		fmt.Fprintf(&b, "1 0 0 1 3 %s Tm %s\n", fl(yPos), encodeDocTextOp(p.doc, font, fontIdx, opt))
 		yPos -= size * 1.25
 	}
 	b.WriteString("ET\nQ")
@@ -272,9 +273,9 @@ func (p *Page) AddPushButton(name string, x, y, w, h float64, label string, acti
 		tw := font.TextWidth(label, size)
 		tx := maxF(2, (w-tw)/2)
 		ty := (h - size*0.72) / 2
-		fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n(%s) Tj\nET\n",
+		fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
 			fontIdx+1, fl(size), opts.Color.components(), fl(tx), fl(ty),
-			escapeString(winAnsiEncode(label)))
+			encodeDocTextOp(p.doc, font, fontIdx, label))
 	}
 	b.WriteString("Q")
 	if action == nil {
@@ -337,14 +338,20 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 
 	font := opts.font()
 	fontIdx := p.doc.addFont(font)
+	displayVal := opts.Value
+	if opts.Password {
+		displayVal = strings.Repeat("*", len([]rune(opts.Value)))
+	}
 	size := opts.FontSize
 	if size <= 0 {
 		size = h * 0.62
 		if size > 12 {
 			size = 12
 		}
-		for size > 4 && opts.Value != "" && font.TextWidth(opts.Value, size) > w-4 {
-			size -= 0.5
+		if !opts.Multiline {
+			for size > 4 && displayVal != "" && font.TextWidth(displayVal, size) > w-4 {
+				size -= 0.5
+			}
 		}
 	}
 	da := fmt.Sprintf("/F%d %s Tf %s rg", fontIdx+1, fl(size), opts.Color.components())
@@ -380,7 +387,7 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 		b.WriteString("Q\nEMC")
 		ap = []byte(b.String())
 	} else {
-		ap = textFieldAppearance(w, h, size, fontIdx, font, opts)
+		ap = textFieldAppearance(p.doc, w, h, size, fontIdx, font, opts)
 	}
 	field.widgets = []*acroWidget{{
 		page:   p,
@@ -495,30 +502,118 @@ func fieldFrame(b *strings.Builder, w, h float64, opts FieldOptions) {
 	}
 }
 
-func textFieldAppearance(w, h, size float64, fontIdx int, font *Font, opts FieldOptions) []byte {
+// encodeDocTextOp encodes s as a PDF text-showing operator (Tj or TJ) for font
+// registered at fontIdx on doc, recording glyph usage for embedded TrueType
+// fonts so their subset and /ToUnicode tables include every rendered glyph.
+func encodeDocTextOp(doc *Document, font *Font, fontIdx int, s string) string {
+	if font.type3 != nil {
+		return "(" + string(escapeString(font.type3.encode(s))) + ") Tj"
+	}
+	if font.ttf == nil {
+		return "(" + string(escapeString(winAnsiEncode(s))) + ") Tj"
+	}
+	if s == "" {
+		return "() Tj"
+	}
+	t := font.ttf
+	usage := doc.glyphUsage(fontIdx)
+	useUTF16Codes := font.customCMap != "" || (font.predefCMap != "" &&
+		font.predefCMap != "Identity-H" && font.predefCMap != "Identity-V")
+	var b strings.Builder
+	b.WriteString("[<")
+	prev, first := uint16(0), true
+	for _, r := range s {
+		gid := t.cmap[r]
+		if !first {
+			if k := t.toEm(t.kerning(prev, gid)); k != 0 {
+				fmt.Fprintf(&b, "> %d <", -k)
+			}
+		}
+		if useUTF16Codes {
+			if r > 0xFFFF {
+				r1, r2 := utf16.EncodeRune(r)
+				fmt.Fprintf(&b, "%04X%04X", uint16(r1), uint16(r2))
+			} else {
+				fmt.Fprintf(&b, "%04X", uint16(r))
+			}
+		} else {
+			fmt.Fprintf(&b, "%04X", gid)
+		}
+		if _, ok := usage[gid]; !ok {
+			usage[gid] = r
+		}
+		prev, first = gid, false
+	}
+	b.WriteString(">] TJ")
+	return b.String()
+}
+
+func textFieldAppearance(doc *Document, w, h, size float64, fontIdx int, font *Font, opts FieldOptions) []byte {
 	var b strings.Builder
 	b.WriteString("/Tx BMC\nq\n")
 	fieldFrame(&b, w, h, opts)
-	if opts.Value != "" {
+	displayVal := opts.Value
+	if opts.Password {
+		displayVal = strings.Repeat("*", len([]rune(opts.Value)))
+	}
+	if displayVal != "" {
 		// Clip so an over-long value cannot spill outside the field.
-		fmt.Fprintf(&b, "1 1 %s %s re W n\n", fl(w-2), fl(h-2))
-		x := 2.0
-		switch opts.Align {
-		case AlignCenter:
-			x = (w - font.TextWidth(opts.Value, size)) / 2
-		case AlignRight:
-			x = w - 2 - font.TextWidth(opts.Value, size)
+		fmt.Fprintf(&b, "1 1 %s %s re W n\n", fl(maxF(0, w-2)), fl(maxF(0, h-2)))
+		switch {
+		case opts.Comb && opts.MaxLen > 0:
+			cellW := w / float64(opts.MaxLen)
+			y := (h - size*0.72) / 2
+			runes := []rune(displayVal)
+			for i, r := range runes {
+				if i >= opts.MaxLen {
+					break
+				}
+				ch := string(r)
+				cw := font.TextWidth(ch, size)
+				cx := float64(i)*cellW + (cellW-cw)/2
+				if cx < 0 {
+					cx = 0
+				}
+				fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
+					fontIdx+1, fl(size), opts.Color.components(), fl(cx), fl(y),
+					encodeDocTextOp(doc, font, fontIdx, ch))
+			}
+		case opts.Multiline:
+			leading := size * 1.2
+			lines := wrapFormLines(displayVal, w-4, func(s string) float64 { return font.TextWidth(s, size) })
+			y := h - 2 - size
+			for _, line := range lines {
+				x := 2.0
+				switch opts.Align {
+				case AlignCenter:
+					x = (w - font.TextWidth(line, size)) / 2
+				case AlignRight:
+					x = w - 2 - font.TextWidth(line, size)
+				}
+				if x < 2 {
+					x = 2
+				}
+				fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
+					fontIdx+1, fl(size), opts.Color.components(), fl(x), fl(y),
+					encodeDocTextOp(doc, font, fontIdx, line))
+				y -= leading
+			}
+		default:
+			x := 2.0
+			switch opts.Align {
+			case AlignCenter:
+				x = (w - font.TextWidth(displayVal, size)) / 2
+			case AlignRight:
+				x = w - 2 - font.TextWidth(displayVal, size)
+			}
+			if x < 2 {
+				x = 2
+			}
+			y := (h - size*0.72) / 2
+			fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
+				fontIdx+1, fl(size), opts.Color.components(), fl(x), fl(y),
+				encodeDocTextOp(doc, font, fontIdx, displayVal))
 		}
-		if x < 2 {
-			x = 2
-		}
-		y := (h - size*0.72) / 2
-		if opts.Multiline {
-			y = h - size
-		}
-		fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n(%s) Tj\nET\n",
-			fontIdx+1, fl(size), opts.Color.components(), fl(x), fl(y),
-			escapeString(winAnsiEncode(opts.Value)))
 	}
 	b.WriteString("Q\nEMC")
 	return []byte(b.String())

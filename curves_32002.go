@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"strings"
 	"time"
 )
 
@@ -923,103 +924,576 @@ func isEd448Sign(opts SignOptions) bool {
 	return false
 }
 
+var (
+	oidMD2WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 2}
+	oidMD5WithRSA     = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 4}
+	oidSHA1WithRSAObs = asn1.ObjectIdentifier{1, 3, 14, 3, 2, 29}
+)
+
+func isISO32002Cert(c *x509.Certificate) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := parseISO32002PublicKey(c.RawSubjectPublicKeyInfo)
+	return ok
+}
+
+func isSHA3OrEd448SigAlg(alg pkix.AlgorithmIdentifier) bool {
+	oid := alg.Algorithm
+	if oid.Equal(oidEd448) ||
+		oid.Equal(oidSHA3_256WithRSA) || oid.Equal(oidSHA3_384WithRSA) || oid.Equal(oidSHA3_512WithRSA) ||
+		oid.Equal(oidECDSAWithSHA3_256) || oid.Equal(oidECDSAWithSHA3_384) || oid.Equal(oidECDSAWithSHA3_512) {
+		return true
+	}
+	if oid.Equal(oidRSASSAPSS) {
+		if h, _, err := parseRSAPSSParams(alg); err == nil && isSHA3Hash(h) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWeakCertSigAlg(alg pkix.AlgorithmIdentifier) bool {
+	oid := alg.Algorithm
+	if oid.Equal(oidSHA1WithRSA) || oid.Equal(oidECDSAWithSHA1) ||
+		oid.Equal(oidMD2WithRSA) || oid.Equal(oidMD5WithRSA) || oid.Equal(oidSHA1WithRSAObs) {
+		return true
+	}
+	if oid.Equal(oidRSASSAPSS) {
+		h, _, err := parseRSAPSSParams(alg)
+		if err != nil || h == crypto.SHA1 {
+			return true
+		}
+	}
+	return false
+}
+
+type rawX509Cert struct {
+	TBS       asn1.RawValue
+	SigAlg    pkix.AlgorithmIdentifier
+	Signature asn1.BitString
+}
+
+func parseRawCertAndTBSSigAlg(certDER []byte) (rawX509Cert, pkix.AlgorithmIdentifier, error) {
+	var rawCert rawX509Cert
+	if rest, err := asn1.Unmarshal(certDER, &rawCert); err != nil || len(rest) != 0 {
+		return rawX509Cert{}, pkix.AlgorithmIdentifier{}, errors.New("gopdf: malformed X.509 certificate DER")
+	}
+	if rawCert.TBS.Class != asn1.ClassUniversal || rawCert.TBS.Tag != asn1.TagSequence {
+		return rawX509Cert{}, pkix.AlgorithmIdentifier{}, errors.New("gopdf: malformed TBSCertificate")
+	}
+	rest := rawCert.TBS.Bytes
+	var elem asn1.RawValue
+	var err error
+	rest, err = asn1.Unmarshal(rest, &elem)
+	if err != nil {
+		return rawX509Cert{}, pkix.AlgorithmIdentifier{}, err
+	}
+	// If version [0] EXPLICIT is present, advance past serialNumber next;
+	// otherwise elem was already serialNumber (X.509 v1).
+	if elem.Class == asn1.ClassContextSpecific && elem.Tag == 0 {
+		rest, err = asn1.Unmarshal(rest, &elem)
+		if err != nil {
+			return rawX509Cert{}, pkix.AlgorithmIdentifier{}, err
+		}
+	}
+	var tbsSigAlg pkix.AlgorithmIdentifier
+	if _, err := asn1.Unmarshal(rest, &tbsSigAlg); err != nil {
+		return rawX509Cert{}, pkix.AlgorithmIdentifier{}, err
+	}
+	return rawCert, tbsSigAlg, nil
+}
+
+// checkIssuerCAConstraints enforces RFC 5280 §4.2.1.9 (BasicConstraints cA)
+// and §4.2.1.3 (KeyUsage keyCertSign) on any certificate signing another cert.
+func checkIssuerCAConstraints(issuer *x509.Certificate) error {
+	if issuer == nil {
+		return errors.New("gopdf: nil issuer certificate")
+	}
+	if !issuer.BasicConstraintsValid || !issuer.IsCA {
+		return x509.ConstraintViolationError{}
+	}
+	if issuer.KeyUsage != 0 && issuer.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return x509.ConstraintViolationError{}
+	}
+	return nil
+}
+
 // verifyCertSignatureCompat verifies child's X.509 certificate signature under
-// issuer, supporting both standard crypto/x509 keys and ISO/TS 32002 curves
+// issuer, enforcing RFC 5280 CA/KeyUsage constraints, TBS/outer signature
+// algorithm equality, and rejection of weak (MD5/SHA-1) algorithms, while
+// supporting both standard crypto/x509 keys and ISO/TS 32002 curves
 // (secp256k1, Brainpool P256r1/P384r1/P512r1, Ed448) as well as SHA-3/PSS.
 func verifyCertSignatureCompat(child, issuer *x509.Certificate) error {
 	if child == nil || issuer == nil {
 		return errors.New("gopdf: nil certificate in chain")
 	}
-	if err := child.CheckSignatureFrom(issuer); err == nil {
-		return nil
+	selfPinned := bytes.Equal(child.Raw, issuer.Raw)
+	if !selfPinned {
+		if err := checkIssuerCAConstraints(issuer); err != nil {
+			return err
+		}
 	}
-	var rawCert struct {
-		TBS       asn1.RawValue
-		SigAlg    pkix.AlgorithmIdentifier
-		Signature asn1.BitString
-	}
-	if _, err := asn1.Unmarshal(child.Raw, &rawCert); err != nil {
+	rawCert, tbsSigAlg, err := parseRawCertAndTBSSigAlg(child.Raw)
+	if err != nil {
 		return err
+	}
+	if !rawCert.SigAlg.Algorithm.Equal(tbsSigAlg.Algorithm) ||
+		!bytes.Equal(rawCert.SigAlg.Parameters.FullBytes, tbsSigAlg.Parameters.FullBytes) {
+		return errors.New("gopdf: certificate TBS and outer signature algorithms do not match")
+	}
+	if isWeakCertSigAlg(rawCert.SigAlg) {
+		return fmt.Errorf("gopdf: insecure certificate signature algorithm %v", rawCert.SigAlg.Algorithm)
+	}
+	if !isISO32002Cert(issuer) && !isSHA3OrEd448SigAlg(rawCert.SigAlg) {
+		if !selfPinned {
+			err := child.CheckSignatureFrom(issuer)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, x509.ErrUnsupportedAlgorithm) {
+				return err
+			}
+		} else {
+			err := issuer.CheckSignature(child.SignatureAlgorithm, child.RawTBSCertificate, child.Signature)
+			if err == nil {
+				return nil
+			}
+			if !errors.Is(err, x509.ErrUnsupportedAlgorithm) {
+				return err
+			}
+		}
 	}
 	return verifyOCSPSignatureWithSPKI(issuer.PublicKey, issuer.RawSubjectPublicKeyInfo,
 		rawCert.SigAlg, rawCert.TBS.FullBytes, rawCert.Signature.Bytes)
 }
 
+func certAlreadyInPath(candidate *x509.Certificate, path []*x509.Certificate) bool {
+	for _, p := range path {
+		if bytes.Equal(p.Raw, candidate.Raw) {
+			return true
+		}
+		if bytes.Equal(p.RawSubject, candidate.RawSubject) &&
+			bytes.Equal(p.RawSubjectPublicKeyInfo, candidate.RawSubjectPublicKeyInfo) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchDomainConstraint(name, constraint string) bool {
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	constraint = strings.ToLower(strings.TrimSuffix(constraint, "."))
+	if name == "" || constraint == "" {
+		return false
+	}
+	if strings.HasPrefix(constraint, ".") {
+		return strings.HasSuffix(name, constraint) && len(name) > len(constraint)
+	}
+	return name == constraint || strings.HasSuffix(name, "."+constraint)
+}
+
+func matchEmailConstraint(email, constraint string) bool {
+	at := strings.LastIndexByte(email, '@')
+	if at <= 0 || at == len(email)-1 {
+		return false
+	}
+	local, host := email[:at], email[at+1:]
+	if cat := strings.LastIndexByte(constraint, '@'); cat >= 0 {
+		cLocal, cHost := constraint[:cat], constraint[cat+1:]
+		return local == cLocal && strings.EqualFold(host, cHost)
+	}
+	return matchDomainConstraint(host, constraint)
+}
+
+func checkCertNameConstraints(ca, sub *x509.Certificate) error {
+	if len(ca.ExcludedDNSDomains) > 0 || len(ca.PermittedDNSDomains) > 0 {
+		for _, dns := range sub.DNSNames {
+			for _, excl := range ca.ExcludedDNSDomains {
+				if matchDomainConstraint(dns, excl) {
+					return fmt.Errorf("gopdf: DNS name %q excluded by CA %q name constraints", dns, ca.Subject.CommonName)
+				}
+			}
+			if len(ca.PermittedDNSDomains) > 0 {
+				allowed := false
+				for _, perm := range ca.PermittedDNSDomains {
+					if matchDomainConstraint(dns, perm) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("gopdf: DNS name %q not permitted by CA %q name constraints", dns, ca.Subject.CommonName)
+				}
+			}
+		}
+	}
+	if len(ca.ExcludedEmailAddresses) > 0 || len(ca.PermittedEmailAddresses) > 0 {
+		for _, email := range sub.EmailAddresses {
+			for _, excl := range ca.ExcludedEmailAddresses {
+				if matchEmailConstraint(email, excl) {
+					return fmt.Errorf("gopdf: email %q excluded by CA %q name constraints", email, ca.Subject.CommonName)
+				}
+			}
+			if len(ca.PermittedEmailAddresses) > 0 {
+				allowed := false
+				for _, perm := range ca.PermittedEmailAddresses {
+					if matchEmailConstraint(email, perm) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("gopdf: email %q not permitted by CA %q name constraints", email, ca.Subject.CommonName)
+				}
+			}
+		}
+	}
+	if len(ca.ExcludedIPRanges) > 0 || len(ca.PermittedIPRanges) > 0 {
+		for _, ip := range sub.IPAddresses {
+			for _, excl := range ca.ExcludedIPRanges {
+				if excl != nil && excl.Contains(ip) {
+					return fmt.Errorf("gopdf: IP %s excluded by CA %q name constraints", ip.String(), ca.Subject.CommonName)
+				}
+			}
+			if len(ca.PermittedIPRanges) > 0 {
+				allowed := false
+				for _, perm := range ca.PermittedIPRanges {
+					if perm != nil && perm.Contains(ip) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("gopdf: IP %s not permitted by CA %q name constraints", ip.String(), ca.Subject.CommonName)
+				}
+			}
+		}
+	}
+	if len(ca.ExcludedURIDomains) > 0 || len(ca.PermittedURIDomains) > 0 {
+		for _, u := range sub.URIs {
+			if u == nil {
+				continue
+			}
+			host := u.Hostname()
+			for _, excl := range ca.ExcludedURIDomains {
+				if matchDomainConstraint(host, excl) {
+					return fmt.Errorf("gopdf: URI host %q excluded by CA %q name constraints", host, ca.Subject.CommonName)
+				}
+			}
+			if len(ca.PermittedURIDomains) > 0 {
+				allowed := false
+				for _, perm := range ca.PermittedURIDomains {
+					if matchDomainConstraint(host, perm) {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("gopdf: URI host %q not permitted by CA %q name constraints", host, ca.Subject.CommonName)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func checkChainNameConstraints(chain []*x509.Certificate) error {
+	for i := 1; i < len(chain); i++ {
+		ca := chain[i]
+		for j := 0; j < i; j++ {
+			if err := checkCertNameConstraints(ca, chain[j]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkChainForKeyUsageCompat(chain []*x509.Certificate, required []x509.ExtKeyUsage) bool {
+	if len(required) == 0 {
+		return true
+	}
+	for _, r := range required {
+		if r == x509.ExtKeyUsageAny {
+			return true
+		}
+	}
+	usages := append([]x509.ExtKeyUsage(nil), required...)
+	remaining := len(usages)
+NextCert:
+	for i := len(chain) - 1; i >= 0; i-- {
+		cert := chain[i]
+		if len(cert.ExtKeyUsage) == 0 && len(cert.UnknownExtKeyUsage) == 0 {
+			continue
+		}
+		for _, u := range cert.ExtKeyUsage {
+			if u == x509.ExtKeyUsageAny {
+				continue NextCert
+			}
+		}
+	NextReq:
+		for idx, req := range usages {
+			if req == -1 {
+				continue
+			}
+			for _, u := range cert.ExtKeyUsage {
+				if u == req {
+					continue NextReq
+				}
+			}
+			usages[idx] = -1
+			remaining--
+			if remaining == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func certNeedsCompat(c *x509.Certificate) bool {
+	if c == nil {
+		return false
+	}
+	if isISO32002Cert(c) {
+		return true
+	}
+	if rawCert, _, err := parseRawCertAndTBSSigAlg(c.Raw); err == nil && isSHA3OrEd448SigAlg(rawCert.SigAlg) {
+		return true
+	}
+	return false
+}
+
 // verifyCertChainCompat validates an X.509 certificate chain offline against
-// roots and intermediates, supporting both standard and ISO/TS 32002 CAs.
+// roots and intermediates, supporting both standard and ISO/TS 32002 / SHA-3 CAs.
 func verifyCertChainCompat(leaf *x509.Certificate, roots, intermediates []*x509.Certificate, at time.Time) ([][]*x509.Certificate, error) {
+	return verifyCertChainCompatOpts(leaf, roots, intermediates, at, nil)
+}
+
+func verifyCertChainCompatOpts(leaf *x509.Certificate, roots, intermediates []*x509.Certificate, at time.Time, requiredEKU []x509.ExtKeyUsage) ([][]*x509.Certificate, error) {
 	if leaf == nil {
 		return nil, errors.New("gopdf: nil leaf certificate")
 	}
 	if at.IsZero() {
 		at = time.Now()
 	}
-	checkTime := func(c *x509.Certificate) error {
+	dedupCerts := func(in []*x509.Certificate) []*x509.Certificate {
+		seen := make(map[string]bool, len(in))
+		out := make([]*x509.Certificate, 0, len(in))
+		for _, c := range in {
+			if c == nil || len(c.Raw) == 0 {
+				continue
+			}
+			k := string(c.Raw)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, c)
+		}
+		return out
+	}
+	cleanRoots := dedupCerts(roots)
+	if len(cleanRoots) == 0 {
+		return nil, errors.New("gopdf: certificate chain verification requires at least one valid root certificate")
+	}
+	cleanInters := dedupCerts(intermediates)
+
+	checkCertBasics := func(c *x509.Certificate) error {
+		if len(c.UnhandledCriticalExtensions) > 0 {
+			return x509.UnhandledCriticalExtension{}
+		}
 		if at.Before(c.NotBefore) || at.After(c.NotAfter) {
 			return fmt.Errorf("gopdf: certificate %q is not valid at %s", c.Subject.CommonName, at.UTC().Format(time.RFC3339))
 		}
 		return nil
 	}
-	if err := checkTime(leaf); err != nil {
+	if err := checkCertBasics(leaf); err != nil {
 		return nil, err
 	}
-	// Check if leaf itself is directly trusted as a root.
-	for _, r := range roots {
+
+	// Check if leaf itself is directly trusted as a pinned root.
+	for _, r := range cleanRoots {
 		if bytes.Equal(leaf.Raw, r.Raw) {
 			if err := verifyCertSignatureCompat(leaf, r); err != nil {
 				return nil, fmt.Errorf("gopdf: self-signed root signature invalid: %w", err)
 			}
-			return [][]*x509.Certificate{{leaf}}, nil
+			ch := []*x509.Certificate{leaf}
+			if !checkChainForKeyUsageCompat(ch, requiredEKU) {
+				return nil, errors.New("gopdf: certificate extended key usage is not compatible")
+			}
+			return [][]*x509.Certificate{ch}, nil
 		}
 	}
-	var chains [][]*x509.Certificate
-	var lastErr error
-	var dfs func(cur *x509.Certificate, path []*x509.Certificate, depth int)
-	dfs = func(cur *x509.Certificate, path []*x509.Certificate, depth int) {
-		if depth > 12 {
-			return
+
+	// Delegate to Go's crypto/x509 verifier whenever no ISO/TS 32002 keys or
+	// SHA-3 / Ed448 signature algorithms are present in the candidate pool.
+	needsCompat := certNeedsCompat(leaf)
+	if !needsCompat {
+		for _, c := range cleanRoots {
+			if certNeedsCompat(c) {
+				needsCompat = true
+				break
+			}
 		}
+	}
+	if !needsCompat {
+		for _, c := range cleanInters {
+			if certNeedsCompat(c) {
+				needsCompat = true
+				break
+			}
+		}
+	}
+	if !needsCompat {
+		rootPool := x509.NewCertPool()
+		for _, r := range cleanRoots {
+			rootPool.AddCert(r)
+		}
+		interPool := x509.NewCertPool()
+		for _, im := range cleanInters {
+			interPool.AddCert(im)
+		}
+		keyUsages := requiredEKU
+		if len(keyUsages) == 0 {
+			keyUsages = []x509.ExtKeyUsage{x509.ExtKeyUsageAny}
+		}
+		chains, err := leaf.Verify(x509.VerifyOptions{
+			Roots:         rootPool,
+			Intermediates: interPool,
+			CurrentTime:   at,
+			KeyUsages:     keyUsages,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("gopdf: certificate chain verification failed: %w", err)
+		}
+		return chains, nil
+	}
+
+	const (
+		maxDepth     = 12
+		maxSigChecks = 128
+		maxChains    = 8
+	)
+	var (
+		chains        [][]*x509.Certificate
+		lastErr       error
+		sigChecks     int
+		budgetHit     bool
+		failedAtDepth = make(map[string]int)
+	)
+	checkPathLen := func(ca *x509.Certificate, path []*x509.Certificate) error {
+		if ca.BasicConstraintsValid && (ca.MaxPathLen > 0 || ca.MaxPathLenZero) {
+			numIntermediates := len(path) - 1
+			if numIntermediates > ca.MaxPathLen {
+				return x509.CertificateInvalidError{Cert: ca, Reason: x509.TooManyIntermediates}
+			}
+		}
+		return nil
+	}
+
+	var dfs func(cur *x509.Certificate, path []*x509.Certificate, depth int) bool
+	dfs = func(cur *x509.Certificate, path []*x509.Certificate, depth int) bool {
+		if depth > maxDepth || len(chains) >= maxChains || budgetHit {
+			return false
+		}
+		curKey := string(cur.Raw)
+		if minFail, ok := failedAtDepth[curKey]; ok && depth >= minFail {
+			return false
+		}
+		foundHere := false
+
 		// Try direct trust anchors first.
-		for _, r := range roots {
+		for _, r := range cleanRoots {
+			if len(chains) >= maxChains || budgetHit {
+				break
+			}
 			if !bytes.Equal(cur.RawIssuer, r.RawSubject) {
 				continue
 			}
-			if err := checkTime(r); err != nil {
+			if certAlreadyInPath(r, path) {
+				continue
+			}
+			if err := checkCertBasics(r); err != nil {
 				lastErr = err
 				continue
+			}
+			if err := checkIssuerCAConstraints(r); err != nil {
+				lastErr = err
+				continue
+			}
+			if err := checkPathLen(r, path); err != nil {
+				lastErr = err
+				continue
+			}
+			sigChecks++
+			if sigChecks > maxSigChecks {
+				budgetHit = true
+				lastErr = errors.New("gopdf: signature check limit reached while verifying certificate chain")
+				break
 			}
 			if err := verifyCertSignatureCompat(cur, r); err != nil {
 				lastErr = err
 				continue
 			}
 			ch := append(append([]*x509.Certificate(nil), path...), r)
+			if err := checkChainNameConstraints(ch); err != nil {
+				lastErr = err
+				continue
+			}
+			if !checkChainForKeyUsageCompat(ch, requiredEKU) {
+				lastErr = errors.New("gopdf: certificate chain extended key usage is not compatible")
+				continue
+			}
 			chains = append(chains, ch)
+			foundHere = true
 		}
+
 		// Try intermediates.
-		for _, im := range intermediates {
+		for _, im := range cleanInters {
+			if len(chains) >= maxChains || budgetHit {
+				break
+			}
 			if !bytes.Equal(cur.RawIssuer, im.RawSubject) {
 				continue
 			}
-			seen := false
-			for _, p := range path {
-				if bytes.Equal(p.Raw, im.Raw) {
-					seen = true
-					break
-				}
-			}
-			if seen || !im.IsCA {
+			if certAlreadyInPath(im, path) {
 				continue
 			}
-			if err := checkTime(im); err != nil {
+			if err := checkCertBasics(im); err != nil {
 				lastErr = err
 				continue
+			}
+			if err := checkIssuerCAConstraints(im); err != nil {
+				lastErr = err
+				continue
+			}
+			if err := checkPathLen(im, path); err != nil {
+				lastErr = err
+				continue
+			}
+			sigChecks++
+			if sigChecks > maxSigChecks {
+				budgetHit = true
+				lastErr = errors.New("gopdf: signature check limit reached while verifying certificate chain")
+				break
 			}
 			if err := verifyCertSignatureCompat(cur, im); err != nil {
 				lastErr = err
 				continue
 			}
-			dfs(im, append(path, im), depth+1)
+			if dfs(im, append(path, im), depth+1) {
+				foundHere = true
+			}
 		}
+
+		if !foundHere && !budgetHit {
+			if prev, ok := failedAtDepth[curKey]; !ok || depth < prev {
+				failedAtDepth[curKey] = depth
+			}
+		}
+		return foundHere
 	}
 	dfs(leaf, []*x509.Certificate{leaf}, 0)
 	if len(chains) == 0 {

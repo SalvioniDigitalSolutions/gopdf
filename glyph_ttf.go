@@ -131,9 +131,13 @@ func (f *ttfFont) simpleOutline(gid uint16, data []byte) *glyphOutline {
 		return nil
 	}
 	if f.varData != nil && len(f.varData.varCoords) > 0 {
-		if dx, dy, ok := f.gvarDeltas(gid, total); ok {
+		if dx, dy, ok := f.gvarDeltasWithIUP(gid, total, xs, ys, ends); ok {
+			originX := 0.0
+			if total < len(dx) {
+				originX = dx[total]
+			}
 			for i := 0; i < total && i < len(dx); i++ {
-				xs[i] += dx[i]
+				xs[i] += dx[i] - originX
 				ys[i] += dy[i]
 			}
 		}

@@ -114,10 +114,53 @@ type textExtractor struct {
 	outerMCID    int
 	// patterns holds the tiling patterns already read: a pattern paints
 	// its cell many times and says what it says once.
-	patterns map[*rawStream]bool
+	patterns   map[*rawStream]bool
+	totalBytes int
+	formCalls  int
 }
 
-const maxFormDepth = 12
+const (
+	maxFormDepth = 12
+	maxFormCalls = 4096
+	maxMCDepth   = 256
+)
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func (ex *textExtractor) writeBounded(b *strings.Builder, s string) {
+	if s == "" || ex.totalBytes >= maxExtractedText {
+		return
+	}
+	rem := maxExtractedText - ex.totalBytes
+	if len(s) > rem {
+		s = truncateUTF8(s, rem)
+	}
+	if s == "" {
+		return
+	}
+	b.WriteString(s)
+	ex.totalBytes += len(s)
+}
+
+func (ex *textExtractor) writeByteBounded(b *strings.Builder, c byte) {
+	if ex.totalBytes >= maxExtractedText {
+		return
+	}
+	b.WriteByte(c)
+	ex.totalBytes++
+}
 
 // spaceFraction is how much of a space a gap has to span before it reads
 // as a word break. Measured against pdftotext over 918 real documents,
@@ -164,48 +207,41 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 
 	// Marked-content stack for /ActualText (§14.9.4, with actualtext.go's
 	// dual-reading replacementReads rule), /E abbreviation expansion
-	// (§14.9.5), /ReversedChars (§14.8.2.3.3), and /MCID (§14.7.4).
+	// (§14.9.5), /ReversedChars (§14.8.2.3.3), /Artifact (§14.8.2.2),
+	// and /MCID (§14.7.4).
 	type mcFrame struct {
-		hasActual  bool
-		isAbbrev   bool
-		actualText string
-		spanCodes  int
-		spanLead   string
-		spanGlyphs strings.Builder
-		reversed   bool
-		revBuf     strings.Builder
-		revSep     byte // optional leading ' ' or '\n' captured before reversed run
-		hasMCID    bool
-		mcid       int
+		hasActual    bool
+		isAbbrev     bool
+		actualText   string
+		spanCodes    int
+		spanLead     string
+		spanGlyphs   strings.Builder
+		reversed     bool
+		revBuf       strings.Builder
+		revSep       byte // optional leading ' ' or '\n' captured before reversed run
+		hasMCID      bool
+		mcid         int
+		isArtifact   bool
+		dst          *strings.Builder // captured MCID target when span wraps an inner MCID
+		prevActual   *mcFrame
+		prevReversed *mcFrame
+		prevMCID     *mcFrame
 	}
 	var mcStack []*mcFrame
-	activeActual := func() *mcFrame {
-		for i := len(mcStack) - 1; i >= 0; i-- {
-			if mcStack[i].hasActual {
-				return mcStack[i]
-			}
-		}
-		return nil
-	}
-	activeReversed := func() *mcFrame {
-		for i := len(mcStack) - 1; i >= 0; i-- {
-			if mcStack[i].reversed {
-				return mcStack[i]
-			}
-		}
-		return nil
-	}
+	var mcOverflow int
+	var curActual, curReversed, curMCID *mcFrame
 	activeMCID := func() (int, bool) {
-		for i := len(mcStack) - 1; i >= 0; i-- {
-			if mcStack[i].hasMCID {
-				return mcStack[i].mcid, true
-			}
+		if curMCID != nil && curMCID.hasMCID && !curMCID.isArtifact {
+			return curMCID.mcid, true
 		}
 		return 0, false
 	}
 	targetBuf := func() (*strings.Builder, bool) {
 		if !ex.mcidMode {
 			return &ex.sb, true
+		}
+		if curMCID != nil && curMCID.isArtifact {
+			return nil, false
 		}
 		if id, ok := activeMCID(); ok {
 			if ex.activeStm.Num != 0 {
@@ -238,17 +274,55 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		}
 		return nil, false
 	}
+	flushReversed := func(rev *mcFrame, dst *strings.Builder, hasDst bool) {
+		if rev.revBuf.Len() == 0 {
+			return
+		}
+		revStr := reverseRunes(rev.revBuf.String())
+		rev.revBuf.Reset()
+		sep := rev.revSep
+		rev.revSep = 0
+		if rev.prevReversed != nil {
+			if sep != 0 {
+				ex.writeByteBounded(&rev.prevReversed.revBuf, sep)
+			}
+			rev.prevReversed.revBuf.WriteString(revStr)
+			if rev.prevReversed.dst == nil && hasDst {
+				rev.prevReversed.dst = dst
+			}
+		} else if hasDst {
+			if sep != 0 {
+				ex.writeByteBounded(dst, sep)
+			}
+			dst.WriteString(revStr)
+		}
+		ex.started = true
+	}
 	closeTopFrame := func() {
+		if mcOverflow > 0 {
+			mcOverflow--
+			return
+		}
 		n := len(mcStack)
 		if n == 0 {
 			return
 		}
 		top := mcStack[n-1]
 		dst, hasDst := targetBuf()
+		if !hasDst && top.dst != nil {
+			dst, hasDst = top.dst, true
+		}
+		if ex.mcidMode && top.hasMCID && !top.isArtifact && curReversed != nil && !top.reversed && curActual == nil && curReversed.revBuf.Len() > 0 {
+			flushReversed(curReversed, dst, hasDst)
+		}
 		mcStack = mcStack[:n-1]
-		if top.hasActual && top.spanCodes > 0 && hasDst && dst.Len() <= maxExtractedText {
+		curActual = top.prevActual
+		curReversed = top.prevReversed
+		curMCID = top.prevMCID
+		if top.hasActual && top.spanCodes > 0 && hasDst {
 			glyphText := top.spanGlyphs.String()
-			rev := activeReversed()
+			top.spanGlyphs.Reset()
+			rev := curReversed
 			usedActual := top.isAbbrev || replacementReads(top.actualText, glyphText)
 			if rev != nil && !usedActual && saysSomething(top.actualText) {
 				usedActual = true
@@ -256,13 +330,32 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 			text := glyphText
 			if usedActual {
 				text = top.actualText
+				if extra := len(text) - len(glyphText); extra > 0 {
+					rem := maxExtractedText - ex.totalBytes
+					if rem <= 0 {
+						text = truncateUTF8(text, len(glyphText))
+					} else if extra > rem {
+						text = truncateUTF8(text, len(glyphText)+rem)
+					}
+					if added := len(text) - len(glyphText); added > 0 {
+						ex.totalBytes += added
+					}
+				}
 			}
 			if text != "" {
 				if rev != nil {
+					if rev.dst == nil && top.dst != nil {
+						rev.dst = top.dst
+					}
 					if rev.revBuf.Len() == 0 && len(top.spanLead) == 1 {
 						rev.revSep = top.spanLead[0]
 					} else if rev.revBuf.Len() > 0 && top.spanLead != "" {
-						rev.revBuf.WriteString(top.spanLead)
+						if top.spanLead == "\n" {
+							flushReversed(rev, dst, hasDst)
+							rev.revSep = '\n'
+						} else {
+							ex.writeBounded(&rev.revBuf, top.spanLead)
+						}
 					}
 					if usedActual {
 						// ISO 32000-1 §14.9.4 & §14.8.2.3.3: /ActualText and /E
@@ -274,28 +367,19 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 						rev.revBuf.WriteString(text)
 					}
 				} else {
-					dst.WriteString(top.spanLead)
+					ex.writeBounded(dst, top.spanLead)
 					dst.WriteString(text)
 				}
 				ex.started = true
 			}
 		}
-		if top.reversed && top.revBuf.Len() > 0 && hasDst && dst.Len() <= maxExtractedText {
-			revStr := reverseRunes(top.revBuf.String())
-			if outer := activeReversed(); outer != nil {
-				outer.revBuf.WriteString(revStr)
-			} else {
-				if top.revSep != 0 {
-					dst.WriteByte(top.revSep)
-				}
-				dst.WriteString(revStr)
-			}
-			ex.started = true
+		if top.reversed && top.revBuf.Len() > 0 {
+			flushReversed(top, dst, hasDst)
 		}
 	}
 
 	show := func(s String) {
-		if cur == nil || ex.sb.Len() > maxExtractedText {
+		if cur == nil || ex.totalBytes >= maxExtractedText {
 			return
 		}
 		full := tm.mul(ctm)
@@ -311,20 +395,24 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		along := dx*ux + dy*uy
 		across := -dx*uy + dy*ux
 
-		text := cur.decode(s)
-		if af := activeActual(); af != nil {
-			step := 1
-			if cur.cid {
-				step = 2
+		text, spans, _ := cur.decodeSpans(s)
+		if af := curActual; af != nil {
+			if ex.mcidMode && curMCID != nil && curMCID.isArtifact {
+				advancePen(width)
+				penPos = [2]float64{x + width*scale*ux, y + width*scale*uy}
+				return
+			}
+			if dst, ok := targetBuf(); ok && af.dst == nil {
+				af.dst = dst
 			}
 			first := af.spanCodes == 0
-			af.spanCodes += len(s) / step
+			af.spanCodes += len(spans)
 			lead := ""
 			before := ""
 			dstStarted := false
 			if af.spanGlyphs.Len() > 0 {
 				before = af.spanGlyphs.String()
-			} else if rev := activeReversed(); rev != nil && rev.revBuf.Len() > 0 {
+			} else if rev := curReversed; rev != nil && rev.revBuf.Len() > 0 {
 				before = rev.revBuf.String()
 				dstStarted = true
 			} else if dst, ok := targetBuf(); ok {
@@ -341,14 +429,17 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 			if first {
 				af.spanLead = lead
 			} else {
-				af.spanGlyphs.WriteString(lead)
+				ex.writeBounded(&af.spanGlyphs, lead)
 			}
-			af.spanGlyphs.WriteString(text)
+			ex.writeBounded(&af.spanGlyphs, text)
 			ex.lastY = y
 		} else if text != "" {
-			if dst, ok := targetBuf(); ok && dst.Len() <= maxExtractedText {
+			if dst, ok := targetBuf(); ok {
 				dstStarted := ex.started && dst.Len() > 0
-				if rev := activeReversed(); rev != nil {
+				if rev := curReversed; rev != nil {
+					if rev.dst == nil {
+						rev.dst = dst
+					}
 					if rev.revBuf.Len() == 0 {
 						switch {
 						case dstStarted && math.Abs(across) > 0.5:
@@ -357,17 +448,26 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 							cur.spaceWidth(fontSize, horizScale)*scale):
 							rev.revSep = ' '
 						}
+					} else {
+						switch {
+						case math.Abs(across) > 0.5:
+							flushReversed(rev, dst, true)
+							rev.revSep = '\n'
+						case needsSpace(rev.revBuf.String(), text, along,
+							cur.spaceWidth(fontSize, horizScale)*scale):
+							ex.writeByteBounded(&rev.revBuf, ' ')
+						}
 					}
-					rev.revBuf.WriteString(text)
+					ex.writeBounded(&rev.revBuf, text)
 				} else {
 					switch {
 					case dstStarted && math.Abs(across) > 0.5:
-						dst.WriteByte('\n')
+						ex.writeByteBounded(dst, '\n')
 					case dstStarted && needsSpace(dst.String(), text, along,
 						cur.spaceWidth(fontSize, horizScale)*scale):
-						dst.WriteByte(' ')
+						ex.writeByteBounded(dst, ' ')
 					}
-					dst.WriteString(text)
+					ex.writeBounded(dst, text)
 				}
 			}
 			ex.lastY = y
@@ -380,9 +480,17 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 	p := &parser{data: content}
 	var operands []any
 	for {
+		if ex.totalBytes >= maxExtractedText {
+			mcOverflow = 0
+			for len(mcStack) > 0 {
+				closeTopFrame()
+			}
+			return
+		}
 		tok, err := p.next()
 		if err == io.EOF {
 			// Any marked-content span the stream never closes ends with the stream.
+			mcOverflow = 0
 			for len(mcStack) > 0 {
 				closeTopFrame()
 			}
@@ -435,9 +543,13 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 			if len(operands) >= 1 && depth < maxFormDepth {
 				if n, ok := operands[0].(Name); ok {
 					prevHas, prevID := ex.hasOuterMCID, ex.outerMCID
-					if ex.mcidMode && ex.activeStm.Num == 0 {
-						if id, ok := activeMCID(); ok {
-							ex.hasOuterMCID, ex.outerMCID = true, id
+					if ex.mcidMode {
+						if curMCID != nil && curMCID.isArtifact {
+							ex.hasOuterMCID = false
+						} else if ex.activeStm.Num == 0 {
+							if id, ok := activeMCID(); ok {
+								ex.hasOuterMCID, ex.outerMCID = true, id
+							}
 						}
 					}
 					ex.runForm(n, resources, ctm, depth)
@@ -462,18 +574,50 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 				}
 			}
 		case "BMC":
-			frame := &mcFrame{}
+			if len(mcStack) >= maxMCDepth {
+				mcOverflow++
+				break
+			}
+			frame := &mcFrame{
+				prevActual:   curActual,
+				prevReversed: curReversed,
+				prevMCID:     curMCID,
+			}
 			if len(operands) >= 1 {
-				if tag, ok := operands[0].(Name); ok && tag == "ReversedChars" {
-					frame.reversed = true
+				if tag, ok := operands[0].(Name); ok {
+					switch tag {
+					case "ReversedChars":
+						frame.reversed = true
+					case "Artifact":
+						frame.isArtifact = true
+					}
 				}
+			}
+			if frame.reversed {
+				curReversed = frame
+			}
+			if frame.isArtifact {
+				curMCID = frame
 			}
 			mcStack = append(mcStack, frame)
 		case "BDC":
-			frame := &mcFrame{}
+			if len(mcStack) >= maxMCDepth {
+				mcOverflow++
+				break
+			}
+			frame := &mcFrame{
+				prevActual:   curActual,
+				prevReversed: curReversed,
+				prevMCID:     curMCID,
+			}
 			if len(operands) >= 1 {
-				if tag, ok := operands[0].(Name); ok && tag == "ReversedChars" {
-					frame.reversed = true
+				if tag, ok := operands[0].(Name); ok {
+					switch tag {
+					case "ReversedChars":
+						frame.reversed = true
+					case "Artifact":
+						frame.isArtifact = true
+					}
 				}
 			}
 			if len(operands) >= 2 {
@@ -489,11 +633,13 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 					}
 				}
 				if propDict != nil {
-					if mcid, ok := toInt(ex.r.resolve(propDict["MCID"])); ok {
-						frame.hasMCID = true
-						frame.mcid = mcid
+					if !frame.isArtifact {
+						if mcid, ok := toInt(ex.r.resolve(propDict["MCID"])); ok {
+							frame.hasMCID = true
+							frame.mcid = mcid
+						}
 					}
-					if activeActual() == nil {
+					if curActual == nil {
 						if at, ok := ex.r.resolve(propDict["ActualText"]).(String); ok {
 							frame.hasActual = true
 							frame.actualText = decodeTextString(at)
@@ -506,6 +652,15 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 						}
 					}
 				}
+			}
+			if frame.hasActual {
+				curActual = frame
+			}
+			if frame.reversed {
+				curReversed = frame
+			}
+			if frame.isArtifact || frame.hasMCID {
+				curMCID = frame
 			}
 			mcStack = append(mcStack, frame)
 		case "EMC":
@@ -591,6 +746,9 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 
 // runForm expands a form XObject invoked by the Do operator.
 func (ex *textExtractor) runForm(name Name, resources any, ctm matrix, depth int) {
+	if ex.totalBytes >= maxExtractedText || ex.formCalls >= maxFormCalls {
+		return
+	}
 	res, ok := ex.r.resolve(resources).(Dict)
 	if !ok {
 		return
@@ -600,6 +758,14 @@ func (ex *textExtractor) runForm(name Name, resources any, ctm matrix, depth int
 		return
 	}
 	entry := xobjects[name]
+	stm, ok := ex.r.resolve(entry).(*rawStream)
+	if !ok || ex.r.resolve(stm.dict["Subtype"]) != Name("Form") {
+		return
+	}
+	if ex.formCalls >= maxFormCalls {
+		return
+	}
+	ex.formCalls++
 	if ref, isRef := entry.(Ref); isRef {
 		if ex.visited[ref] {
 			return // self-referential form
@@ -609,10 +775,6 @@ func (ex *textExtractor) runForm(name Name, resources any, ctm matrix, depth int
 		prevStm := ex.activeStm
 		ex.activeStm = ref
 		defer func() { ex.activeStm = prevStm }()
-	}
-	stm, ok := ex.r.resolve(entry).(*rawStream)
-	if !ok || ex.r.resolve(stm.dict["Subtype"]) != Name("Form") {
-		return
 	}
 	content, err := ex.r.decodeStream(stm.dict, stm.data)
 	if err != nil {
@@ -646,6 +808,9 @@ func (ex *textExtractor) runForm(name Name, resources any, ctm matrix, depth int
 // to paint with: its text is on the page as often as the cell repeats,
 // and is read once (see runScanner.scanPattern).
 func (ex *textExtractor) runPattern(name Name, resources any, base matrix, depth int) {
+	if ex.totalBytes >= maxExtractedText {
+		return
+	}
 	res, ok := ex.r.resolve(resources).(Dict)
 	if !ok {
 		return
@@ -797,21 +962,35 @@ func (d *fontDecoder) spaceWidth(size, horizScale float64) float64 {
 // decode converts a content-stream string to text using ToUnicode when
 // available, falling back to the font's simple encoding.
 func (d *fontDecoder) decode(s String) string {
-	text, _ := d.decodeSpans(s)
+	text, _, _ := d.decodeSpans(s)
 	return text
 }
 
 // decodeSpans decodes a string and also reports how many bytes of text
-// each character code produced. Mapping a range of the text back to the
-// codes that drew it is what lets a caller remove some characters of a
-// run without re-encoding the ones it keeps.
-func (d *fontDecoder) decodeSpans(s String) (string, []int) {
+// (spans) and how many raw input bytes (codeBytes) each character code
+// produced/consumed. Mapping a range of the text back to the codes that
+// drew it is what lets a caller remove some characters of a run without
+// re-encoding the ones it keeps.
+func (d *fontDecoder) decodeSpans(s String) (string, []int, []int) {
 	// Predefined UTF-16BE / UCS-2 CJK CMaps (UniJIS-UTF16-H/V, UniGB-UCS2-H/V,
 	// etc.) carry Unicode code units directly when /ToUnicode is absent.
 	if d.cid && d.toUnicode == nil && d.cmap != nil && d.cmap.utf16 {
-		return decodePredefinedUTF16([]byte(s))
+		text, spans := decodePredefinedUTF16([]byte(s))
+		codeBytes := make([]int, 0, len(spans))
+		for i := 0; i+1 < len(s); {
+			u1 := uint16(s[i])<<8 | uint16(s[i+1])
+			if utf16.IsSurrogate(rune(u1)) && i+3 < len(s) {
+				codeBytes = append(codeBytes, 4)
+				i += 4
+				continue
+			}
+			codeBytes = append(codeBytes, 2)
+			i += 2
+		}
+		return text, spans, codeBytes
 	}
 	var spans []int
+	var codeBytes []int
 	var sb strings.Builder
 	for i := 0; i < len(s); {
 		var code uint32
@@ -861,8 +1040,9 @@ func (d *fontDecoder) decodeSpans(s String) (string, []int) {
 			sb.WriteByte(byte(code)) // last-resort ASCII assumption
 		}
 		spans = append(spans, sb.Len()-before)
+		codeBytes = append(codeBytes, step)
 	}
-	return sb.String(), spans
+	return sb.String(), spans, codeBytes
 }
 
 // A font's /ToUnicode map can say a code is another character than the
@@ -1507,9 +1687,13 @@ func baselineDir(m matrix) (float64, float64) {
 // reverseRunes reverses the Unicode code points in s (used for ISO 32000-1
 // §14.8.2.3.3 /ReversedChars marked-content runs).
 func reverseRunes(s string) string {
-	r := []rune(s)
-	for i, j := 0, len(r)-1; i < j; i, j = i+1, j-1 {
-		r[i], r[j] = r[j], r[i]
+	out := make([]byte, len(s))
+	dst := len(out)
+	for i := 0; i < len(s); {
+		_, size := utf8.DecodeRuneInString(s[i:])
+		dst -= size
+		copy(out[dst:], s[i:i+size])
+		i += size
 	}
-	return string(r)
+	return string(out)
 }

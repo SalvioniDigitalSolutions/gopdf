@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 )
 
@@ -32,6 +33,25 @@ func jpxUnsupported(what string) error {
 	return fmt.Errorf("gopdf: JPEG 2000 stream uses %s, which is not decoded", what)
 }
 
+type jpxCMapEntry struct {
+	comp int  // CMP: codestream component index
+	mtyp byte // MTYP: 0=direct, 1=palette mapping
+	pcol int  // PCOL: palette column (when mtyp == 1)
+}
+
+type jpxCDefEntry struct {
+	ch   int // Cn: logical channel index
+	typ  int // Typ: 0=colour, 1=opacity, 2=premultiplied opacity, 65535=unspecified
+	asoc int // Asoc: 0=whole image, 1..65534=associated colour channel, 65535=unassociated
+}
+
+type jpxLabEP struct {
+	rl, ol uint32
+	ra, oa uint32
+	rb, ob uint32
+	il     uint32
+}
+
 // jpxImage is a decoded picture: one plane of samples per component, all
 // brought to the picture's own size, and what the file said the
 // components mean.
@@ -42,12 +62,15 @@ type jpxImage struct {
 	planes        [][]int32
 
 	// From the boxes around the codestream, when there are any.
-	enumCS    int    // 16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK; 0 unsaid
-	icc       []byte // embedded ICC profile from colr box (meth 2 or 3)
-	alpha     int    // the component that is opacity, or -1
-	palette   [][]int32
+	enumCS    int       // 16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK; 0 unsaid
+	labEP     *jpxLabEP // optional ISO/IEC 15444-2 §M.11.7.4.2 CIELab EP parameters
+	icc       []byte    // embedded ICC profile from colr box (meth 2 or 3)
+	alpha     int       // the logical channel that is opacity, or -1
+	palette   [][]int64
 	palDepth  []int
-	palMapped []int // for each output channel, the palette column, or -1
+	palSigned []bool
+	cmap      []jpxCMapEntry
+	cdef      []jpxCDefEntry
 }
 
 type jpxComp struct {
@@ -90,6 +113,7 @@ type jpxMCTArray struct {
 }
 
 type jpxMCCStage struct {
+	kind       int // ISO/IEC 15444-2 Table A.25: 0=dependency, 1=decorrelation
 	inputs     []int
 	outputs    []int
 	reversible bool
@@ -147,6 +171,18 @@ func (p jpxParams) clone() jpxParams {
 	if len(p.mco) > 0 {
 		out.mco = append([]int(nil), p.mco...)
 	}
+	if p.dfs != nil {
+		out.dfs = maps.Clone(p.dfs)
+	}
+	if p.atk != nil {
+		out.atk = maps.Clone(p.atk)
+	}
+	if p.mctArrays != nil {
+		out.mctArrays = maps.Clone(p.mctArrays)
+	}
+	if p.mcc != nil {
+		out.mcc = maps.Clone(p.mcc)
+	}
 	return out
 }
 
@@ -200,6 +236,9 @@ const (
 	jpxMaxPacketSteps = 4_000_000
 	jpxWorkPerByte    = 16
 	jpxWorkBytes      = 16
+	jpxMaxATKSteps    = 16
+	jpxMaxMCCStages   = 32
+	jpxMaxMCOStages   = 16
 )
 
 // jpxWorkBudget is the decoder-wide work budget for a codestream of n
@@ -254,6 +293,12 @@ func jpxCodestream(data []byte, img *jpxImage) ([]byte, error) {
 		switch kind {
 		case "jp2h", "jpch", "jplh":
 			return jpxBoxes(body, func(kind string, b []byte) error {
+				if kind == "cgrp" {
+					return jpxBoxes(b, func(ckind string, cb []byte) error {
+						jpxHeaderBox(ckind, cb, img)
+						return nil
+					})
+				}
 				jpxHeaderBox(kind, b, img)
 				return nil
 			})
@@ -313,6 +358,21 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 		// and ISO/IEC 15444-2 §M.11.7.2).
 		if len(b) >= 7 && b[0] == 1 && img.enumCS == 0 && len(img.icc) == 0 {
 			img.enumCS = int(binary.BigEndian.Uint32(b[3:]))
+			// ISO/IEC 15444-2 §M.11.7.4.2: optional CIELab EP parameters (7 uint32 fields).
+			if img.enumCS == 14 && len(b) >= 35 {
+				ep := &jpxLabEP{
+					rl: binary.BigEndian.Uint32(b[7:11]),
+					ol: binary.BigEndian.Uint32(b[11:15]),
+					ra: binary.BigEndian.Uint32(b[15:19]),
+					oa: binary.BigEndian.Uint32(b[19:23]),
+					rb: binary.BigEndian.Uint32(b[23:27]),
+					ob: binary.BigEndian.Uint32(b[27:31]),
+					il: binary.BigEndian.Uint32(b[31:35]),
+				}
+				if ep.rl > 0 && ep.ra > 0 && ep.rb > 0 {
+					img.labEP = ep
+				}
+			}
 		} else if len(b) > 3 && (b[0] == 2 || b[0] == 3 || b[0] == 4) && img.enumCS == 0 && len(img.icc) == 0 {
 			img.icc = append([]byte(nil), b[3:]...)
 		}
@@ -325,13 +385,19 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 			return
 		}
 		depths := make([]int, cols)
+		signed := make([]bool, cols)
 		for i := range depths {
+			signed[i] = b[3+i]&0x80 != 0
 			depths[i] = int(b[3+i]&0x7F) + 1
+			// ISO/IEC 15444-1 §I.5.3.4: palette bit depth must be in [1, 38].
+			if depths[i] < 1 || depths[i] > 38 {
+				return
+			}
 		}
 		pos := 3 + cols
-		pal := make([][]int32, cols)
+		pal := make([][]int64, cols)
 		for i := range pal {
-			pal[i] = make([]int32, entries)
+			pal[i] = make([]int64, entries)
 		}
 		for e := 0; e < entries; e++ {
 			for c := 0; c < cols; c++ {
@@ -339,32 +405,46 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 				if pos+n > len(b) {
 					return
 				}
-				v := int32(0)
+				var uv uint64
 				for k := 0; k < n; k++ {
-					v = v<<8 | int32(b[pos+k])
+					uv = uv<<8 | uint64(b[pos+k])
+				}
+				var v int64
+				if signed[c] {
+					shift := uint(64 - depths[c])
+					v = int64(uv<<shift) >> shift
+				} else {
+					mask := (uint64(1) << uint(depths[c])) - 1
+					v = int64(uv & mask)
 				}
 				pal[c][e] = v
 				pos += n
 			}
 		}
-		img.palette, img.palDepth = pal, depths
+		img.palette, img.palDepth, img.palSigned = pal, depths, signed
 	case "cmap":
+		img.cmap = img.cmap[:0]
 		for pos := 0; pos+4 <= len(b); pos += 4 {
-			col := -1
-			if b[pos+2] == 1 {
-				col = int(b[pos+3])
-			}
-			img.palMapped = append(img.palMapped, col)
+			img.cmap = append(img.cmap, jpxCMapEntry{
+				comp: int(binary.BigEndian.Uint16(b[pos:])),
+				mtyp: b[pos+2],
+				pcol: int(b[pos+3]),
+			})
 		}
 	case "cdef":
 		if len(b) < 2 {
 			return
 		}
 		n := int(binary.BigEndian.Uint16(b))
+		img.cdef = img.cdef[:0]
+		img.alpha = -1
 		for i := 0; i < n && 2+6*i+6 <= len(b); i++ {
 			e := b[2+6*i:]
-			ch, typ := int(binary.BigEndian.Uint16(e)), int(binary.BigEndian.Uint16(e[2:]))
-			if typ == 1 || typ == 2 {
+			ch := int(binary.BigEndian.Uint16(e))
+			typ := int(binary.BigEndian.Uint16(e[2:]))
+			asoc := int(binary.BigEndian.Uint16(e[4:]))
+			img.cdef = append(img.cdef, jpxCDefEntry{ch: ch, typ: typ, asoc: asoc})
+			if (typ == 1 || typ == 2) && img.alpha < 0 {
 				img.alpha = ch
 			}
 		}
@@ -425,7 +505,7 @@ func (d *jpxDecoder) parse(cs []byte) error {
 	if err := d.readSIZ(segs[0].body); err != nil {
 		return err
 	}
-	if err := d.applyHeader(&d.main, segs[1:], true); err != nil {
+	if _, err := d.applyHeaderPart(&d.main, segs[1:], true, true); err != nil {
 		return err
 	}
 	if !d.haveCOD || !d.haveQCD {
@@ -482,7 +562,8 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			tsegs = append(tsegs, jpxSegment{marker, body})
 			p = next
 		}
-		if err := d.applyHeader(&t.params, tsegs, false); err != nil {
+		tpPOC, err := d.applyHeaderPart(&t.params, tsegs, false, first)
+		if err != nil {
 			return err
 		}
 		// Packet headers kept apart from their packets: in this
@@ -493,9 +574,13 @@ func (d *jpxDecoder) parse(cs []byte) error {
 				ppt[int(s.body[0])] = s.body[1:]
 			}
 		}
+		var partHeaders []byte
+		partPacked := false
 		if len(ppt) > 0 {
+			partPacked = true
+			partHeaders = jpxJoinPacked(ppt)
 			t.packed = true
-			t.headers = append(t.headers, jpxJoinPacked(ppt)...)
+			t.headers = append(t.headers, partHeaders...)
 		} else if d.ppm != nil {
 			if len(d.ppmData) < 4 {
 				return errJPX
@@ -504,11 +589,38 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			if n > len(d.ppmData)-4 {
 				return errJPX
 			}
+			partPacked = true
+			partHeaders = append([]byte(nil), d.ppmData[4:4+n]...)
 			t.packed = true
-			t.headers = append(t.headers, d.ppmData[4:4+n]...)
+			t.headers = append(t.headers, partHeaders...)
 			d.ppmData = d.ppmData[4+n:]
 		}
-		t.data = append(t.data, cs[p:end]...)
+		partData := cs[p:end]
+		t.data = append(t.data, partData...)
+		if first {
+			t.parts = append(t.parts, jpxTilePart{
+				data:    append([]byte(nil), partData...),
+				headers: partHeaders,
+				packed:  partPacked,
+				poc:     append([]jpxProgression(nil), t.params.poc...),
+			})
+		} else if len(tpPOC) > 0 {
+			// ISO/IEC 15444-1 §A.6.6: a POC marker in a subsequent tile-part
+			// starts a new progression scope at the first packet of this part.
+			t.parts = append(t.parts, jpxTilePart{
+				data:    append([]byte(nil), partData...),
+				headers: partHeaders,
+				packed:  partPacked,
+				poc:     tpPOC,
+			})
+		} else {
+			last := &t.parts[len(t.parts)-1]
+			last.data = append(last.data, partData...)
+			if partPacked {
+				last.packed = true
+				last.headers = append(last.headers, partHeaders...)
+			}
+		}
 		pos = end
 	}
 	if len(d.tiles) == 0 {
@@ -603,16 +715,23 @@ func (d *jpxDecoder) readSIZ(b []byte) error {
 	return nil
 }
 
-// applyHeader takes a header's segments into a set of parameters. The
+// applyHeader takes a header's segments into a set of parameters.
+func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) error {
+	_, err := d.applyHeaderPart(p, segs, main, true)
+	return err
+}
+
+// applyHeaderPart takes a header's segments into a set of parameters. The
 // segment for all components is applied before the ones for single
 // components, whichever came first, since that is what they mean.
-func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) error {
+// It returns any POC entries parsed directly from this header.
+func (d *jpxDecoder) applyHeaderPart(p *jpxParams, segs []jpxSegment, main, first bool) ([]jpxProgression, error) {
 	var poc []jpxProgression
 	for _, s := range segs {
 		switch s.marker {
 		case jpxCOD:
 			if err := d.readCOD(p, s.body); err != nil {
-				return err
+				return nil, err
 			}
 			if main {
 				d.haveCOD = true
@@ -620,7 +739,7 @@ func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) err
 		case jpxQCD:
 			q, err := jpxReadQuant(s.body)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			for i := range p.qcd {
 				p.qcd[i] = q
@@ -631,12 +750,12 @@ func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) err
 		case jpxPOC:
 			more, err := d.readPOC(s.body)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			poc = append(poc, more...)
 		case jpxPPM:
 			if !main || len(s.body) < 1 {
-				return errJPX
+				return nil, errJPX
 			}
 			if d.ppm == nil {
 				d.ppm = map[int][]byte{}
@@ -647,7 +766,7 @@ func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) err
 			// up past every other; the segment says by how many planes.
 			c, rest, ok := d.compIndex(s.body)
 			if !ok || len(rest) < 2 || rest[0] != 0 || rest[1] > 37 {
-				return errJPX
+				return nil, errJPX
 			}
 			p.roi[c] = int(rest[1])
 		case jpxMarkerCAP:
@@ -655,43 +774,53 @@ func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) err
 		case jpxMarkerDFS:
 			jpxReadDFS(p, s.body)
 		case jpxMarkerATK:
-			jpxReadATK(p, s.body)
+			if err := jpxReadATK(p, s.body); err != nil {
+				return nil, err
+			}
 		case jpxMarkerMCT:
 			jpxReadMCT(p, s.body)
 		case jpxMarkerMCC:
-			jpxReadMCC(p, s.body)
+			if err := jpxReadMCC(p, s.body); err != nil {
+				return nil, err
+			}
 		case jpxMarkerMCO:
-			jpxReadMCO(p, s.body)
+			if err := jpxReadMCO(p, s.body); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if poc != nil {
-		p.poc = poc
+		if main || first {
+			p.poc = poc
+		} else {
+			p.poc = append(p.poc, poc...)
+		}
 	}
 	for _, s := range segs {
 		switch s.marker {
 		case jpxCOC:
 			c, rest, ok := d.compIndex(s.body)
 			if !ok || len(rest) < 1 {
-				return errJPX
+				return nil, errJPX
 			}
 			cod, err := jpxReadCoding(rest[1:], rest[0]&1 != 0)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			p.cod[c] = cod
 		case jpxQCC:
 			c, rest, ok := d.compIndex(s.body)
 			if !ok {
-				return errJPX
+				return nil, errJPX
 			}
 			q, err := jpxReadQuant(rest)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			p.qcd[c] = q
 		}
 	}
-	return nil
+	return poc, nil
 }
 
 // compIndex reads the component a segment is for: one byte where there
@@ -881,9 +1010,9 @@ func jpxReadDFS(p *jpxParams, b []byte) {
 }
 
 // jpxReadATK parses a Part 2 ATK (Arbitrary Transformation Kernel, 0xFF79) segment.
-func jpxReadATK(p *jpxParams, b []byte) {
-	if len(b) < 5 {
-		return
+func jpxReadATK(p *jpxParams, b []byte) error {
+	if len(b) < 3 {
+		return errJPX
 	}
 	satk := binary.BigEndian.Uint16(b[0:2])
 	idx := int(satk & 0xFF)
@@ -926,53 +1055,55 @@ func jpxReadATK(p *jpxParams, b []byte) {
 	atk := &jpxATK{index: idx, reversible: wt == 1, gain: 1}
 	if wt == 0 {
 		g, ok := readVal()
-		if !ok || g == 0 {
-			return
+		if !ok || g == 0 || math.IsNaN(g) || math.IsInf(g, 0) {
+			return errJPX
 		}
 		atk.gain = g
 	}
 	if off >= len(b) {
-		return
+		return errJPX
 	}
 	nSteps := int(b[off])
 	off++
+	if nSteps > jpxMaxATKSteps {
+		return errJPX
+	}
 	even := (satk>>11)&1 == 0
-	for s := 0; s < nSteps && off < len(b); s++ {
+	for s := 0; s < nSteps; s++ {
 		st := jpxATKStep{even: even}
 		even = !even
 		if wt == 1 {
-			if off+2 > len(b) {
-				break
+			if off+3 > len(b) {
+				return errJPX
 			}
 			st.eps = int(b[off])
 			st.beta = int(int16(binary.BigEndian.Uint16(b[off+1:])))
 			off += 3
 		}
 		if off >= len(b) {
-			break
+			return errJPX
 		}
 		lc := int(b[off])
 		off++
 		if lc <= 0 || lc > 16 {
-			break
+			return errJPX
 		}
 		st.coeffs = make([]float64, lc)
 		for k := 0; k < lc; k++ {
 			v, ok := readVal()
-			if !ok {
-				return
+			if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+				return errJPX
 			}
 			st.coeffs[k] = v
 		}
-		if lc > 0 {
-			st.alpha = st.coeffs[0]
-		}
+		st.alpha = st.coeffs[0]
 		atk.steps = append(atk.steps, st)
 	}
 	if p.atk == nil {
 		p.atk = make(map[int]*jpxATK)
 	}
 	p.atk[idx] = atk
+	return nil
 }
 
 // jpxReadMCT parses a Part 2 MCT (Multiple Component Transformation, 0xFF74)
@@ -1024,70 +1155,109 @@ func jpxReadMCT(p *jpxParams, b []byte) {
 }
 
 // jpxReadMCC parses a Part 2 MCC (Multiple Component Collection, 0xFF75) segment.
-func jpxReadMCC(p *jpxParams, b []byte) {
+func jpxReadMCC(p *jpxParams, b []byte) error {
 	if len(b) < 7 {
-		return
+		return errJPX
+	}
+	maxComps := jpxMaxComps
+	if len(p.cod) > 0 && len(p.cod) < maxComps {
+		maxComps = len(p.cod)
 	}
 	// Zmcc (2), Imcc (1), Ymcc (2), Qmcc (2)
 	idx := int(b[2])
 	nColls := int(binary.BigEndian.Uint16(b[5:7]))
+	if nColls == 0 || nColls > jpxMaxMCCStages {
+		return errJPX
+	}
 	off := 7
 	mcc := &jpxMCC{index: idx}
-	for c := 0; c < nColls && off < len(b); c++ {
+	for c := 0; c < nColls; c++ {
 		if off+1 > len(b) {
-			break
+			return errJPX
 		}
-		x := b[off]
+		// ISO/IEC 15444-2 Table A.25: Xmcc bits 0..1 encode collection type
+		// (0=dependency array, 1=decorrelation array, 2=wavelet, 3=reserved).
+		kind := int(b[off] & 0x03)
 		off++
-		rev := (x & 0x02) != 0
+		switch kind {
+		case 0, 1:
+		case 2:
+			return jpxUnsupported("Part 2 wavelet-based multiple component transform")
+		default:
+			return errJPX
+		}
 		if off+2 > len(b) {
-			break
+			return errJPX
 		}
 		nm := binary.BigEndian.Uint16(b[off:])
 		off += 2
 		inWide := (nm & 0x8000) != 0
 		nIn := int(nm & 0x7FFF)
+		if nIn == 0 || nIn > maxComps {
+			return errJPX
+		}
 		inStep := 1
 		if inWide {
 			inStep = 2
 		}
 		if off+nIn*inStep+2 > len(b) {
-			break
+			return errJPX
 		}
 		ins := make([]int, nIn)
+		var seenIn uint64
 		for i := 0; i < nIn; i++ {
+			var ci int
 			if inWide {
-				ins[i] = int(binary.BigEndian.Uint16(b[off:]))
+				ci = int(binary.BigEndian.Uint16(b[off:]))
 			} else {
-				ins[i] = int(b[off])
+				ci = int(b[off])
 			}
 			off += inStep
+			if ci < 0 || ci >= maxComps || seenIn&(1<<uint(ci)) != 0 {
+				return errJPX
+			}
+			seenIn |= 1 << uint(ci)
+			ins[i] = ci
 		}
 		mm := binary.BigEndian.Uint16(b[off:])
 		off += 2
 		outWide := (mm & 0x8000) != 0
 		nOut := int(mm & 0x7FFF)
+		if nOut == 0 || nOut > maxComps {
+			return errJPX
+		}
 		outStep := 1
 		if outWide {
 			outStep = 2
 		}
 		if off+nOut*outStep+3 > len(b) {
-			break
+			return errJPX
 		}
 		outs := make([]int, nOut)
+		var seenOut uint64
 		for i := 0; i < nOut; i++ {
+			var co int
 			if outWide {
-				outs[i] = int(binary.BigEndian.Uint16(b[off:]))
+				co = int(binary.BigEndian.Uint16(b[off:]))
 			} else {
-				outs[i] = int(b[off])
+				co = int(b[off])
 			}
 			off += outStep
+			if co < 0 || co >= maxComps || seenOut&(1<<uint(co)) != 0 {
+				return errJPX
+			}
+			seenOut |= 1 << uint(co)
+			outs[i] = co
 		}
-		// Tmcc (3 bytes for array-based transform): byte 0 = decorIdx, byte 1 = offsetIdx, byte 2 = flags
-		decorIdx := int(b[off])
+		// ISO/IEC 15444-2 Table A.26: 24-bit big-endian Tmcc for array-based transforms:
+		// bit 16 (b[off]&1) = reversibility, bits 8..15 (b[off+1]) = I_off,
+		// bits 0..7 (b[off+2]) = I_mct.
+		rev := (b[off] & 0x01) != 0
 		offsetIdx := int(b[off+1])
+		decorIdx := int(b[off+2])
 		off += 3
 		mcc.stages = append(mcc.stages, jpxMCCStage{
+			kind:       kind,
 			inputs:     ins,
 			outputs:    outs,
 			reversible: rev,
@@ -1101,19 +1271,21 @@ func jpxReadMCC(p *jpxParams, b []byte) {
 		}
 		p.mcc[idx] = mcc
 	}
+	return nil
 }
 
 // jpxReadMCO parses a Part 2 MCO (Multiple Component Transform Ordering, 0xFF77) segment.
-func jpxReadMCO(p *jpxParams, b []byte) {
+func jpxReadMCO(p *jpxParams, b []byte) error {
 	if len(b) < 1 {
-		return
+		return errJPX
 	}
 	n := int(b[0])
-	if len(b) < 1+n {
-		return
+	if n > jpxMaxMCOStages || len(b) < 1+n {
+		return errJPX
 	}
 	p.mco = make([]int, n)
 	for i := 0; i < n; i++ {
 		p.mco[i] = int(b[1+i])
 	}
+	return nil
 }

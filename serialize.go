@@ -1145,7 +1145,10 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 		encodingName = "Identity-V"
 	}
 	if f.predefCMap != "" {
-		encodingName = f.predefCMap
+		clean := sanitizeName(f.predefCMap)
+		if clean == "Identity-H" || clean == "Identity-V" {
+			encodingName = clean
+		}
 	}
 	beginObj(refs.font)
 	if refs.cmapStream != 0 {
@@ -1158,8 +1161,8 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	endObj()
 
 	registry, ordering, supplement := "Adobe", "Identity", 0
-	if f.predefCMap != "" {
-		registry, ordering, supplement = predefinedCMapROS(f.predefCMap)
+	if refs.cmapStream == 0 {
+		registry, ordering, supplement = predefinedCMapROS(encodingName)
 	}
 
 	// CFF outlines are described as CIDFontType0; TrueType as type 2.
@@ -1193,7 +1196,11 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 				if k > i {
 					ow.str(" ")
 				}
-				ow.printf("%d", t.toEm(int(t.advances[gids[k]])))
+				adv := 0
+				if int(gids[k]) < len(t.advances) {
+					adv = t.toEm(int(t.advances[gids[k]]))
+				}
+				ow.printf("%d", adv)
 			}
 			ow.str("] ")
 			i = j + 1
@@ -1231,9 +1238,14 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	}
 	endObj()
 
+	var runeToGID map[rune]uint16
+	if refs.cmapStream != 0 {
+		runeToGID = d.collectFontRunes(f, usage)
+	}
+
 	beginObj(refs.toUnicode)
-	if refs.cmapStream != 0 || (f.predefCMap != "" && f.predefCMap != "Identity-H" && f.predefCMap != "Identity-V") {
-		if err := ow.writeStream("", buildUTF16ToUnicode(usage, gids), d.Compress); err != nil {
+	if refs.cmapStream != 0 {
+		if err := ow.writeStream("", buildUTF16ToUnicode(runeToGID), d.Compress); err != nil {
 			return err
 		}
 	} else {
@@ -1244,18 +1256,60 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	endObj()
 	if refs.cmapStream != 0 {
 		beginObj(refs.cmapStream)
+		// Streams stay top-level (never packed into /ObjStm), so dictionary
+		// strings (/Registry, /Ordering) must use normal per-object encryption.
+		ow.skipStrEncrypt = false
 		wmode := 0
 		if f.vertical {
 			wmode = 1
 		}
-		extra := fmt.Sprintf("/Type /CMap /CMapName /%s /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /WMode %d ",
-			f.customCMap, wmode)
-		if err := ow.writeStream(extra, buildEncodingCMap(f.customCMap, wmode, usage, gids), d.Compress); err != nil {
+		fmtStr := func(s string) string {
+			if ow.crypt == nil {
+				return pdfTextString(s)
+			}
+			return fmt.Sprintf("<%X>", ow.encryptBytes(textStringBytes(s), ow.strMethod()))
+		}
+		extra := fmt.Sprintf("/Type /CMap /CMapName /%s /CIDSystemInfo << /Registry %s /Ordering %s /Supplement 0 >> /WMode %d ",
+			f.customCMap, fmtStr("Adobe"), fmtStr("Identity"), wmode)
+		if err := ow.writeStream(extra, buildEncodingCMap(f.customCMap, wmode, runeToGID), d.Compress); err != nil {
 			return err
 		}
 		endObj()
 	}
 	return nil
+}
+
+// collectFontRunes gathers all rune -> GID pairs drawn with font f across the
+// document's pages (preserving duplicate-GID runes and non-BMP runes) plus any
+// fallback mappings recorded in usage.
+func (d *Document) collectFontRunes(f *Font, usage map[uint16]rune) map[rune]uint16 {
+	out := make(map[rune]uint16, len(usage))
+	if idx, ok := d.fontIndex[f]; ok {
+		for _, p := range d.pages {
+			if m := p.fontRunes[idx]; m != nil {
+				for r, gid := range m {
+					out[r] = gid
+				}
+			}
+		}
+	}
+	for gid, r := range usage {
+		if r == 0 {
+			continue
+		}
+		if _, exists := out[r]; !exists {
+			out[r] = gid
+		}
+	}
+	return out
+}
+
+func formatUTF16HexCode(r rune) string {
+	if r <= 0xFFFF {
+		return fmt.Sprintf("%04X", uint16(r))
+	}
+	r1, r2 := utf16.EncodeRune(r)
+	return fmt.Sprintf("%04X%04X", uint16(r1), uint16(r2))
 }
 
 func predefinedCMapROS(name string) (registry, ordering string, supplement int) {
@@ -1273,7 +1327,13 @@ func predefinedCMapROS(name string) (registry, ordering string, supplement int) 
 	}
 }
 
-func buildEncodingCMap(name string, wmode int, usage map[uint16]rune, gids []uint16) []byte {
+func buildEncodingCMap(name string, wmode int, runeToGID map[rune]uint16) []byte {
+	runes := make([]rune, 0, len(runeToGID))
+	for r := range runeToGID {
+		runes = append(runes, r)
+	}
+	sort.Slice(runes, func(i, j int) bool { return runes[i] < runes[j] })
+
 	var b strings.Builder
 	fmt.Fprintf(&b, `/CIDInit /ProcSet findresource begin
 12 dict begin
@@ -1282,18 +1342,20 @@ begincmap
 /CMapName /%s def
 /CMapType 1 def
 /WMode %d def
-1 begincodespacerange
-<0000> <FFFF>
+3 begincodespacerange
+<0000> <D7FF>
+<E000> <FFFF>
+<D800DC00> <DBFFDFFF>
 endcodespacerange
 `, name, wmode)
-	for start := 0; start < len(gids); start += 100 {
+	for start := 0; start < len(runes); start += 100 {
 		end := start + 100
-		if end > len(gids) {
-			end = len(gids)
+		if end > len(runes) {
+			end = len(runes)
 		}
 		fmt.Fprintf(&b, "%d begincidchar\n", end-start)
-		for _, gid := range gids[start:end] {
-			fmt.Fprintf(&b, "<%04X> %d\n", uint16(usage[gid]), gid)
+		for _, r := range runes[start:end] {
+			fmt.Fprintf(&b, "<%s> %d\n", formatUTF16HexCode(r), runeToGID[r])
 		}
 		b.WriteString("endcidchar\n")
 	}
@@ -1305,7 +1367,13 @@ end
 	return []byte(b.String())
 }
 
-func buildUTF16ToUnicode(usage map[uint16]rune, gids []uint16) []byte {
+func buildUTF16ToUnicode(runeToGID map[rune]uint16) []byte {
+	runes := make([]rune, 0, len(runeToGID))
+	for r := range runeToGID {
+		runes = append(runes, r)
+	}
+	sort.Slice(runes, func(i, j int) bool { return runes[i] < runes[j] })
+
 	var b strings.Builder
 	b.WriteString(`/CIDInit /ProcSet findresource begin
 12 dict begin
@@ -1313,23 +1381,21 @@ begincmap
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
 /CMapName /Adobe-Identity-UCS def
 /CMapType 2 def
-1 begincodespacerange
-<0000> <FFFF>
+3 begincodespacerange
+<0000> <D7FF>
+<E000> <FFFF>
+<D800DC00> <DBFFDFFF>
 endcodespacerange
 `)
-	for start := 0; start < len(gids); start += 100 {
+	for start := 0; start < len(runes); start += 100 {
 		end := start + 100
-		if end > len(gids) {
-			end = len(gids)
+		if end > len(runes) {
+			end = len(runes)
 		}
 		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
-		for _, gid := range gids[start:end] {
-			r := usage[gid]
-			fmt.Fprintf(&b, "<%04X> <", uint16(r))
-			for _, u := range utf16.Encode([]rune{r}) {
-				fmt.Fprintf(&b, "%04X", u)
-			}
-			b.WriteString(">\n")
+		for _, r := range runes[start:end] {
+			code := formatUTF16HexCode(r)
+			fmt.Fprintf(&b, "<%s> <%s>\n", code, code)
 		}
 		b.WriteString("endbfchar\n")
 	}
@@ -1361,6 +1427,12 @@ func subsetTag(name string, gids []uint16) string {
 // buildToUnicode builds a ToUnicode CMap so text in an embedded font can be
 // extracted, searched and copied.
 func buildToUnicode(usage map[uint16]rune, gids []uint16) []byte {
+	mapped := make([]uint16, 0, len(gids))
+	for _, gid := range gids {
+		if usage[gid] != 0 {
+			mapped = append(mapped, gid)
+		}
+	}
 	var b strings.Builder
 	b.WriteString(`/CIDInit /ProcSet findresource begin
 12 dict begin
@@ -1372,13 +1444,13 @@ begincmap
 <0000> <FFFF>
 endcodespacerange
 `)
-	for start := 0; start < len(gids); start += 100 {
+	for start := 0; start < len(mapped); start += 100 {
 		end := start + 100
-		if end > len(gids) {
-			end = len(gids)
+		if end > len(mapped) {
+			end = len(mapped)
 		}
 		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
-		for _, gid := range gids[start:end] {
+		for _, gid := range mapped[start:end] {
 			fmt.Fprintf(&b, "<%04X> <", gid)
 			for _, u := range utf16.Encode([]rune{usage[gid]}) {
 				fmt.Fprintf(&b, "%04X", u)

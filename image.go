@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"os"
 
 	_ "image/gif"  // register formats for AddImageReader
@@ -50,16 +51,14 @@ func (d *Document) AddCCITTFaxImage(pix []byte, width, height int) (*Image, erro
 	if width <= 0 || height <= 0 {
 		return nil, fmt.Errorf("gopdf: CCITT image dimensions must be positive (%dx%d)", width, height)
 	}
-	if len(pix) < width*height {
-		return nil, fmt.Errorf("gopdf: CCITT image expects %d pixels, got %d", width*height, len(pix))
+	if width > 1<<16 || height > 1<<20 || width > math.MaxInt/height || int64(width)*int64(height) > 1<<28 {
+		return nil, fmt.Errorf("gopdf: CCITT image dimensions out of range (%dx%d)", width, height)
 	}
-	norm := make([]byte, width*height)
-	for i := range norm {
-		if pix[i] != 0 {
-			norm[i] = 1
-		}
+	n := width * height
+	if len(pix) < n {
+		return nil, fmt.Errorf("gopdf: CCITT image expects %d pixels, got %d", n, len(pix))
 	}
-	encoded := EncodeCCITTFaxG4(norm, width, height)
+	encoded := EncodeCCITTFaxG4(pix[:n], width, height)
 	return d.addImageData(&imageData{
 		width:      width,
 		height:     height,

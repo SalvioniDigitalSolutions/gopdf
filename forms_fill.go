@@ -195,6 +195,7 @@ func (im *importer) applyFieldValue(w *widget, value string, acro, form Dict) er
 	}
 
 	if w.field.Type == FieldChoice && w.field.MultiSelect && strings.Contains(value, "\n") {
+		delete(fieldCopy, "I")
 		parts := strings.Split(value, "\n")
 		var vArr, iArr Array
 		for _, p := range parts {
@@ -209,7 +210,11 @@ func (im *importer) applyFieldValue(w *widget, value string, acro, form Dict) er
 				}
 			}
 		}
-		fieldCopy["V"] = vArr
+		if len(vArr) == 0 {
+			fieldCopy["V"] = String("")
+		} else {
+			fieldCopy["V"] = vArr
+		}
 		if len(iArr) > 0 {
 			fieldCopy["I"] = iArr
 		}
@@ -223,6 +228,7 @@ func (im *importer) applyFieldValue(w *widget, value string, acro, form Dict) er
 			delete(fieldCopy, "RV")
 		}
 		if w.field.Type == FieldChoice {
+			delete(fieldCopy, "I")
 			for idx, opt := range w.field.Options {
 				if opt == value {
 					fieldCopy["I"] = Array{int64(idx)}
@@ -285,12 +291,16 @@ func (im *importer) buildTextAppearance(w *widget, value string, acro, form Dict
 			}
 		}
 	}
+	displayVal := value
+	if w.field.Password {
+		displayVal = strings.Repeat("*", len([]rune(value)))
+	}
 	if size <= 0 {
 		size = height * 0.66
 		if size > 12 {
 			size = 12
 		}
-		for size > 4 && measure(value, size) > width-4 {
+		for size > 4 && measure(displayVal, size) > width-4 {
 			size -= 0.5
 		}
 	}
@@ -322,17 +332,12 @@ func (im *importer) buildTextAppearance(w *widget, value string, acro, form Dict
 		}
 	}
 
-	displayVal := value
-	if w.field.Password {
-		displayVal = strings.Repeat("*", len([]rune(value)))
-	}
-
 	// The marked-content tags are what viewers look for when they decide
 	// whether an appearance is theirs to regenerate.
 	content.WriteString("/Tx BMC\nq\n")
 	fmt.Fprintf(&content, "0 0 %s %s re W n\n", fl(width), fl(height))
 
-	isListBox := w.field.Type == FieldChoice && len(w.field.Options) > 0 && height >= size*2.2
+	isListBox := w.field.Type == FieldChoice && !w.combo && len(w.field.Options) > 0
 	switch {
 	case w.field.Type == FieldText && w.richText && !w.field.Password && isRichTextXHTML(value):
 		lines, _ := parseRichTextXHTML(value, size, color)

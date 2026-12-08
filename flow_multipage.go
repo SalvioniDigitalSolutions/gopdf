@@ -144,6 +144,9 @@ func (u *Updater) ReplaceTextFlowAcrossPages(page int, old, newText string, opts
 	if lineHeight <= 0 {
 		lineHeight = fontSize * 1.35
 	}
+	if len(target.lines) > 0 && (target.leadingTS == 0 || opts.LineHeight > 0) {
+		target.leadingTS = -lineHeight / textScale(target.lines[0])
+	}
 
 	mb := u.r.pages[page].mediaBox
 	pageW := mb[2] - mb[0]
@@ -227,11 +230,13 @@ func (u *Updater) ReplaceTextFlowAcrossPages(page int, old, newText string, opts
 		}
 		fontIdx := u.res.addFont(font)
 		var content strings.Builder
+		pdfX := mb[0] + target.X
 		y := topMargin
 		for _, ln := range chunk {
-			pdfY := pageH - y
-			fmt.Fprintf(&content, "BT /gopdfF%d %s Tf %s %s Td (%s) Tj ET\n",
-				fontIdx+1, fl(fontSize), fl(target.X), fl(pdfY), string(escapeString(winAnsiEncode(ln))))
+			pdfY := mb[3] - y
+			fmt.Fprintf(&content, "BT /gopdfF%d %s Tf %s %s Td %s ET\n",
+				fontIdx+1, fl(fontSize), fl(pdfX), fl(pdfY),
+				encodeDocTextOp(u.res, font, fontIdx, ln))
 			y += lineHeight
 		}
 		contentNum := u.add(&rawStream{dict: Dict{}, data: []byte(content.String())})

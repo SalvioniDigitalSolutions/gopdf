@@ -433,7 +433,7 @@ func parseType1Private(plain []byte, out *type1Outlines) error {
 				if sc.pos < len(sc.data) && isT1WS(sc.data[sc.pos]) {
 					sc.pos++
 				}
-				if sc.pos+nbytes > len(sc.data) {
+				if nbytes > len(sc.data)-sc.pos {
 					break
 				}
 				raw := sc.data[sc.pos : sc.pos+nbytes]
@@ -471,7 +471,7 @@ func parseType1Private(plain []byte, out *type1Outlines) error {
 				if sc.pos < len(sc.data) && isT1WS(sc.data[sc.pos]) {
 					sc.pos++
 				}
-				if sc.pos+nbytes > len(sc.data) {
+				if nbytes > len(sc.data)-sc.pos {
 					break
 				}
 				raw := sc.data[sc.pos : sc.pos+nbytes]
@@ -717,10 +717,9 @@ func (r *type1Run) closeContour() {
 
 func (r *type1Run) moveTo(x, y float64) {
 	if r.inFlex {
+		// Per Adobe Type 1 §7.2, rmoveto/hmoveto/vmoveto during Flex only
+		// accumulate the current flex position; OtherSubr 2 records each point.
 		r.flexX, r.flexY = x, y
-		if len(r.flexPts) < 16 {
-			r.flexPts = append(r.flexPts, [2]float64{x, y})
-		}
 		return
 	}
 	r.closeContour()
@@ -977,7 +976,10 @@ func (r *type1Run) exec(cs []byte, depth int) {
 				r.inFlex = true
 				r.flexX, r.flexY = r.x, r.y
 				r.flexPts = r.flexPts[:0]
-			case 2: // Flex point marker (points collected on rmoveto/hmoveto/vmoveto)
+			case 2: // Flex point marker: record current accumulated flex position
+				if r.inFlex && len(r.flexPts) < 16 {
+					r.flexPts = append(r.flexPts, [2]float64{r.flexX, r.flexY})
+				}
 			case 0: // end Flex: args = [flexHeight, finalX, finalY]
 				if r.inFlex && len(r.flexPts) >= 7 {
 					p := r.flexPts

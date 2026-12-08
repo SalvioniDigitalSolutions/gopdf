@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/SalvioniDigitalSolutions/gopdf/internal/ccitt"
 )
@@ -32,11 +33,13 @@ func encodeJBIG2Stream(pix []byte, width, height int, useMMR bool) ([]byte, erro
 	if width <= 0 || height <= 0 {
 		return nil, fmt.Errorf("gopdf: JBIG2 image dimensions must be positive (%dx%d)", width, height)
 	}
-	if len(pix) < width*height {
-		return nil, fmt.Errorf("gopdf: JBIG2 image expects %d pixels, got %d", width*height, len(pix))
+	if uint64(width) > math.MaxUint32 || uint64(height) > math.MaxUint32 ||
+		width > math.MaxInt/height || len(pix)/width < height {
+		return nil, fmt.Errorf("gopdf: JBIG2 image dimensions %dx%d exceed buffer length %d", width, height, len(pix))
 	}
 	bm := newBitmap(width, height)
-	for i := 0; i < width*height; i++ {
+	n := width * height
+	for i := 0; i < n; i++ {
 		if pix[i] != 0 {
 			bm.pix[i] = 1
 		}

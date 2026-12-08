@@ -52,6 +52,10 @@ type Updater struct {
 	signing                  *SignOptions
 	docTimestamp             *DocumentTimestampOptions
 	sigValueNum, sigFieldNum int
+	// Exact byte offsets of /ByteRange '[' and /Contents '<' recorded while
+	// writing sigValueNum so signBuffer never relies on bytes.Index scanning.
+	sigByteRangeOff int64
+	sigContentsOff  int64
 }
 
 // Update opens a parsed document for incremental modification.
@@ -97,6 +101,30 @@ func (u *Updater) add(v any) int {
 	u.nextID++
 	u.set(num, v)
 	return num
+}
+
+// resolveForEdit resolves v, checking pending edits in u.changed before
+// falling back to the underlying Reader u.r.
+func (u *Updater) resolveForEdit(v any) any {
+	for i := 0; i < 32; i++ {
+		ref, ok := v.(Ref)
+		if !ok {
+			return v
+		}
+		if changed, ok := u.changed[ref.Num]; ok {
+			v = changed
+			continue
+		}
+		if entry, exists := u.r.xref[ref.Num]; exists && !entry.inObjStm && entry.offset >= 0 && entry.gen != ref.Gen {
+			return nil
+		}
+		obj, err := u.r.object(ref.Num)
+		if err != nil {
+			return nil
+		}
+		v = obj
+	}
+	return nil
 }
 
 // SetFitMode selects how text replacements of a different width are
@@ -511,7 +539,7 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 		n, err := w.Write(signed)
 		return int64(n), err
 	}
-	if salt, alg, ok := u.r.macSaltAndAlg(); ok {
+	if salt, alg, ok := u.r.effectiveMACSaltAndAlg(); ok {
 		var buf bytes.Buffer
 		if _, err := u.writeAll(&buf); err != nil {
 			return 0, err
@@ -595,6 +623,8 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	nums := append([]int(nil), u.order...)
 	sort.Ints(nums)
 	offsets := make(map[int]int64, len(nums)+1)
+	u.sigByteRangeOff = -1
+	u.sigContentsOff = -1
 
 	for _, num := range nums {
 		offsets[num] = ow.n
@@ -725,10 +755,10 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 		ow.str(" /Encrypt ")
 		writeValue(ow, enc, ctx)
 	}
-	if _, _, needMAC := u.r.macSaltAndAlg(); needMAC {
-		if u.signing != nil {
+	if _, _, needMAC := u.r.effectiveMACSaltAndAlg(); needMAC {
+		if u.signing != nil || u.docTimestamp != nil {
 			ow.str(formatAttachedToSigAuthCode())
-		} else if u.docTimestamp == nil {
+		} else {
 			ow.str(formatAuthCodePlaceholder())
 		}
 	}
@@ -796,10 +826,10 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 		ow.str(" /Encrypt ")
 		writeValue(ow, enc, ctx)
 	}
-	if _, _, needMAC := u.r.macSaltAndAlg(); needMAC {
-		if u.signing != nil {
+	if _, _, needMAC := u.r.effectiveMACSaltAndAlg(); needMAC {
+		if u.signing != nil || u.docTimestamp != nil {
 			ow.str(formatAttachedToSigAuthCode())
-		} else if u.docTimestamp == nil {
+		} else {
 			ow.str(formatAuthCodePlaceholder())
 		}
 	}

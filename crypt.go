@@ -89,6 +89,8 @@ type stdCrypt struct {
 	id              []byte
 	kdfSalt         []byte       // ISO/TS 32004:2024 32-byte /KDFSalt
 	macAlg          MACAlgorithm // active ISO/TS 32004 MAC algorithm
+	recipPerms      uint32       // authenticated 4-byte permissions from public-key CMS payload[20:24]
+	hasRecipPerms   bool         // true when recipPerms was decrypted from a 24-byte CMS payload
 }
 
 // padBytes is the standard 32-byte password padding string.
@@ -125,7 +127,7 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 	}
 	o, _ := r.resolve(enc["O"]).(String)
 	u, _ := r.resolve(enc["U"]).(String)
-	pVal, _ := toInt(r.resolve(enc["P"]))
+	pVal, hasP := toInt(r.resolve(enc["P"]))
 	encryptMetadata := true
 	if b, ok := r.resolve(enc["EncryptMetadata"]).(bool); ok {
 		encryptMetadata = b
@@ -143,16 +145,16 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		}
 	}
 
-	// V4 and V5 select algorithms through named crypt filters.
+	// V4, V5, and V6 (ISO/TS 32003) select algorithms through named crypt filters.
 	switch v {
 	case 1:
 		c.stmF, c.strF, c.eff = cryptRC4, cryptRC4, cryptRC4
 		length = 40
 	case 2:
 		c.stmF, c.strF, c.eff = cryptRC4, cryptRC4, cryptRC4
-	case 4, 5:
+	case 4, 5, 6:
 		cf, _ := r.resolve(enc["CF"]).(Dict)
-		parseCFEntry := func(f Dict) (cryptMethod, int) {
+		parseCFEntry := func(f Dict) (cryptMethod, int, error) {
 			bits := length
 			if l, ok := toInt(r.resolve(f["Length"])); ok && l > 0 {
 				// /Length here may be bytes or bits.
@@ -163,38 +165,49 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 				}
 			}
 			switch m, _ := r.resolve(f["CFM"]).(Name); m {
+			case "", "None":
+				return cryptNone, bits, nil
 			case "V2":
-				return cryptRC4, bits
+				return cryptRC4, bits, nil
 			case "AESV2":
-				return cryptAESV2, 128
+				return cryptAESV2, 128, nil
 			case "AESV3":
-				return cryptAESV3, 256
-			case "AESGCM":
-				return cryptAESGCM, 256
-			case "None":
-				return cryptNone, bits
+				return cryptAESV3, 256, nil
+			case "AESV4", "AESGCM":
+				return cryptAESGCM, 256, nil
 			default:
-				return cryptNone, bits
+				return cryptNone, bits, fmt.Errorf("gopdf: unsupported crypt filter method /%s", m)
 			}
 		}
 		for cfName, rawCF := range cf {
 			if fd, ok := r.resolve(rawCF).(Dict); ok {
-				m, _ := parseCFEntry(fd)
+				m, _, err := parseCFEntry(fd)
+				if err != nil {
+					return nil, err
+				}
 				c.filters[cfName] = m
 			}
 		}
-		lookup := func(key Name) (cryptMethod, int) {
+		lookup := func(key Name) (cryptMethod, int, error) {
 			name, _ := r.resolve(enc[key]).(Name)
 			if name == "" || name == "Identity" {
-				return cryptNone, length
+				return cryptNone, length, nil
 			}
 			f, _ := r.resolve(cf[name]).(Dict)
 			return parseCFEntry(f)
 		}
-		c.stmF, length = lookup("StmF")
-		c.strF, _ = lookup("StrF")
+		var err error
+		if c.stmF, length, err = lookup("StmF"); err != nil {
+			return nil, err
+		}
+		if c.strF, _, err = lookup("StrF"); err != nil {
+			return nil, err
+		}
 		if _, hasEFF := enc["EFF"]; hasEFF {
-			effMethod, effBits := lookup("EFF")
+			effMethod, effBits, err := lookup("EFF")
+			if err != nil {
+				return nil, err
+			}
 			c.eff = effMethod
 			if c.stmF == cryptNone && c.strF == cryptNone && effBits > 0 {
 				length = effBits
@@ -206,23 +219,26 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		return nil, fmt.Errorf("gopdf: unsupported encryption version V=%d", v)
 	}
 
+	if v >= 5 && rev < 5 {
+		return nil, fmt.Errorf("gopdf: invalid revision R=%d for V=%d", rev, v)
+	}
+
 	pw := []byte(password)
 	if rev >= 5 {
-		if len(pw) > 127 {
-			pw = pw[:127]
-		}
 		key, err := authenticateV5(pw, []byte(o), []byte(u),
 			bytesOf(r.resolve(enc["OE"])), bytesOf(r.resolve(enc["UE"])), rev)
 		if err != nil {
 			return nil, err
 		}
 		c.key = key
-		if permsBytes := bytesOf(r.resolve(enc["Perms"])); len(permsBytes) >= 16 {
-			if err := verifyV5Perms(key, permsBytes[:16], int32(pVal), encryptMetadata); err != nil {
-				return nil, err
-			}
-			c.permsVerified = true
+		permsStr, ok := r.resolve(enc["Perms"]).(String)
+		if !hasP || !ok || len(permsStr) != 16 {
+			return nil, ErrPermsTampered
 		}
+		if err := verifyV5Perms(key, []byte(permsStr), int32(pVal), encryptMetadata); err != nil {
+			return nil, err
+		}
+		c.permsVerified = true
 		return c, nil
 	}
 
@@ -354,14 +370,26 @@ func authenticateV5(pw, o, u, oe, ue []byte, rev int) ([]byte, error) {
 		if bytes.Equal(hash2B(cand, uValidation, nil, rev), u[:32]) {
 			ikey := hash2B(cand, uKeySalt, nil, rev)
 			k, err := aesNoPadDecrypt(ikey, make([]byte, 16), ue)
-			return k, true, err
+			if err != nil {
+				return nil, true, err
+			}
+			if len(k) != 32 {
+				return nil, true, errors.New("gopdf: malformed /UE entry")
+			}
+			return k, true, nil
 		}
 		if len(o) >= 48 && len(oe) > 0 {
 			oValidation, oKeySalt := o[32:40], o[40:48]
 			if bytes.Equal(hash2B(cand, oValidation, u[:48], rev), o[:32]) {
 				ikey := hash2B(cand, oKeySalt, u[:48], rev)
 				k, err := aesNoPadDecrypt(ikey, make([]byte, 16), oe)
-				return k, true, err
+				if err != nil {
+					return nil, true, err
+				}
+				if len(k) != 32 {
+					return nil, true, errors.New("gopdf: malformed /OE entry")
+				}
+				return k, true, nil
 			}
 		}
 		return nil, false, nil
@@ -371,7 +399,11 @@ func authenticateV5(pw, o, u, oe, ue []byte, rev int) ([]byte, error) {
 			if k, matched, err := tryPw(prep); matched {
 				return k, err
 			}
-			if bytes.Equal(prep, pw) {
+			rawTrunc := pw
+			if len(rawTrunc) > 127 {
+				rawTrunc = rawTrunc[:127]
+			}
+			if bytes.Equal(prep, rawTrunc) {
 				return nil, ErrPasswordRequired
 			}
 		}
@@ -603,7 +635,7 @@ const (
 	// it requires a reasonably modern viewer.
 	AES256
 	// AES256GCM is ISO/TS 32003:2023 authenticated AES-256-GCM encryption
-	// for PDF 2.0 (/CFM /AESGCM, V=5, R=6, 12-byte nonce + 16-byte GCM tag).
+	// for PDF 2.0 (/CFM /AESV4, V=6, R=7, 12-byte nonce + 16-byte GCM tag).
 	AES256GCM
 )
 
@@ -643,12 +675,18 @@ func (d *Document) EncryptEmbeddedFilesOnly(userPassword, ownerPassword string, 
 // verifyV5Perms validates the 16-byte AES-256 ECB-encrypted /Perms entry per
 // ISO 32000-2 §7.6.4.3.3 Algorithm 2.A step (d).
 func verifyV5Perms(fileKey, perms []byte, wantP int32, wantEncryptMeta bool) error {
+	if len(fileKey) != 32 || len(perms) != 16 {
+		return ErrPermsTampered
+	}
 	block, err := aes.NewCipher(fileKey)
 	if err != nil {
 		return err
 	}
 	var dec [16]byte
 	block.Decrypt(dec[:], perms[:16])
+	if dec[4] != 0xFF || dec[5] != 0xFF || dec[6] != 0xFF || dec[7] != 0xFF {
+		return ErrPermsTampered
+	}
 	if dec[9] != 'a' || dec[10] != 'd' || dec[11] != 'b' {
 		return ErrPermsTampered
 	}
@@ -687,7 +725,8 @@ type encryptSetup struct {
 // with the given first ID element.
 func (e *encryptSetup) build(id []byte) (*stdCrypt, error) {
 	if e.pubKey || len(e.recipients) > 0 {
-		c, err := buildPubKeyCryptEx(e.recipients, e.method, e.pubKeyOAEP, e.effOnly)
+		macEnabled := e.macAlg != MACNone && (e.method == AES256 || e.method == AES256GCM)
+		c, err := buildPubKeyCryptEx(e.recipients, e.method, e.pubKeyOAEP, e.effOnly, macEnabled)
 		if err != nil {
 			return nil, err
 		}
@@ -880,14 +919,16 @@ func buildAES256(userPw, ownerPw string, p int32, encryptMetadata, useGCM bool) 
 
 	cm := cryptAESV3
 	cfm := Name("AESV3")
+	v, r := int64(5), int64(6)
 	if useGCM {
 		cm = cryptAESGCM
-		cfm = Name("AESGCM")
+		cfm = Name("AESV4")
+		v, r = 6, 7
 	}
 	return &stdCrypt{
-		key: key, r: 6, stmF: cm, strF: cm,
+		key: key, r: int(r), stmF: cm, strF: cm,
 		encDict: Dict{
-			"Filter": Name("Standard"), "V": int64(5), "R": int64(6),
+			"Filter": Name("Standard"), "V": v, "R": r,
 			"Length": int64(256), "P": int64(p),
 			"O": String(o), "U": String(u),
 			"OE": String(oe), "UE": String(ue), "Perms": String(perms),

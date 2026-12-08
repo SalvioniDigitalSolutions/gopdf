@@ -500,9 +500,9 @@ func (g *glyphFont) gid(code uint32) (uint16, bool) {
 		if name := g.names[code]; name != "" {
 			return lookupCFF(name)
 		}
-		// Where the dictionary names a base encoding on a non-symbolic font,
-		// resolve through that encoding's glyph names and character mapping.
-		if g.baseNamed && !g.symbolic && code < 256 {
+		// Where the dictionary names a base encoding, resolve through that
+		// explicit PDF /Encoding regardless of the Symbolic flag (ISO 32000-1 §9.6.6.2).
+		if g.baseNamed && code < 256 {
 			if g.hasGlyphNames {
 				if gid, ok := lookupCFF(g.glyphNameTable[code]); ok {
 					return gid, true

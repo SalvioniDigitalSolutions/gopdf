@@ -21,9 +21,13 @@ import (
 // ones on the page, and the result is checked the same way.
 
 // scrubStrings rewrites every string in the reachable object graph,
-// substituting each mapping. It registers the changed objects with the
-// rewriter, which is what will emit them.
+// substituting each mapping, and strips PDF 2.0 /AF Associated Files
+// so attached payloads cannot leak originals verbatim. It registers the
+// changed objects with the rewriter, which is what will emit them.
 func scrubStrings(rw *rewriter, subs []Pseudonym) error {
+	if err := stripAssociatedFilesInGraph(rw); err != nil {
+		return err
+	}
 	live, err := rw.reachableFromTrailer()
 	if err != nil {
 		return err
@@ -230,6 +234,23 @@ func findResidue(r *Reader, subs []Pseudonym) (string, error) {
 		}
 		if where := residueIn(obj, subs, 0); where != "" {
 			return fmt.Sprintf("%s (object %d)", where, num), nil
+		}
+	}
+	// Check every surviving embedded, associated (/AF), or related (/RF) file.
+	for _, entry := range collectEmbeddedStreams(r) {
+		data, err := r.decodeStream(entry.stream.dict, entry.stream.data)
+		if err != nil {
+			continue
+		}
+		text := string(data)
+		for _, s := range subs {
+			if containsBounded(text, s.From, matchWords) {
+				name := entry.name
+				if name == "" {
+					name = "embedded file"
+				}
+				return fmt.Sprintf("%q survives in embedded file %q", s.From, name), nil
+			}
 		}
 	}
 	return "", nil

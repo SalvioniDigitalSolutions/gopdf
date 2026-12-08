@@ -10,12 +10,16 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
+	"io"
+	"math"
 	"math/big"
 	"reflect"
 	"sort"
@@ -67,15 +71,27 @@ type Signature struct {
 	// timestamp) is present.
 	Timestamp *TimestampInfo
 
-	r         *Reader
-	blob      []byte
-	subFilter string
-	certs     []*x509.Certificate // /Cert entries (used by adbe.x509.rsa_sha1)
+	r               *Reader
+	blob            []byte
+	subFilter       string
+	certs           []*x509.Certificate // /Cert entries (used by adbe.x509.rsa_sha1)
+	fromReader      bool                // populated by Reader.Signatures
+	hasContentsSpan bool                // true iff /Contents is a direct hex string token in the sig dict
+	contentsStart   int64               // exact file offset of '<' of /Contents
+	contentsEnd     int64               // exact file offset immediately after '>' of /Contents
 }
 
 // HasSignatures reports whether the document carries any signature.
 func (r *Reader) HasSignatures() bool {
-	return len(r.Signatures()) > 0
+	for _, w := range r.formWidgets() {
+		if w.field.Type != FieldSignature {
+			continue
+		}
+		if _, ok := r.resolve(w.fieldD["V"]).(Dict); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Signatures lists the document's signatures.
@@ -85,16 +101,17 @@ func (r *Reader) Signatures() []Signature {
 		if w.field.Type != FieldSignature {
 			continue
 		}
-		sig, ok := r.resolve(w.fieldD["V"]).(Dict)
+		sigVal := w.fieldD["V"]
+		sig, ok := r.resolve(sigVal).(Dict)
 		if !ok {
 			continue // an empty signature field, waiting to be signed
 		}
-		s := Signature{Field: w.field.Name, r: r}
+		s := Signature{Field: w.field.Name, r: r, fromReader: true}
 		if sf, ok := r.resolve(sig["SubFilter"]).(Name); ok {
 			s.subFilter = string(sf)
 			s.SubFilter = string(sf)
 		}
-		if r.resolve(sig["Type"]) == Name("DocTimeStamp") || s.subFilter == "ETSI.RFC3161" {
+		if s.subFilter == "ETSI.RFC3161" {
 			s.IsDocumentTimestamp = true
 		}
 		get := func(key Name) string {
@@ -107,18 +124,32 @@ func (r *Reader) Signatures() []Signature {
 			s.When = parsePDFDate(string(m))
 		}
 		if arr, ok := r.resolve(sig["ByteRange"]).(Array); ok {
+			brValid := true
+			br := make([]int, 0, len(arr))
 			for _, e := range arr {
-				if v, ok := toInt(r.resolve(e)); ok {
-					s.ByteRange = append(s.ByteRange, v)
+				iv, ok := r.resolve(e).(int64)
+				if !ok || iv < math.MinInt || iv > math.MaxInt {
+					brValid = false
+					break
 				}
+				br = append(br, int(iv))
+			}
+			if brValid {
+				s.ByteRange = br
 			}
 		}
+		sz := r.fileSize()
 		if len(s.ByteRange) == 4 && s.ByteRange[0] == 0 &&
 			s.ByteRange[1] >= 0 && s.ByteRange[2] >= s.ByteRange[1] && s.ByteRange[3] >= 0 {
-			end := int64(s.ByteRange[2]) + int64(s.ByteRange[3])
-			s.CoversWholeFile = end >= r.fileSize()-2
+			b2, b3 := int64(s.ByteRange[2]), int64(s.ByteRange[3])
+			if b2 <= sz && b3 <= sz-b2 && b2+b3 >= sz-2 {
+				s.CoversWholeFile = true
+			}
 		}
-		s.blob = r.signatureBlob(sig, s.ByteRange)
+		s.contentsStart, s.contentsEnd, s.hasContentsSpan = r.findSignatureContentsSpan(w, sigVal, sig)
+		if s.hasContentsSpan {
+			s.blob = r.signatureBlobSpan(s.contentsStart, s.contentsEnd)
+		}
 		s.certs = r.signatureCerts(sig)
 		if cert := signerCertificate(s.blob); cert != nil {
 			s.Certificate = cert
@@ -219,26 +250,250 @@ func parseUsageRights(r *Reader, ref Dict) *UsageRights {
 	return ur
 }
 
-// signatureBlob returns a signature's raw CMS bytes. It reads them out of
-// the gap the byte range leaves in the file rather than out of the parsed
-// string, because a signature's /Contents is exempt from the document's
-// encryption: in a protected file the decrypted object is nonsense.
+// signatureBlob returns a signature's raw CMS bytes from the ByteRange gap
+// only, enforcing maxSigGapBytes and never falling back to /Contents.
 func (r *Reader) signatureBlob(sig Dict, byteRange []int) []byte {
-	if len(byteRange) >= 4 {
-		open, end := int64(byteRange[1]), int64(byteRange[2])
-		if 0 <= open && open < end && end <= r.fileSize() {
-			if rawGap, err := r.readAtRange(open, end-open); err == nil &&
-				len(rawGap) >= 2 && rawGap[0] == '<' && rawGap[len(rawGap)-1] == '>' {
-				if blob, ok := decodeHexString(rawGap[1 : len(rawGap)-1]); ok {
-					return blob
-				}
+	if len(byteRange) != 4 || byteRange[0] != 0 {
+		return nil
+	}
+	return r.signatureBlobSpan(int64(byteRange[1]), int64(byteRange[2]))
+}
+
+// signatureBlobSpan reads and hex-decodes a direct /Contents hex string token
+// spanning [open, end) in the file, enforcing maxSigGapBytes so crafted
+// streaming PDFs cannot trigger unbounded allocations.
+func (r *Reader) signatureBlobSpan(open, end int64) []byte {
+	gapLen := end - open
+	if open < 0 || gapLen < 2 || gapLen > maxSigGapBytes || end > r.fileSize() {
+		return nil
+	}
+	rawGap, err := r.readAtRange(open, gapLen)
+	if err != nil || len(rawGap) < 2 || rawGap[0] != '<' || rawGap[len(rawGap)-1] != '>' {
+		return nil
+	}
+	blob, ok := decodeHexString(rawGap[1 : len(rawGap)-1])
+	if !ok {
+		return nil
+	}
+	return blob
+}
+
+type dictScanStatus int
+
+const (
+	dictScanInvalid dictScanStatus = iota
+	dictScanNeedMore
+	dictScanOK
+)
+
+// findSignatureContentsSpan locates the exact file byte span [start, end)
+// (inclusive of '<' and '>') of the signature dictionary's direct /Contents
+// hexadecimal string token. Indirect /Contents references, signature dicts
+// inside compressed object streams, duplicate /Contents keys, non-hex values,
+// and spans exceeding maxSigGapBytes are rejected.
+func (r *Reader) findSignatureContentsSpan(w *widget, sigVal any, sig Dict) (int64, int64, bool) {
+	if _, isIndirect := sig["Contents"].(Ref); isIndirect {
+		return 0, 0, false
+	}
+	var (
+		targetRef Ref
+		keyPath   []Name
+	)
+	if sigRef, ok := sigVal.(Ref); ok {
+		targetRef = sigRef
+		keyPath = []Name{"Contents"}
+	} else if _, ok := sigVal.(Dict); ok {
+		fieldRef, ok := w.fieldNode.(Ref)
+		if !ok {
+			return 0, 0, false
+		}
+		targetRef = fieldRef
+		keyPath = []Name{"V", "Contents"}
+	} else {
+		return 0, 0, false
+	}
+	entry, exists := r.xref[targetRef.Num]
+	if !exists || entry.inObjStm || entry.offset < 0 || entry.gen != targetRef.Gen {
+		return 0, 0, false
+	}
+	objOff := entry.offset
+	sz := r.fileSize()
+	if objOff >= sz {
+		return 0, 0, false
+	}
+	const maxSigObjWindow = maxSigGapBytes + (64 << 10)
+	scanOnce := func(buf []byte) (int, int, dictScanStatus) {
+		p := &parser{data: buf, pos: 0, r: r}
+		objNum, err := p.expectInt()
+		if err != nil {
+			if errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos) {
+				return 0, 0, dictScanNeedMore
 			}
+			return 0, 0, dictScanInvalid
+		}
+		genNum, err := p.expectInt()
+		if err != nil {
+			if errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos) {
+				return 0, 0, dictScanNeedMore
+			}
+			return 0, 0, dictScanInvalid
+		}
+		if int(objNum) != targetRef.Num || int(genNum) != targetRef.Gen {
+			return 0, 0, dictScanInvalid
+		}
+		if err := p.expectKeyword("obj"); err != nil {
+			if errors.Is(err, io.EOF) || nearWindowEnd(buf, p.pos) {
+				return 0, 0, dictScanNeedMore
+			}
+			return 0, 0, dictScanInvalid
+		}
+		return scanDictHexKeySpan(p, keyPath)
+	}
+	if r.src == nil {
+		s, e, st := scanOnce(r.data[objOff:])
+		if st != dictScanOK || int64(e-s) > maxSigGapBytes {
+			return 0, 0, false
+		}
+		return objOff + int64(s), objOff + int64(e), true
+	}
+	for win := int64(4096); ; win *= 2 {
+		if win > maxSigObjWindow {
+			win = maxSigObjWindow
+		}
+		if objOff+win > sz {
+			win = sz - objOff
+		}
+		buf, err := r.readAtRange(objOff, win)
+		if err != nil {
+			return 0, 0, false
+		}
+		s, e, st := scanOnce(buf)
+		switch st {
+		case dictScanOK:
+			if int64(e-s) > maxSigGapBytes {
+				return 0, 0, false
+			}
+			return objOff + int64(s), objOff + int64(e), true
+		case dictScanNeedMore:
+			if objOff+win >= sz || win >= maxSigObjWindow {
+				return 0, 0, false
+			}
+			continue
+		default:
+			return 0, 0, false
 		}
 	}
-	// A file whose byte range is unusable is not one gopdf can check
-	// anyway; fall back to the string, correct when nothing is encrypted.
-	if blob, ok := r.resolve(sig["Contents"]).(String); ok {
-		return []byte(blob)
+}
+
+func scanDictHexKeySpan(p *parser, path []Name) (int, int, dictScanStatus) {
+	if len(path) == 0 {
+		return 0, 0, dictScanInvalid
+	}
+	p.skipWS()
+	if p.pos+2 > len(p.data) {
+		return 0, 0, dictScanNeedMore
+	}
+	if p.data[p.pos] != '<' || p.data[p.pos+1] != '<' {
+		return 0, 0, dictScanInvalid
+	}
+	p.pos += 2
+	foundCount := 0
+	foundStart, foundEnd := 0, 0
+	for {
+		p.skipWS()
+		if p.pos >= len(p.data) {
+			return 0, 0, dictScanNeedMore
+		}
+		if p.data[p.pos] == '>' {
+			if p.pos+1 >= len(p.data) {
+				return 0, 0, dictScanNeedMore
+			}
+			if p.data[p.pos+1] == '>' {
+				p.pos += 2
+				break
+			}
+			return 0, 0, dictScanInvalid
+		}
+		if p.data[p.pos] != '/' {
+			if nearWindowEnd(p.data, p.pos) {
+				return 0, 0, dictScanNeedMore
+			}
+			return 0, 0, dictScanInvalid
+		}
+		keyVal, err := p.name()
+		if err != nil {
+			if nearWindowEnd(p.data, p.pos) {
+				return 0, 0, dictScanNeedMore
+			}
+			return 0, 0, dictScanInvalid
+		}
+		key := keyVal.(Name)
+		p.skipWS()
+		if p.pos >= len(p.data) {
+			return 0, 0, dictScanNeedMore
+		}
+		if key == path[0] {
+			foundCount++
+			if foundCount > 1 {
+				return 0, 0, dictScanInvalid
+			}
+			if len(path) > 1 {
+				s, e, st := scanDictHexKeySpan(p, path[1:])
+				if st != dictScanOK {
+					return 0, 0, st
+				}
+				foundStart, foundEnd = s, e
+			} else {
+				if p.data[p.pos] != '<' {
+					return 0, 0, dictScanInvalid
+				}
+				if p.pos+1 >= len(p.data) {
+					return 0, 0, dictScanNeedMore
+				}
+				if p.data[p.pos+1] == '<' {
+					return 0, 0, dictScanInvalid
+				}
+				valStart := p.pos
+				if _, err := p.hexString(); err != nil {
+					if p.pos >= len(p.data) {
+						return 0, 0, dictScanNeedMore
+					}
+					return 0, 0, dictScanInvalid
+				}
+				foundStart, foundEnd = valStart, p.pos
+			}
+			continue
+		}
+		if _, err := p.next(); err != nil {
+			if errors.Is(err, io.EOF) || nearWindowEnd(p.data, p.pos) {
+				return 0, 0, dictScanNeedMore
+			}
+			return 0, 0, dictScanInvalid
+		}
+	}
+	if foundCount != 1 {
+		return 0, 0, dictScanInvalid
+	}
+	return foundStart, foundEnd, dictScanOK
+}
+
+// validateByteRange verifies that s.ByteRange is syntactically valid on s.r
+// and, for signatures parsed from a PDF Reader, that its unsigned gap matches
+// the exact direct /Contents hex string token of the signature dictionary.
+func (s Signature) validateByteRange() error {
+	if s.r == nil {
+		return errors.New("gopdf: signature is not bound to a document")
+	}
+	if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
+		return err
+	}
+	if s.fromReader {
+		if !s.hasContentsSpan {
+			return errors.New("gopdf: signature /Contents must be a direct hex string in the signature dictionary")
+		}
+		if int64(s.ByteRange[1]) != s.contentsStart || int64(s.ByteRange[2]) != s.contentsEnd {
+			return errors.New("gopdf: signature ByteRange gap does not match signature dictionary /Contents token")
+		}
 	}
 	return nil
 }
@@ -282,7 +537,7 @@ func (s Signature) verifyX509RSASHA1() (*x509.Certificate, []*x509.Certificate, 
 	if len(s.certs) == 0 {
 		return nil, nil, errors.New("gopdf: adbe.x509.rsa_sha1 signature carries no /Cert certificate")
 	}
-	if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
+	if err := s.validateByteRange(); err != nil {
 		return nil, nil, err
 	}
 	signer := s.certs[0]
@@ -482,6 +737,9 @@ func (s Signature) VerifyWith(opts x509.VerifyOptions) ([][]*x509.Certificate, e
 	if err != nil {
 		return nil, err
 	}
+	if err := checkLeafSigningKeyUsage(signer); err != nil {
+		return nil, err
+	}
 	if opts.Intermediates == nil {
 		opts.Intermediates = x509.NewCertPool()
 	} else {
@@ -526,6 +784,9 @@ func (s Signature) VerifyWith(opts x509.VerifyOptions) ([][]*x509.Certificate, e
 // (supporting both standard RSA/ECDSA/Ed25519 and ISO/TS 32002 secp256k1,
 // Brainpool, and Ed448 CAs), and checks offline revocation data.
 func (s Signature) VerifyChain(roots, intermediates []*x509.Certificate, at time.Time) ([][]*x509.Certificate, error) {
+	if s.subFilter == "ETSI.RFC3161" {
+		return s.VerifyTimestampChain(roots, intermediates, at)
+	}
 	if len(roots) == 0 {
 		return nil, errors.New("gopdf: VerifyChain requires at least one trusted root certificate")
 	}
@@ -538,6 +799,9 @@ func (s Signature) VerifyChain(roots, intermediates []*x509.Certificate, at time
 		signer, allCerts, err = s.verifyCMS()
 	}
 	if err != nil {
+		return nil, err
+	}
+	if err := checkLeafSigningKeyUsage(signer); err != nil {
 		return nil, err
 	}
 	combined := append([]*x509.Certificate(nil), intermediates...)
@@ -598,6 +862,17 @@ func isSystemCertPool(p *x509.CertPool) bool {
 	return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
 }
 
+// checkLeafSigningKeyUsage enforces RFC 5280 §4.2.1.3 on a signing or TSA leaf
+// certificate: when the KeyUsage extension is present, it must assert
+// digitalSignature or contentCommitment (nonRepudiation).
+func checkLeafSigningKeyUsage(cert *x509.Certificate) error {
+	if cert != nil && cert.KeyUsage != 0 &&
+		cert.KeyUsage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment) == 0 {
+		return errors.New("gopdf: certificate KeyUsage does not permit digital signatures")
+	}
+	return nil
+}
+
 // verifyCMS validates ByteRange, parses CMS SignedData, verifies the
 // digest and cryptographic signature, and returns the signer certificate
 // together with all X.509 certificates embedded in the blob.
@@ -608,7 +883,7 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	if len(s.blob) == 0 {
 		return nil, nil, errors.New("gopdf: signature carries no CMS data")
 	}
-	if err := s.r.validateByteRangeOnReader(s.ByteRange); err != nil {
+	if err := s.validateByteRange(); err != nil {
 		return nil, nil, err
 	}
 
@@ -616,8 +891,11 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(sd.SignerInfos) == 0 {
-		return nil, nil, errors.New("gopdf: CMS SignedData has no SignerInfo")
+	if len(sd.SignerInfos) != 1 {
+		return nil, nil, fmt.Errorf("gopdf: CMS SignedData must contain exactly one SignerInfo (got %d)", len(sd.SignerInfos))
+	}
+	if !sd.EncapContentInfo.EContentType.Equal(oidData) {
+		return nil, nil, fmt.Errorf("gopdf: CMS SignedData eContentType must be id-data (got %v)", sd.EncapContentInfo.EContentType)
 	}
 	si := sd.SignerInfos[0]
 
@@ -648,8 +926,8 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	var encap []byte
 	hasEncap := len(sd.EncapContentInfo.EContent.Bytes) > 0
 	if hasEncap {
-		if _, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &encap); err != nil {
-			return nil, nil, fmt.Errorf("gopdf: malformed encapsulated content: %w", err)
+		if rest, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &encap); err != nil || len(rest) != 0 {
+			return nil, nil, fmt.Errorf("gopdf: malformed encapsulated content: %v", err)
 		}
 		wantEncap := fileDigest
 		if s.subFilter == "adbe.pkcs7.sha1" && hashAlg != crypto.SHA1 {
@@ -667,7 +945,7 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 		expectedDigest = eh.Sum(nil)
 	}
 
-	var signedMsg []byte    // raw message (for Ed25519)
+	var signedMsg []byte    // raw message (for Ed25519 / Ed448)
 	var signedDigest []byte // hashed message (for RSA / ECDSA)
 
 	if len(si.SignedAttrs.FullBytes) > 0 {
@@ -680,22 +958,26 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 		seqForm := append([]byte(nil), si.SignedAttrs.FullBytes...)
 		seqForm[0] = 0x30
 		var attrs []attribute
-		if _, err := asn1.Unmarshal(seqForm, &attrs); err != nil {
-			return nil, nil, fmt.Errorf("gopdf: malformed CMS signed attributes: %w", err)
+		if rest, err := asn1.Unmarshal(seqForm, &attrs); err != nil || len(rest) != 0 {
+			return nil, nil, fmt.Errorf("gopdf: malformed CMS signed attributes: %v", err)
 		}
 		var gotDigest []byte
 		digestCount := 0
+		contentTypeCount := 0
 		for _, a := range attrs {
 			switch {
 			case a.Type.Equal(oidMessageDigest):
 				digestCount++
-				if _, err := asn1.Unmarshal(a.Values.Bytes, &gotDigest); err != nil {
-					return nil, nil, fmt.Errorf("gopdf: malformed messageDigest attribute: %w", err)
+				rest, err := asn1.Unmarshal(a.Values.Bytes, &gotDigest)
+				if err != nil || len(rest) != 0 {
+					return nil, nil, errors.New("gopdf: malformed or multi-valued messageDigest attribute")
 				}
 			case a.Type.Equal(oidContentType):
+				contentTypeCount++
 				var ct asn1.ObjectIdentifier
-				if _, err := asn1.Unmarshal(a.Values.Bytes, &ct); err != nil {
-					return nil, nil, fmt.Errorf("gopdf: malformed contentType attribute: %w", err)
+				rest, err := asn1.Unmarshal(a.Values.Bytes, &ct)
+				if err != nil || len(rest) != 0 {
+					return nil, nil, errors.New("gopdf: malformed or multi-valued contentType attribute")
 				}
 				if !ct.Equal(sd.EncapContentInfo.EContentType) {
 					return nil, nil, errors.New("gopdf: CMS contentType attribute does not match encapsulated content")
@@ -711,7 +993,10 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 			}
 		}
 		if digestCount != 1 {
-			return nil, nil, errors.New("gopdf: CMS signed attributes missing messageDigest")
+			return nil, nil, errors.New("gopdf: CMS signed attributes must contain exactly one messageDigest")
+		}
+		if contentTypeCount != 1 {
+			return nil, nil, errors.New("gopdf: CMS signed attributes must contain exactly one contentType")
 		}
 		if !bytes.Equal(gotDigest, expectedDigest) {
 			return nil, nil, errors.New("gopdf: document digest does not match signature")
@@ -755,7 +1040,7 @@ func verifySigningCertificateV2Attr(raw []byte, signer *x509.Certificate) error 
 	var sc struct {
 		Certs []asn1.RawValue
 	}
-	if _, err := asn1.Unmarshal(raw, &sc); err != nil || len(sc.Certs) == 0 {
+	if trailing, err := asn1.Unmarshal(raw, &sc); err != nil || len(trailing) != 0 || len(sc.Certs) == 0 {
 		return errors.New("gopdf: malformed signingCertificateV2 attribute")
 	}
 	rest := sc.Certs[0].Bytes
@@ -764,18 +1049,18 @@ func verifySigningCertificateV2Attr(raw []byte, signer *x509.Certificate) error 
 	if err != nil {
 		return fmt.Errorf("gopdf: malformed ESSCertIDv2: %w", err)
 	}
-	hashAlg := crypto.SHA256
+	newHash := sha256.New
 	var certHash []byte
 	if first.Class == asn1.ClassUniversal && first.Tag == asn1.TagSequence {
 		var alg pkix.AlgorithmIdentifier
-		if _, err := asn1.Unmarshal(first.FullBytes, &alg); err != nil {
-			return fmt.Errorf("gopdf: malformed ESSCertIDv2 hashAlgorithm: %w", err)
+		if trailing, err := asn1.Unmarshal(first.FullBytes, &alg); err != nil || len(trailing) != 0 {
+			return fmt.Errorf("gopdf: malformed ESSCertIDv2 hashAlgorithm: %v", err)
 		}
-		h, _, err := cmsDigestHash(alg.Algorithm)
+		_, nh, err := cmsDigestHash(alg.Algorithm)
 		if err != nil {
 			return err
 		}
-		hashAlg = h
+		newHash = nh
 		if _, err := asn1.Unmarshal(rest, &certHash); err != nil {
 			return fmt.Errorf("gopdf: malformed ESSCertIDv2 certHash: %w", err)
 		}
@@ -784,7 +1069,9 @@ func verifySigningCertificateV2Attr(raw []byte, signer *x509.Certificate) error 
 	} else {
 		return errors.New("gopdf: malformed ESSCertIDv2 fields")
 	}
-	want := hashBytes(hashAlg, signer.Raw)
+	hh := newHash()
+	hh.Write(signer.Raw)
+	want := hh.Sum(nil)
 	if !bytes.Equal(want, certHash) {
 		return ErrSigningCertMismatch
 	}
@@ -799,7 +1086,7 @@ func verifySigningCertificateV1Attr(raw []byte, signer *x509.Certificate) error 
 			CertHash []byte
 		}
 	}
-	if _, err := asn1.Unmarshal(raw, &sc); err != nil || len(sc.Certs) == 0 {
+	if trailing, err := asn1.Unmarshal(raw, &sc); err != nil || len(trailing) != 0 || len(sc.Certs) == 0 {
 		return errors.New("gopdf: malformed signingCertificate attribute")
 	}
 	want := sha1.Sum(signer.Raw)
@@ -816,11 +1103,16 @@ func validateByteRange(data []byte, br []int) error {
 	if len(br) != 4 || br[0] != 0 {
 		return errors.New("gopdf: signature ByteRange must have exactly two spans starting at offset 0")
 	}
-	if br[1] < 0 || br[2] < br[1] || br[3] < 0 ||
-		br[2] > len(data) || br[3] > len(data)-br[2] {
+	sz := int64(len(data))
+	b1, b2, b3 := int64(br[1]), int64(br[2]), int64(br[3])
+	if b1 < 0 || b2 < b1 || b3 < 0 || b2 > sz || b3 > sz-b2 {
 		return errors.New("gopdf: signature ByteRange is out of bounds")
 	}
-	gap := bytes.TrimSpace(data[br[1]:br[2]])
+	gapLen := b2 - b1
+	if gapLen < 2 || gapLen > maxSigGapBytes {
+		return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
+	}
+	gap := data[b1:b2]
 	if len(gap) < 2 || gap[0] != '<' || gap[len(gap)-1] != '>' {
 		return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
 	}
@@ -920,17 +1212,166 @@ func cmsDigestHash(oid asn1.ObjectIdentifier) (crypto.Hash, func() hash.Hash, er
 	case oid.Equal(oidSHA3_512):
 		return crypto.SHA3_512, newSHA3_512, nil
 	case oid.Equal(oidSHAKE256):
-		return crypto.SHA512, newSHAKE256_64, nil
+		return 0, newSHAKE256_64, nil
 	default:
 		return 0, nil, fmt.Errorf("gopdf: unsupported signature digest algorithm %v", oid)
 	}
 }
 
+// rsassaPSSParams is used to encode RFC 4055 RSASSA-PSS-params. TrailerField
+// omits default:1 here so callers that leave TrailerField at Go's zero value
+// omit the optional field cleanly per DER, while rsassaPSSParamsDecode applies
+// RFC 4055 defaults on unmarshal.
 type rsassaPSSParams struct {
 	HashAlgorithm    pkix.AlgorithmIdentifier `asn1:"optional,explicit,tag:0"`
 	MaskGenAlgorithm pkix.AlgorithmIdentifier `asn1:"optional,explicit,tag:1"`
 	SaltLength       int                      `asn1:"optional,explicit,tag:2,default:20"`
+	TrailerField     int                      `asn1:"optional,explicit,tag:3"`
+}
+
+type rsassaPSSParamsDecode struct {
+	HashAlgorithm    pkix.AlgorithmIdentifier `asn1:"optional,explicit,tag:0"`
+	MaskGenAlgorithm pkix.AlgorithmIdentifier `asn1:"optional,explicit,tag:1"`
+	SaltLength       int                      `asn1:"optional,explicit,tag:2,default:20"`
 	TrailerField     int                      `asn1:"optional,explicit,tag:3,default:1"`
+}
+
+// parseRSAPSSParams parses and strictly validates RFC 4055 / RFC 8017
+// RSASSA-PSS parameters: hashAlgorithm, maskGenAlgorithm (id-mgf1 matching
+// hashAlgorithm when present), non-negative saltLength (distinguishing
+// explicit 0 from omitted default 20), and trailerField == 1.
+func parseRSAPSSParams(sigAlg pkix.AlgorithmIdentifier) (crypto.Hash, int, error) {
+	pssHash := crypto.SHA1
+	saltLen := 20
+	if len(sigAlg.Parameters.FullBytes) == 0 || bytes.Equal(sigAlg.Parameters.FullBytes, asn1.NullBytes) {
+		return pssHash, saltLen, nil
+	}
+	var params rsassaPSSParamsDecode
+	rest, err := asn1.Unmarshal(sigAlg.Parameters.FullBytes, &params)
+	if err != nil || len(rest) != 0 {
+		return 0, 0, fmt.Errorf("gopdf: malformed RSA-PSS parameters: %v", err)
+	}
+	if len(params.HashAlgorithm.Algorithm) > 0 {
+		h, _, err := cmsDigestHash(params.HashAlgorithm.Algorithm)
+		if err != nil || h == 0 {
+			return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS hash algorithm %v", params.HashAlgorithm.Algorithm)
+		}
+		pssHash = h
+	}
+	if len(params.MaskGenAlgorithm.Algorithm) > 0 {
+		if !params.MaskGenAlgorithm.Algorithm.Equal(oidMGF1) {
+			return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS maskGenAlgorithm %v", params.MaskGenAlgorithm.Algorithm)
+		}
+		mgfHash := crypto.SHA1
+		if len(params.MaskGenAlgorithm.Parameters.FullBytes) > 0 && !bytes.Equal(params.MaskGenAlgorithm.Parameters.FullBytes, asn1.NullBytes) {
+			var mgfAlg pkix.AlgorithmIdentifier
+			if mgfRest, err := asn1.Unmarshal(params.MaskGenAlgorithm.Parameters.FullBytes, &mgfAlg); err != nil || len(mgfRest) != 0 {
+				return 0, 0, fmt.Errorf("gopdf: malformed RSA-PSS MGF1 parameters: %v", err)
+			}
+			mh, _, err := cmsDigestHash(mgfAlg.Algorithm)
+			if err != nil || mh == 0 {
+				return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS MGF1 hash algorithm %v", mgfAlg.Algorithm)
+			}
+			mgfHash = mh
+		}
+		if mgfHash != pssHash {
+			return 0, 0, errors.New("gopdf: RSA-PSS MGF1 hash does not match hashAlgorithm")
+		}
+	}
+	if params.SaltLength < 0 {
+		return 0, 0, errors.New("gopdf: RSA-PSS saltLength must be non-negative")
+	}
+	if params.TrailerField != 1 {
+		return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS trailerField %d (must be 1)", params.TrailerField)
+	}
+	saltLen = params.SaltLength
+	return pssHash, saltLen, nil
+}
+
+// verifyRSAPSS verifies an RSA-PSS signature using strictly validated
+// RSASSA-PSS parameters. When saltLen == 0, it performs strict zero-byte salt
+// EMSA-PSS verification (RFC 8017 §9.1.2) because crypto/rsa treats
+// SaltLength == 0 as PSSSaltLengthAuto.
+func verifyRSAPSS(rsaPub *rsa.PublicKey, pssHash crypto.Hash, saltLen int, digest, sig []byte) error {
+	if saltLen == 0 {
+		return verifyRSAPSSZeroSalt(rsaPub, pssHash, digest, sig)
+	}
+	return rsa.VerifyPSS(rsaPub, pssHash, digest, sig, &rsa.PSSOptions{
+		SaltLength: saltLen,
+		Hash:       pssHash,
+	})
+}
+
+func verifyRSAPSSZeroSalt(pub *rsa.PublicKey, h crypto.Hash, digest, sig []byte) error {
+	if pub == nil || pub.N == nil || pub.E < 2 || !h.Available() {
+		return rsa.ErrVerification
+	}
+	k := pub.Size()
+	if len(sig) != k {
+		return rsa.ErrVerification
+	}
+	s := new(big.Int).SetBytes(sig)
+	if s.Cmp(pub.N) >= 0 {
+		return rsa.ErrVerification
+	}
+	emBits := pub.N.BitLen() - 1
+	emLen := (emBits + 7) / 8
+	hLen := h.Size()
+	if len(digest) != hLen || emLen < hLen+2 {
+		return rsa.ErrVerification
+	}
+	m := new(big.Int).Exp(s, big.NewInt(int64(pub.E)), pub.N)
+	mb := m.Bytes()
+	if len(mb) > emLen {
+		return rsa.ErrVerification
+	}
+	em := make([]byte, emLen)
+	copy(em[emLen-len(mb):], mb)
+	if em[emLen-1] != 0xbc {
+		return rsa.ErrVerification
+	}
+	dbLen := emLen - hLen - 1
+	maskedDB := em[:dbLen]
+	hVal := em[dbLen : emLen-1]
+	topBits := uint(8*emLen - emBits)
+	if topBits > 0 && maskedDB[0]&byte(0xff<<(8-topBits)) != 0 {
+		return rsa.ErrVerification
+	}
+	db := make([]byte, dbLen)
+	copy(db, maskedDB)
+	hh := h.New()
+	var counter [4]byte
+	for out := 0; out < dbLen; {
+		hh.Reset()
+		hh.Write(hVal)
+		hh.Write(counter[:])
+		mask := hh.Sum(nil)
+		for i := 0; i < len(mask) && out < dbLen; i++ {
+			db[out] ^= mask[i]
+			out++
+		}
+		binary.BigEndian.PutUint32(counter[:], binary.BigEndian.Uint32(counter[:])+1)
+	}
+	if topBits > 0 {
+		db[0] &= byte(0xff >> topBits)
+	}
+	// Strict 0-byte salt: DB must be 0x00*(dbLen-1) || 0x01.
+	for i := 0; i < dbLen-1; i++ {
+		if db[i] != 0 {
+			return rsa.ErrVerification
+		}
+	}
+	if db[dbLen-1] != 0x01 {
+		return rsa.ErrVerification
+	}
+	hh.Reset()
+	var zeros [8]byte
+	hh.Write(zeros[:])
+	hh.Write(digest)
+	if subtle.ConstantTimeCompare(hVal, hh.Sum(nil)) != 1 {
+		return rsa.ErrVerification
+	}
+	return nil
 }
 
 func verifyCMSSignature(pub any, sigAlg pkix.AlgorithmIdentifier, digestHash crypto.Hash, digest, msg, sig []byte) error {
@@ -945,6 +1386,9 @@ func verifyCMSSignatureWithSPKI(pub any, rawSPKI []byte, sigAlg pkix.AlgorithmId
 		oid.Equal(oidSHA384WithRSA), oid.Equal(oidSHA512WithRSA),
 		oid.Equal(oidSHA3_256WithRSA), oid.Equal(oidSHA3_384WithRSA),
 		oid.Equal(oidSHA3_512WithRSA):
+		if digestHash == 0 {
+			return errors.New("gopdf: digest algorithm is not permitted for RSA signature")
+		}
 		rsaPub, ok := pub.(*rsa.PublicKey)
 		if !ok {
 			return errors.New("gopdf: signature algorithm is RSA but certificate key is not RSA")
@@ -964,35 +1408,21 @@ func verifyCMSSignatureWithSPKI(pub any, rawSPKI []byte, sigAlg pkix.AlgorithmId
 		return nil
 
 	case oid.Equal(oidRSASSAPSS):
+		if digestHash == 0 {
+			return errors.New("gopdf: digest algorithm is not permitted for RSA-PSS signature")
+		}
 		rsaPub, ok := pub.(*rsa.PublicKey)
 		if !ok {
 			return errors.New("gopdf: signature algorithm is RSA-PSS but certificate key is not RSA")
 		}
-		pssHash := crypto.SHA1
-		saltLen := 20
-		if len(sigAlg.Parameters.FullBytes) > 0 && !bytes.Equal(sigAlg.Parameters.FullBytes, asn1.NullBytes) {
-			var params rsassaPSSParams
-			if _, err := asn1.Unmarshal(sigAlg.Parameters.FullBytes, &params); err != nil {
-				return fmt.Errorf("gopdf: malformed RSA-PSS parameters: %w", err)
-			}
-			if len(params.HashAlgorithm.Algorithm) > 0 {
-				h, _, err := cmsDigestHash(params.HashAlgorithm.Algorithm)
-				if err != nil {
-					return err
-				}
-				pssHash = h
-			}
-			if params.SaltLength > 0 {
-				saltLen = params.SaltLength
-			}
+		pssHash, saltLen, err := parseRSAPSSParams(sigAlg)
+		if err != nil {
+			return err
 		}
 		if pssHash != digestHash {
 			return errors.New("gopdf: RSA-PSS hash does not match digest algorithm")
 		}
-		if err := rsa.VerifyPSS(rsaPub, pssHash, digest, sig, &rsa.PSSOptions{
-			SaltLength: saltLen,
-			Hash:       pssHash,
-		}); err != nil {
+		if err := verifyRSAPSS(rsaPub, pssHash, saltLen, digest, sig); err != nil {
 			return fmt.Errorf("gopdf: RSA-PSS signature verification failed: %w", err)
 		}
 		return nil
@@ -1002,6 +1432,9 @@ func verifyCMSSignatureWithSPKI(pub any, rawSPKI []byte, sigAlg pkix.AlgorithmId
 		oid.Equal(oidECDSAWithSHA384), oid.Equal(oidECDSAWithSHA512),
 		oid.Equal(oidECDSAWithSHA3_256), oid.Equal(oidECDSAWithSHA3_384),
 		oid.Equal(oidECDSAWithSHA3_512):
+		if digestHash == 0 {
+			return errors.New("gopdf: digest algorithm is not permitted for ECDSA signature")
+		}
 		if expected := sigAlgHash(oid); expected != 0 && expected != digestHash {
 			return errors.New("gopdf: ECDSA signature algorithm hash does not match digest algorithm")
 		}
@@ -1020,6 +1453,9 @@ func verifyCMSSignatureWithSPKI(pub any, rawSPKI []byte, sigAlg pkix.AlgorithmId
 		return errors.New("gopdf: signature algorithm is ECDSA but certificate key is not ECDSA")
 
 	case oid.Equal(oidEd25519):
+		if digestHash != crypto.SHA512 {
+			return errors.New("gopdf: Ed25519 CMS signature requires SHA-512 digest algorithm")
+		}
 		edPub, ok := pub.(ed25519.PublicKey)
 		if !ok {
 			return errors.New("gopdf: signature algorithm is Ed25519 but certificate key is not Ed25519")
@@ -1030,6 +1466,9 @@ func verifyCMSSignatureWithSPKI(pub any, rawSPKI []byte, sigAlg pkix.AlgorithmId
 		return nil
 
 	case oid.Equal(oidEd448):
+		if digestHash != 0 {
+			return errors.New("gopdf: Ed448 CMS signature requires SHAKE256 digest algorithm")
+		}
 		isoPub, ok := parseISO32002PublicKey(rawSPKI)
 		if !ok || isoPub.Curve != CurveEd448 {
 			return errors.New("gopdf: signature algorithm is Ed448 but certificate key is not Ed448")
@@ -1425,6 +1864,18 @@ func buildCMS(opts SignOptions, digest []byte) ([]byte, error) {
 // AuthenticatedData token inside SignerInfo.UnsignedAttrs alongside any
 // RFC 3161 timestamp token.
 func buildCMSWithMAC(opts SignOptions, digest, pdfMacToken []byte) ([]byte, error) {
+	if len(pdfMacToken) == 0 {
+		return buildCMSWithMACFn(opts, digest, nil)
+	}
+	return buildCMSWithMACFn(opts, digest, func([]byte) ([]byte, error) {
+		return pdfMacToken, nil
+	})
+}
+
+// buildCMSWithMACFn produces the detached CMS SignedData signature blob covering
+// digest and, when macFn is non-nil, invokes macFn with SignerInfo.Signature so
+// the embedded AttachedToSig MAC can bind oidPDFSignatureDigest.
+func buildCMSWithMACFn(opts SignOptions, digest []byte, macFn func(sigValue []byte) ([]byte, error)) ([]byte, error) {
 	when := opts.When
 	if when.IsZero() {
 		when = time.Now()
@@ -1485,8 +1936,7 @@ func buildCMSWithMAC(opts SignOptions, digest, pdfMacToken []byte) ([]byte, erro
 					Algorithm:  oidMGF1,
 					Parameters: asn1.RawValue{FullBytes: mgfParam},
 				},
-				SaltLength:   hAlg.Size(),
-				TrailerField: 1,
+				SaltLength: hAlg.Size(),
 			})
 			if mErr != nil {
 				return nil, mErr
@@ -1555,12 +2005,18 @@ func buildCMSWithMAC(opts SignOptions, digest, pdfMacToken []byte) ([]byte, erro
 			unsignedAttrs = append(unsignedAttrs, attrBytes)
 		}
 	}
-	if len(pdfMacToken) > 0 {
-		macAttr, err := encodeUnsignedPDFMacAttr(pdfMacToken)
+	if macFn != nil {
+		pdfMacToken, err := macFn(signature)
 		if err != nil {
-			return nil, fmt.Errorf("gopdf: encode PDF MAC attribute: %w", err)
+			return nil, err
 		}
-		unsignedAttrs = append(unsignedAttrs, macAttr)
+		if len(pdfMacToken) > 0 {
+			macAttr, err := encodeUnsignedPDFMacAttr(pdfMacToken)
+			if err != nil {
+				return nil, fmt.Errorf("gopdf: encode PDF MAC attribute: %w", err)
+			}
+			unsignedAttrs = append(unsignedAttrs, macAttr)
+		}
 	}
 	if len(unsignedAttrs) > 0 {
 		si.UnsignedAttrs = asn1.RawValue{FullBytes: derSet(0xA1, unsignedAttrs)}

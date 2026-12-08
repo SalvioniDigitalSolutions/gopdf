@@ -609,15 +609,22 @@ func TestAuditDoSFontCoverageAndGSUBContext(t *testing.T) {
 // TestAuditDoSCOLRv1DAGAndCycle verifies that cyclic and exponential-DAG COLR v1
 // paint graphs terminate promptly without hanging.
 func TestAuditDoSCOLRv1DAGAndCycle(t *testing.T) {
-	// Build a 32-level binary DAG of PaintComposite (format 32): each node
-	// points BOTH source and backdrop to the next level (2^32 paths without
-	// a visit budget!), terminating in a PaintGlyph (format 10) cycle.
-	const levels = 32
-	const nodeSize = 8 // fmt(1) + srcOff24(3) + mode(1) + dstOff24(3)
+	// Minimal CPAL with 1 entry (red).
+	var cpal bytes.Buffer
+	auditPut16(&cpal, 0)
+	auditPut16(&cpal, 1)
+	auditPut16(&cpal, 1)
+	auditPut16(&cpal, 1)
+	auditPut32(&cpal, 14)
+	auditPut16(&cpal, 0)
+	cpal.Write([]byte{0, 0, 255, 255}) // BGRA red
+
+	// 1. Build a 20-level binary DAG of PaintComposite (format 32): each node
+	// points BOTH source and backdrop to the next level (2^20 = 1M paths without
+	// a visit budget!), terminating in PaintGlyph (format 10, gid=2) -> PaintSolid (format 2).
+	const levels = 20
 	var colr bytes.Buffer
-	// Header v1 (34 bytes):
-	// version=1(2), numBase=0(2), baseOff=0(4), layerOff=0(4), numLayer=0(2),
-	// baseGlyphListOff=34(4), layerListOff=0(4), clipListOff=0(4), varIdxOff=0(4), varStoreOff=0(4)
+	// Header v1 (34 bytes)
 	auditPut16(&colr, 1)
 	auditPut16(&colr, 0)
 	auditPut32(&colr, 0)
@@ -632,39 +639,110 @@ func TestAuditDoSCOLRv1DAGAndCycle(t *testing.T) {
 	auditPut32(&colr, 1)
 	auditPut16(&colr, 1)
 	auditPut32(&colr, 10)
-	// 32 PaintComposite nodes at offsets 44 + i*8, each pointing both children to +8.
+	// 20 PaintComposite nodes at offsets 44 + i*8, each pointing both children to +8.
 	for i := 0; i < levels; i++ {
 		colr.WriteByte(32)          // PaintComposite
 		colr.Write([]byte{0, 0, 8}) // sourcePaintOffset = +8
 		colr.WriteByte(3)           // SRC_OVER
 		colr.Write([]byte{0, 0, 8}) // backdropPaintOffset = +8
 	}
+	// PaintGlyph (format 10): fmt(1) + paintOff24(3) + gid(2) -> PaintSolid at +6
+	colr.WriteByte(10)
+	colr.Write([]byte{0, 0, 6})
+	auditPut16(&colr, 2)
 	// Leaf PaintSolid (format 2): fmt(1), paletteIndex(2), alpha(2)
 	colr.WriteByte(2)
 	auditPut16(&colr, 0)
 	auditPut16(&colr, 0x4000)
 
-	// Minimal CPAL with 1 entry (red).
-	var cpal bytes.Buffer
-	auditPut16(&cpal, 0)
-	auditPut16(&cpal, 1)
-	auditPut16(&cpal, 1)
-	auditPut16(&cpal, 1)
-	auditPut32(&cpal, 14)
-	auditPut16(&cpal, 0)
-	cpal.Write([]byte{0, 0, 255, 255}) // BGRA red
-
 	tf := &ttfFont{
 		numGlyphs: 10,
 		tables:    map[string][]byte{"COLR": colr.Bytes(), "CPAL": cpal.Bytes()},
 	}
-	// 2^32 paths through the DAG: hours without a visited set, a moment with.
-	auditFinishes(t, "evalColrV1 on a 2^32-path DAG", func() {
-		_ = tf.evalColrV1(1, [3]float64{0, 0, 0}, 1)
+	tf.parseCPALCOLR()
+	if !tf.hasColrV1(1) {
+		t.Fatal("expected hasColrV1(1) == true after parseCPALCOLR")
+	}
+
+	var cmds []colrV1Command
+	auditFinishes(t, "evalColrV1 on a 2^20-path DAG", func() {
+		cmds = tf.evalColrV1(1, [3]float64{0, 0, 0}, 1)
 	})
-	auditFinishes(t, "addColorGlyphComponents on a 2^32-path DAG", func() {
-		tf.addColorGlyphComponents(map[uint16]bool{1: true})
+	if len(cmds) == 0 || len(cmds) >= maxColrV1Visits {
+		t.Fatalf("expected evalColrV1 DAG to emit 1..%d commands under visit budget, got %d", maxColrV1Visits-1, len(cmds))
+	}
+
+	glyphs := map[uint16]bool{1: true}
+	auditFinishes(t, "addColorGlyphComponents on a 2^20-path DAG", func() {
+		tf.addColorGlyphComponents(glyphs)
 	})
+	if !glyphs[2] {
+		t.Fatalf("addColorGlyphComponents did not traverse COLR v1 DAG to leaf gid 2: %v", glyphs)
+	}
+
+	// 2. Real cycles:
+	// - gid 1 -> PaintColrGlyph(gid=2) -> gid 2 -> PaintColrGlyph(gid=1) (walkColrV1 cycle)
+	// - gid 3 -> PaintGlyph(gid=4) -> PaintTranslate(childOffset=0) (emitColrV1GlyphPaint self-cycle)
+	var colrCyc bytes.Buffer
+	auditPut16(&colrCyc, 1)
+	auditPut16(&colrCyc, 0)
+	auditPut32(&colrCyc, 0)
+	auditPut32(&colrCyc, 0)
+	auditPut16(&colrCyc, 0)
+	auditPut32(&colrCyc, 34) // BaseGlyphList at offset 34
+	auditPut32(&colrCyc, 0)
+	auditPut32(&colrCyc, 0)
+	auditPut32(&colrCyc, 0)
+	auditPut32(&colrCyc, 0)
+	// BaseGlyphList at 34: 3 records (4 + 3*6 = 22 bytes; paints start at rel 22 = abs 56)
+	auditPut32(&colrCyc, 3)
+	auditPut16(&colrCyc, 1)
+	auditPut32(&colrCyc, 22) // gid 1 paint at 56 (3 bytes: PaintColrGlyph)
+	auditPut16(&colrCyc, 2)
+	auditPut32(&colrCyc, 25) // gid 2 paint at 59 (3 bytes: PaintColrGlyph)
+	auditPut16(&colrCyc, 3)
+	auditPut32(&colrCyc, 28) // gid 3 paint at 62 (6 bytes PaintGlyph + 8 bytes PaintTranslate)
+	// At 56: PaintColrGlyph -> gid 2
+	colrCyc.WriteByte(11)
+	auditPut16(&colrCyc, 2)
+	// At 59: PaintColrGlyph -> gid 1
+	colrCyc.WriteByte(11)
+	auditPut16(&colrCyc, 1)
+	// At 62: PaintGlyph(gid=4, paintOff=+6 -> 68)
+	colrCyc.WriteByte(10)
+	colrCyc.Write([]byte{0, 0, 6})
+	auditPut16(&colrCyc, 4)
+	// At 68: PaintTranslate(childOff=0 -> self-cycle at 68, dx=10, dy=0)
+	colrCyc.WriteByte(14)
+	colrCyc.Write([]byte{0, 0, 0})
+	auditPut16(&colrCyc, 10)
+	auditPut16(&colrCyc, 0)
+
+	tfCyc := &ttfFont{
+		numGlyphs: 10,
+		tables:    map[string][]byte{"COLR": colrCyc.Bytes(), "CPAL": cpal.Bytes()},
+	}
+	tfCyc.parseCPALCOLR()
+	if !tfCyc.hasColrV1(1) || !tfCyc.hasColrV1(2) || !tfCyc.hasColrV1(3) {
+		t.Fatal("expected hasColrV1 true for cyclic glyphs 1, 2, 3")
+	}
+	auditFinishes(t, "evalColrV1 PaintColrGlyph cycle", func() {
+		if got := tfCyc.evalColrV1(1, [3]float64{0, 0, 0}, 1); len(got) != 0 {
+			t.Errorf("PaintColrGlyph cycle returned %d commands, want 0", len(got))
+		}
+	})
+	auditFinishes(t, "evalColrV1 PaintGlyph+PaintTranslate self-cycle", func() {
+		if got := tfCyc.evalColrV1(3, [3]float64{0, 0, 0}, 1); len(got) != 0 {
+			t.Errorf("PaintGlyph self-cycle returned %d commands, want 0", len(got))
+		}
+	})
+	cycGlyphs := map[uint16]bool{1: true, 3: true}
+	auditFinishes(t, "addColorGlyphComponents on COLR v1 cycles", func() {
+		tfCyc.addColorGlyphComponents(cycGlyphs)
+	})
+	if !cycGlyphs[4] {
+		t.Fatalf("addColorGlyphComponents missed gid 4 inside cyclic PaintGlyph: %v", cycGlyphs)
+	}
 }
 
 // TestAuditDoSSelfReferencingPatternFillAndStroke verifies that a self-referencing

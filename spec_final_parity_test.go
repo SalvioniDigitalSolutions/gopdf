@@ -1305,8 +1305,14 @@ func TestFinalParityISOTS32003AESGCM(t *testing.T) {
 	if !bytes.HasPrefix(pdfBytes, []byte("%PDF-2.0")) {
 		t.Errorf("AES256GCM header = %q, want %%PDF-2.0", string(pdfBytes[:8]))
 	}
-	if !bytes.Contains(pdfBytes, []byte("/AESGCM")) {
-		t.Error("AES256GCM output missing /CFM /AESGCM")
+	if !bytes.Contains(pdfBytes, []byte("/V 6")) {
+		t.Error("AES256GCM output missing normative /V 6")
+	}
+	if !bytes.Contains(pdfBytes, []byte("/R 7")) {
+		t.Error("AES256GCM output missing normative /R 7")
+	}
+	if !bytes.Contains(pdfBytes, []byte("/AESV4")) {
+		t.Error("AES256GCM output missing normative /CFM /AESV4")
 	}
 
 	r, err := NewReaderPassword(pdfBytes, "gcm-user")

@@ -33,13 +33,15 @@ func (r *Reader) ExportFDF(w io.Writer, sourceFile string) error {
 		writePDFString(&buf, sourceFile)
 	}
 	buf.WriteString(" /Fields [")
-	for i, f := range fields {
+	written := 0
+	for _, f := range fields {
 		if f.Type == FieldButton || f.Type == FieldSignature {
 			continue
 		}
-		if i > 0 {
+		if written > 0 {
 			buf.WriteByte(' ')
 		}
+		written++
 		buf.WriteString("<< /T ")
 		writePDFString(&buf, f.Name)
 		buf.WriteString(" /V ")
@@ -49,6 +51,20 @@ func (r *Reader) ExportFDF(w io.Writer, sourceFile string) error {
 			} else {
 				writeName(&buf, Name(f.Value))
 			}
+		} else if f.Type == FieldChoice && f.MultiSelect && strings.Contains(f.Value, "\n") {
+			buf.WriteByte('[')
+			first := true
+			for _, part := range strings.Split(f.Value, "\n") {
+				if part == "" {
+					continue
+				}
+				if !first {
+					buf.WriteByte(' ')
+				}
+				writePDFString(&buf, part)
+				first = false
+			}
+			buf.WriteByte(']')
 		} else {
 			writePDFString(&buf, f.Value)
 		}
@@ -92,7 +108,14 @@ func ParseFDF(data []byte) (*FormData, error) {
 	p := &parser{data: data}
 	for {
 		tok, err := p.next()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
+			if p.pos < len(data) {
+				p.pos++
+				continue
+			}
 			break
 		}
 		if kw, ok := tok.(opKeyword); ok && kw == "trailer" {
@@ -111,6 +134,55 @@ func ParseFDF(data []byte) (*FormData, error) {
 				if _, isInt := gen.(int64); isInt {
 					if op, isKw := kw.(opKeyword); isKw && op == "obj" {
 						if v, err := p.next(); err == nil {
+							if dict, isDict := v.(Dict); isDict {
+								p.skipWS()
+								if bytes.HasPrefix(data[p.pos:], []byte("stream")) &&
+									(p.pos+len("stream") >= len(data) ||
+										data[p.pos+len("stream")] == '\r' ||
+										data[p.pos+len("stream")] == '\n') {
+									p.pos += len("stream")
+									if p.pos < len(data) && data[p.pos] == '\r' {
+										p.pos++
+									}
+									if p.pos < len(data) && data[p.pos] == '\n' {
+										p.pos++
+									}
+									start := p.pos
+									length, hasLen := toInt(dict["Length"])
+									if !hasLen {
+										if ref, isRef := dict["Length"].(Ref); isRef {
+											length, hasLen = toInt(objs[ref.Num])
+										}
+									}
+									end := start + length
+									if !hasLen || length < 0 || end > len(data) || !followedByEndstream(data, end) {
+										idx := bytes.Index(data[start:], []byte("endstream"))
+										if idx < 0 {
+											objs[int(num)] = &rawStream{dict: dict, data: data[start:]}
+											p.pos = len(data)
+											continue
+										}
+										end = start + idx
+										streamEnd := end
+										for streamEnd > start && (data[streamEnd-1] == '\n' || data[streamEnd-1] == '\r') {
+											streamEnd--
+										}
+										objs[int(num)] = &rawStream{dict: dict, data: data[start:streamEnd]}
+										p.pos = end + len("endstream")
+										continue
+									}
+									objs[int(num)] = &rawStream{dict: dict, data: data[start:end]}
+									pos := end
+									for pos < len(data) && isWS(data[pos]) {
+										pos++
+									}
+									if bytes.HasPrefix(data[pos:], []byte("endstream")) {
+										pos += len("endstream")
+									}
+									p.pos = pos
+									continue
+								}
+							}
 							objs[int(num)] = v
 						}
 						continue
@@ -164,16 +236,36 @@ func ParseFDF(data []byte) (*FormData, error) {
 		}
 	}
 
+	const maxFDFFieldNodes = 16384
+	seenArr := make(map[int]bool)
+	seenField := make(map[int]bool)
+	visitedNodes := 0
 	var walkFields func(v any, prefix string, depth int)
 	walkFields = func(v any, prefix string, depth int) {
-		if depth > 16 {
+		if depth > 16 || visitedNodes >= maxFDFFieldNodes {
 			return
+		}
+		if ref, isRef := v.(Ref); isRef {
+			if seenArr[ref.Num] {
+				return
+			}
+			seenArr[ref.Num] = true
 		}
 		arr, ok := resolve(v, 0).(Array)
 		if !ok {
 			return
 		}
 		for _, item := range arr {
+			if visitedNodes >= maxFDFFieldNodes {
+				return
+			}
+			visitedNodes++
+			if ref, isRef := item.(Ref); isRef {
+				if seenField[ref.Num] {
+					continue
+				}
+				seenField[ref.Num] = true
+			}
 			d, ok := resolve(item, 0).(Dict)
 			if !ok {
 				continue
@@ -197,6 +289,21 @@ func ParseFDF(data []byte) (*FormData, error) {
 					} else {
 						fd.Fields[name] = string(vt)
 					}
+				case Array:
+					var parts []string
+					for _, elem := range vt {
+						switch et := resolve(elem, 0).(type) {
+						case String:
+							parts = append(parts, decodeTextString(et))
+						case Name:
+							parts = append(parts, string(et))
+						}
+					}
+					fd.Fields[name] = strings.Join(parts, "\n")
+				case *rawStream:
+					if raw, err := decodeFDFStream(vt, resolve); err == nil {
+						fd.Fields[name] = decodeTextString(String(raw))
+					}
 				}
 			}
 			if kids, hasK := d["Kids"]; hasK {
@@ -206,6 +313,46 @@ func ParseFDF(data []byte) (*FormData, error) {
 	}
 	walkFields(fdf["Fields"], "", 0)
 	return fd, nil
+}
+
+func decodeFDFStream(stm *rawStream, resolve func(any, int) any) ([]byte, error) {
+	var filters []Name
+	switch f := resolve(stm.dict["Filter"], 0).(type) {
+	case nil:
+		return stm.data, nil
+	case Name:
+		filters = []Name{f}
+	case Array:
+		for _, e := range f {
+			if n, ok := resolve(e, 0).(Name); ok {
+				filters = append(filters, n)
+			}
+		}
+	default:
+		return nil, errSyntax
+	}
+	data := stm.data
+	var err error
+	for _, f := range filters {
+		switch f {
+		case "FlateDecode", "Fl":
+			data, err = flateDecode(data)
+		case "ASCIIHexDecode", "AHx":
+			data, err = asciiHexDecode(data)
+		case "ASCII85Decode", "A85":
+			data, err = ascii85Decode(data)
+		case "RunLengthDecode", "RL":
+			data, err = runLengthDecode(data)
+		case "LZWDecode", "LZW":
+			data, err = lzwDecode(data, 1)
+		default:
+			return nil, fmt.Errorf("gopdf: unsupported FDF stream filter /%s", f)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return data, nil
 }
 
 // ImportFDF parses an FDF payload and applies its field values incrementally
@@ -257,6 +404,16 @@ func (r *Reader) ExportXFDF(w io.Writer, sourceFile string) error {
 		if f.Type == FieldButton || f.Type == FieldSignature {
 			continue
 		}
+		if f.Type == FieldChoice && f.MultiSelect && strings.Contains(f.Value, "\n") {
+			var vals []string
+			for _, part := range strings.Split(f.Value, "\n") {
+				if part != "" {
+					vals = append(vals, part)
+				}
+			}
+			list = append(list, xfdfField{Name: f.Name, Values: vals})
+			continue
+		}
 		val := f.Value
 		if (f.Type == FieldCheckbox || f.Type == FieldRadio) && val == "" {
 			val = "Off"
@@ -283,41 +440,120 @@ func (r *Reader) ExportXFDF(w io.Writer, sourceFile string) error {
 // source file reference and field values (joining nested <field> elements
 // with ".").
 func ParseXFDF(data []byte) (*FormData, error) {
-	var parsed struct {
-		XMLName xml.Name    `xml:"xfdf"`
-		File    *xfdfFile   `xml:"f"`
-		Fields  *xfdfFields `xml:"fields"`
+	const (
+		maxXFDFDepth    = 64
+		maxXFDFFields   = 16384
+		maxXMLElemDepth = 256
+	)
+	type xfdfFrame struct {
+		name   string
+		depth  int
+		values []string
 	}
-	if err := xml.Unmarshal(data, &parsed); err != nil {
-		return nil, fmt.Errorf("gopdf: invalid XFDF: %w", err)
-	}
+	dec := xml.NewDecoder(bytes.NewReader(data))
 	fd := &FormData{Fields: make(map[string]string)}
-	if parsed.File != nil {
-		fd.File = parsed.File.Href
-	}
-	var walk func(list []xfdfField, prefix string)
-	walk = func(list []xfdfField, prefix string) {
-		for _, f := range list {
-			name := f.Name
-			if prefix != "" && name != "" {
-				name = prefix + "." + name
-			} else if name == "" {
-				name = prefix
+
+	seenRoot := false
+	elemDepth := 0
+	inFields := false
+	inValue := false
+	valueDepth := 0
+	fieldCount := 0
+	var valBuf strings.Builder
+	var stack []xfdfFrame
+
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("gopdf: invalid XFDF: %w", err)
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			elemDepth++
+			if elemDepth > maxXMLElemDepth {
+				return nil, errors.New("gopdf: XFDF nesting exceeds maximum depth")
 			}
-			if len(f.Values) > 0 && name != "" {
-				v := strings.Join(f.Values, "\n")
-				if v == "Off" {
-					v = ""
+			if !seenRoot {
+				if t.Name.Local != "xfdf" {
+					return nil, fmt.Errorf("gopdf: invalid XFDF: expected <xfdf> root element, got <%s>", t.Name.Local)
 				}
-				fd.Fields[name] = v
+				seenRoot = true
+				continue
 			}
-			if len(f.Fields) > 0 {
-				walk(f.Fields, name)
+			if elemDepth == 2 {
+				switch t.Name.Local {
+				case "f":
+					for _, a := range t.Attr {
+						if a.Name.Local == "href" {
+							fd.File = a.Value
+						}
+					}
+				case "fields":
+					inFields = true
+				}
+				continue
 			}
+			if !inFields {
+				continue
+			}
+			switch t.Name.Local {
+			case "field":
+				if len(stack) >= maxXFDFDepth {
+					return nil, errors.New("gopdf: XFDF field nesting exceeds maximum depth")
+				}
+				fieldCount++
+				if fieldCount > maxXFDFFields {
+					return nil, errors.New("gopdf: XFDF exceeds maximum field count")
+				}
+				part := ""
+				for _, a := range t.Attr {
+					if a.Name.Local == "name" {
+						part = a.Value
+						break
+					}
+				}
+				qname := part
+				if len(stack) > 0 {
+					parent := stack[len(stack)-1].name
+					if parent != "" && part != "" {
+						qname = parent + "." + part
+					} else if part == "" {
+						qname = parent
+					}
+				}
+				stack = append(stack, xfdfFrame{name: qname, depth: elemDepth})
+			case "value":
+				if len(stack) > 0 && !inValue {
+					inValue = true
+					valueDepth = elemDepth
+					valBuf.Reset()
+				}
+			}
+		case xml.CharData:
+			if inValue {
+				valBuf.Write(t)
+			}
+		case xml.EndElement:
+			if inValue && elemDepth == valueDepth {
+				stack[len(stack)-1].values = append(stack[len(stack)-1].values, valBuf.String())
+				inValue = false
+			} else if inFields && len(stack) > 0 && t.Name.Local == "field" && elemDepth == stack[len(stack)-1].depth {
+				top := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if len(top.values) > 0 && top.name != "" {
+					fd.Fields[top.name] = strings.Join(top.values, "\n")
+				}
+			} else if inFields && elemDepth == 2 && t.Name.Local == "fields" {
+				inFields = false
+			}
+			elemDepth--
 		}
 	}
-	if parsed.Fields != nil {
-		walk(parsed.Fields.Field, "")
+	if !seenRoot {
+		return nil, errors.New("gopdf: invalid XFDF: missing <xfdf> root element")
 	}
 	return fd, nil
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf16"
 )
 
 // Color is an opaque RGB color.
@@ -120,6 +121,10 @@ type Page struct {
 	// Authored transparency groups (BeginGroup / EndGroup).
 	groupStack []pendingGroup
 
+	// Per-rune glyph mappings recorded for custom CMap fonts so multiple
+	// distinct runes sharing the same GID (and non-BMP runes) are preserved.
+	fontRunes map[int]map[rune]uint16
+
 	// Known graphics state, used to skip operators that would not change
 	// anything. Snapshotted by Push and restored by Pop, mirroring the
 	// PDF q/Q semantics.
@@ -228,6 +233,18 @@ func (p *Page) Text(x, y float64, s string) {
 		p.resName("F", p.fontIdx+1), fl(p.fontSize), fl(x), fl(p.flip(y)), p.showText(s))
 }
 
+func (p *Page) recordFontRune(fontIdx int, r rune, gid uint16) {
+	if p.fontRunes == nil {
+		p.fontRunes = make(map[int]map[rune]uint16)
+	}
+	m := p.fontRunes[fontIdx]
+	if m == nil {
+		m = make(map[rune]uint16)
+		p.fontRunes[fontIdx] = m
+	}
+	m[r] = gid
+}
+
 // showText renders s as a text-showing operation in the current font's
 // encoding: a WinAnsi literal string for standard fonts, or an Identity-H
 // TJ array of glyph IDs with kerning adjustments for embedded fonts
@@ -241,8 +258,7 @@ func (p *Page) showText(s string) string {
 	}
 	t := p.font.ttf
 	usage := p.doc.glyphUsage(p.fontIdx)
-	useUTF16Codes := p.font.customCMap != "" || (p.font.predefCMap != "" &&
-		p.font.predefCMap != "Identity-H" && p.font.predefCMap != "Identity-V")
+	useUTF16Codes := p.font.customCMap != ""
 	var b strings.Builder
 	b.WriteString("[<")
 	prev, first := uint16(0), true
@@ -255,11 +271,14 @@ func (p *Page) showText(s string) string {
 			}
 		}
 		if useUTF16Codes {
-			fmt.Fprintf(&b, "%04X", uint16(r))
+			for _, u := range utf16.Encode([]rune{r}) {
+				fmt.Fprintf(&b, "%04X", u)
+			}
+			p.recordFontRune(p.fontIdx, r, gid)
 		} else {
 			fmt.Fprintf(&b, "%04X", gid)
 		}
-		if _, ok := usage[gid]; !ok {
+		if existing, ok := usage[gid]; !ok || existing == 0 {
 			usage[gid] = r
 		}
 		prev, first = gid, false

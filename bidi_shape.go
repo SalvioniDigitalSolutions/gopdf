@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -91,45 +92,150 @@ func (p *Page) showShapedTTFText(visual string) string {
 	gposAdj := t.applyGPOS(gids)
 
 	usage := p.doc.glyphUsage(p.fontIdx)
+	if len(gids) == 0 {
+		return "[<>] TJ"
+	}
+
 	var b strings.Builder
-	b.WriteString("[<")
-	prev, first := uint16(0), true
-	lastBase := uint16(0)
-	for i, gid := range gids {
-		if !first {
-			if k := t.toEm(t.kerning(prev, gid)); k != 0 {
-				fmt.Fprintf(&b, "> %d <", -k)
-			} else if dx, dy, ok := t.markOffset(lastBase, gid); ok && (dx != 0 || dy != 0) {
-				// GPOS MarkToBase horizontal attachment via TJ kerning adjustment.
-				baseAdv := 0
-				if int(lastBase) < len(t.advances) {
-					baseAdv = int(t.advances[lastBase])
-				}
-				if emDx := t.toEm(int(dx) - baseAdv); emDx != 0 {
-					fmt.Fprintf(&b, "> %d <", -emDx)
-				}
-			} else if dx, dy, ok := t.markMarkOffset(prev, gid); ok && (dx != 0 || dy != 0) {
-				if emDx := t.toEm(int(dx)); emDx != 0 {
-					fmt.Fprintf(&b, "> %d <", -emDx)
-				}
-			} else if i-1 < len(gposAdj) && gposAdj[i-1].xAdv != 0 {
-				if emDx := t.toEm(int(gposAdj[i-1].xAdv)); emDx != 0 {
-					fmt.Fprintf(&b, "> %d <", -emDx)
-				}
+	inArray, inHex, arrayHasItem := false, false, false
+	openArray := func() {
+		if !inArray {
+			if b.Len() > 0 {
+				b.WriteByte(' ')
 			}
+			b.WriteByte('[')
+			inArray = true
+			arrayHasItem = false
+		}
+	}
+	closeHex := func() {
+		if inHex {
+			b.WriteByte('>')
+			inHex = false
+		}
+	}
+	closeArray := func() {
+		closeHex()
+		if inArray {
+			b.WriteString("] TJ")
+			inArray = false
+			arrayHasItem = false
+		}
+	}
+	curRiseEm := 0
+	emitRise := func(riseEm int) {
+		if riseEm == curRiseEm {
+			return
+		}
+		closeArray()
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "%s Ts", fl(float64(riseEm)/1000.0*p.fontSize))
+		curRiseEm = riseEm
+	}
+	emitShift := func(shift int) {
+		if shift == 0 {
+			return
+		}
+		openArray()
+		closeHex()
+		if arrayHasItem {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "%d", -shift)
+		arrayHasItem = true
+	}
+	emitGID := func(gid uint16) {
+		openArray()
+		if !inHex {
+			if arrayHasItem {
+				b.WriteByte(' ')
+			}
+			b.WriteByte('<')
+			inHex = true
+			arrayHasItem = true
 		}
 		fmt.Fprintf(&b, "%04X", gid)
-		if _, ok := usage[gid]; !ok && len(runeGroups[i]) > 0 {
-			usage[gid] = runeGroups[i][0]
-		}
-		if t.layout == nil || t.layout.markToBase == nil {
-			lastBase = gid
-		} else if _, isMark := t.layout.markToBase[gid]; !isMark {
-			lastBase = gid
-		}
-		prev, first = gid, false
 	}
-	b.WriteString(">] TJ")
+
+	curPenX := 0
+	logicalX := 0
+	prev := uint16(0)
+	hasBase := false
+	lastBaseGID := uint16(0)
+	lastBaseX, lastBaseY := 0, 0
+	hasPrevMark := false
+	lastMarkGID := uint16(0)
+	lastMarkX, lastMarkY := 0, 0
+
+	for i, gid := range gids {
+		if i > 0 && !t.hasActiveGPOSPair(prev, gid) {
+			logicalX += t.toEm(t.kerning(prev, gid))
+		}
+		var adj gposVal
+		if i < len(gposAdj) {
+			adj = gposAdj[i]
+		}
+		var drawX, drawY int
+		if hasPrevMark {
+			if dx, dy, ok := t.markMarkOffset(lastMarkGID, gid); ok {
+				drawX = lastMarkX + t.toEm(int(dx)) + t.toEm(int(adj.xPlace))
+				drawY = lastMarkY + t.toEm(int(dy)) + t.toEm(int(adj.yPlace))
+				lastMarkGID, lastMarkX, lastMarkY = gid, drawX, drawY
+				goto emitGlyph
+			}
+		}
+		if hasBase {
+			if dx, dy, ok := t.markOffset(lastBaseGID, gid); ok {
+				drawX = lastBaseX + t.toEm(int(dx)) + t.toEm(int(adj.xPlace))
+				drawY = lastBaseY + t.toEm(int(dy)) + t.toEm(int(adj.yPlace))
+				lastMarkGID, lastMarkX, lastMarkY, hasPrevMark = gid, drawX, drawY, true
+				goto emitGlyph
+			}
+			if adj.fromMarkLig {
+				drawX = lastBaseX + t.toEm(int(adj.xPlace))
+				drawY = lastBaseY + t.toEm(int(adj.yPlace))
+				lastMarkGID, lastMarkX, lastMarkY, hasPrevMark = gid, drawX, drawY, true
+				goto emitGlyph
+			}
+		}
+		drawX = logicalX + t.toEm(int(adj.xPlace))
+		drawY = t.toEm(int(adj.yPlace))
+		if t.isMarkGlyph(gid) {
+			lastMarkGID, lastMarkX, lastMarkY, hasPrevMark = gid, drawX, drawY, true
+		} else {
+			lastBaseGID, lastBaseX, lastBaseY, hasBase, hasPrevMark = gid, drawX, drawY, true, false
+		}
+
+	emitGlyph:
+		emitRise(drawY)
+		if shift := drawX - curPenX; shift != 0 {
+			emitShift(shift)
+			curPenX = drawX
+		}
+		emitGID(gid)
+
+		adv := 0
+		if int(gid) < len(t.advances) {
+			adv = t.toEm(int(t.advances[gid]))
+		}
+		curPenX += adv
+		logicalX += adv + t.toEm(int(adj.xAdv))
+
+		if len(runeGroups[i]) > 0 {
+			if existing, ok := usage[gid]; !ok || existing == 0 {
+				usage[gid] = runeGroups[i][0]
+			}
+		} else if _, ok := usage[gid]; !ok {
+			usage[gid] = 0
+		}
+		prev = gid
+	}
+	closeArray()
+	if curRiseEm != 0 {
+		b.WriteString(" 0 Ts")
+	}
 	return b.String()
 }
 
@@ -460,7 +566,7 @@ func classifyBidi(r rune) bidiClass {
 	case r == 0x200F, r == 0x061C: // RLM, ALM
 		return bcR
 	case r == 0x202A || r == 0x202B || r == 0x202C || r == 0x202D || r == 0x202E ||
-		r == 0x2066 || r == 0x2067 || r == 0x2068 || r == 0x2069:
+		r == 0x2066 || r == 0x2067 || r == 0x2068 || r == 0x2069 || r == 0xFEFF:
 		return bcBN
 	// Hebrew (0590-05FF, FB1D-FB4F)
 	case (r >= 0x0590 && r <= 0x05FF) || (r >= 0xFB1D && r <= 0xFB4F):
@@ -468,12 +574,18 @@ func classifyBidi(r rune) bidiClass {
 			return bcNSM
 		}
 		return bcR
-	// Arabic, Syriac, Thaana, NKo, Arabic Presentation Forms A/B
+	// Arabic, Syriac, Thaana, NKo, Arabic Presentation Forms A/B (excluding U+FEFF BOM)
 	case (r >= 0x0600 && r <= 0x06FF) || (r >= 0x0750 && r <= 0x077F) ||
 		(r >= 0x08A0 && r <= 0x08FF) || (r >= 0xFB50 && r <= 0xFDFF) ||
-		(r >= 0xFE70 && r <= 0xFEFF):
-		if r >= 0x0660 && r <= 0x0669 {
-			return bcAN // Arabic-Indic digits
+		(r >= 0xFE70 && r <= 0xFEFC):
+		if (r >= 0x0660 && r <= 0x0669) || r == 0x066B || r == 0x066C {
+			return bcAN // Arabic-Indic digits and Arabic decimal/thousands separators
+		}
+		if r == 0x066A {
+			return bcET // Arabic percent sign
+		}
+		if r == 0x060C {
+			return bcCS // Arabic comma
 		}
 		if r >= 0x06F0 && r <= 0x06F9 {
 			return bcEN // Extended Arabic-Indic digits
@@ -509,18 +621,115 @@ var bidiMirrors = map[rune]rune{
 	'«': '»', '»': '«',
 	'‹': '›', '›': '‹',
 	'⟨': '⟩', '⟩': '⟨',
+	'⟪': '⟫', '⟫': '⟪',
+	'（': '）', '）': '（',
+	'［': '］', '］': '［',
+	'｛': '｝', '｝': '｛',
+}
+
+// bidiPairedOpen maps opening Bidi_Paired_Bracket characters (UAX #9 BD16)
+// to their matching closing bracket.
+var bidiPairedOpen = map[rune]rune{
+	'(': ')', '[': ']', '{': '}',
+	'⟨': '⟩', '⟪': '⟫',
+	'「': '」', '『': '』',
+	'（': '）', '［': '］', '｛': '｝',
+}
+
+var bidiPairedClose = map[rune]bool{
+	')': true, ']': true, '}': true,
+	'⟩': true, '⟫': true,
+	'」': true, '』': true,
+	'）': true, '］': true, '｝': true,
+}
+
+const bidiMaxDepth = 125
+
+func bidiFirstStrongLevel(runes []rune, classes []bidiClass, start int, stopAtPDI bool) int {
+	isoDepth := 0
+	for j := start; j < len(runes); j++ {
+		switch runes[j] {
+		case 0x2066, 0x2067, 0x2068: // LRI, RLI, FSI
+			isoDepth++
+			continue
+		case 0x2069: // PDI
+			if isoDepth == 0 {
+				if stopAtPDI {
+					return 0
+				}
+				continue
+			}
+			isoDepth--
+			continue
+		}
+		if isoDepth > 0 {
+			continue
+		}
+		switch classes[j] {
+		case bcL:
+			return 0
+		case bcR, bcAL:
+			return 1
+		}
+	}
+	return 0
 }
 
 func reorderBiDi(s string, dir Direction) string {
+	if s == "" {
+		return s
+	}
+	// UAX #9 P1: Split input on paragraph separators (\r\n, \n, \r, U+0085, U+2029)
+	// and apply BiDi independently to each paragraph.
+	var out strings.Builder
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		sepLen := 0
+		if b == '\n' {
+			sepLen = 1
+		} else if b == '\r' {
+			if i+1 < len(s) && s[i+1] == '\n' {
+				sepLen = 2
+			} else {
+				sepLen = 1
+			}
+		} else if b == 0xC2 && i+1 < len(s) && s[i+1] == 0x85 { // U+0085 NEL
+			sepLen = 2
+		} else if b == 0xE2 && i+2 < len(s) && s[i+1] == 0x80 && s[i+2] == 0xA9 { // U+2029 PS
+			sepLen = 3
+		}
+		if sepLen > 0 {
+			if out.Len() == 0 {
+				out.Grow(len(s))
+			}
+			out.WriteString(reorderBiDiParagraph(s[start:i], dir))
+			out.WriteString(s[i : i+sepLen])
+			i += sepLen
+			start = i
+			continue
+		}
+		i++
+	}
+	if start == 0 {
+		return reorderBiDiParagraph(s, dir)
+	}
+	out.WriteString(reorderBiDiParagraph(s[start:], dir))
+	return out.String()
+}
+
+func reorderBiDiParagraph(s string, dir Direction) string {
 	runes := []rune(s)
 	n := len(runes)
 	if n == 0 {
 		return s
 	}
+	origClasses := make([]bidiClass, n)
 	classes := make([]bidiClass, n)
 	hasRTL := dir == DirRTL
 	for i, r := range runes {
 		c := classifyBidi(r)
+		origClasses[i] = c
 		classes[i] = c
 		if c == bcR || c == bcAL || c == bcBN {
 			hasRTL = true
@@ -538,72 +747,143 @@ func reorderBiDi(s string, dir Direction) string {
 	case DirLTR:
 		baseLevel = 0
 	default:
-		for _, c := range classes {
-			if c == bcL {
-				baseLevel = 0
-				break
-			}
-			if c == bcR || c == bcAL {
-				baseLevel = 1
-				break
-			}
-		}
+		baseLevel = bidiFirstStrongLevel(runes, classes, 0, false)
 	}
 
-	// Resolve explicit overrides/isolates and record per-rune levels.
+	// X1-X8: Resolve explicit embeddings, overrides, and isolates with UAX #9
+	// max_depth = 125 and separate embedding/isolate overflow counters.
+	type stackEntry struct {
+		level    int
+		override bidiClass
+		isolate  bool
+	}
 	levels := make([]int, n)
-	curLevel := baseLevel
-	var levelStack []int
-	override := bidiClass(255) // none
-	var overrideStack []bidiClass
+	stack := []stackEntry{{level: baseLevel, override: 255, isolate: false}}
+	overflowIsolateCount := 0
+	overflowEmbeddingCount := 0
+	validIsolateCount := 0
+
 	for i, r := range runes {
+		top := stack[len(stack)-1]
 		switch r {
-		case 0x202A, 0x2066: // LRE, LRI
-			levelStack = append(levelStack, curLevel)
-			overrideStack = append(overrideStack, override)
-			curLevel = (curLevel + 2) &^ 1
-			override = 255
-		case 0x202B, 0x2067: // RLE, RLI
-			levelStack = append(levelStack, curLevel)
-			overrideStack = append(overrideStack, override)
-			curLevel = (curLevel + 1) | 1
-			override = 255
-		case 0x202D: // LRO
-			levelStack = append(levelStack, curLevel)
-			overrideStack = append(overrideStack, override)
-			curLevel = (curLevel + 2) &^ 1
-			override = bcL
-		case 0x202E: // RLO
-			levelStack = append(levelStack, curLevel)
-			overrideStack = append(overrideStack, override)
-			curLevel = (curLevel + 1) | 1
-			override = bcR
-		case 0x202C, 0x2069: // PDF, PDI
-			if len(levelStack) > 0 {
-				curLevel = levelStack[len(levelStack)-1]
-				levelStack = levelStack[:len(levelStack)-1]
-				override = overrideStack[len(overrideStack)-1]
-				overrideStack = overrideStack[:len(overrideStack)-1]
+		case 0x202A: // LRE (X3)
+			levels[i] = top.level
+			nextEven := (top.level + 2) &^ 1
+			if nextEven <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				stack = append(stack, stackEntry{level: nextEven, override: 255})
+			} else if overflowIsolateCount == 0 {
+				overflowEmbeddingCount++
+			}
+		case 0x202B: // RLE (X2)
+			levels[i] = top.level
+			nextOdd := (top.level + 1) | 1
+			if nextOdd <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				stack = append(stack, stackEntry{level: nextOdd, override: 255})
+			} else if overflowIsolateCount == 0 {
+				overflowEmbeddingCount++
+			}
+		case 0x202D: // LRO (X5)
+			levels[i] = top.level
+			nextEven := (top.level + 2) &^ 1
+			if nextEven <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				stack = append(stack, stackEntry{level: nextEven, override: bcL})
+			} else if overflowIsolateCount == 0 {
+				overflowEmbeddingCount++
+			}
+		case 0x202E: // RLO (X4)
+			levels[i] = top.level
+			nextOdd := (top.level + 1) | 1
+			if nextOdd <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				stack = append(stack, stackEntry{level: nextOdd, override: bcR})
+			} else if overflowIsolateCount == 0 {
+				overflowEmbeddingCount++
+			}
+		case 0x2066: // LRI (X5b)
+			levels[i] = top.level
+			nextEven := (top.level + 2) &^ 1
+			if nextEven <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				validIsolateCount++
+				stack = append(stack, stackEntry{level: nextEven, override: 255, isolate: true})
+			} else {
+				overflowIsolateCount++
+			}
+		case 0x2067: // RLI (X5a)
+			levels[i] = top.level
+			nextOdd := (top.level + 1) | 1
+			if nextOdd <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				validIsolateCount++
+				stack = append(stack, stackEntry{level: nextOdd, override: 255, isolate: true})
+			} else {
+				overflowIsolateCount++
+			}
+		case 0x2068: // FSI (X5c)
+			levels[i] = top.level
+			var nextLv int
+			if bidiFirstStrongLevel(runes, origClasses, i+1, true) == 1 {
+				nextLv = (top.level + 1) | 1
+			} else {
+				nextLv = (top.level + 2) &^ 1
+			}
+			if nextLv <= bidiMaxDepth && overflowIsolateCount == 0 && overflowEmbeddingCount == 0 {
+				validIsolateCount++
+				stack = append(stack, stackEntry{level: nextLv, override: 255, isolate: true})
+			} else {
+				overflowIsolateCount++
+			}
+		case 0x2069: // PDI (X6a)
+			if overflowIsolateCount > 0 {
+				overflowIsolateCount--
+			} else if validIsolateCount > 0 {
+				overflowEmbeddingCount = 0
+				for len(stack) > 1 && !stack[len(stack)-1].isolate {
+					stack = stack[:len(stack)-1]
+				}
+				if len(stack) > 1 {
+					stack = stack[:len(stack)-1]
+				}
+				validIsolateCount--
+			}
+			levels[i] = stack[len(stack)-1].level
+		case 0x202C: // PDF (X7)
+			levels[i] = top.level
+			if overflowIsolateCount == 0 {
+				if overflowEmbeddingCount > 0 {
+					overflowEmbeddingCount--
+				} else if len(stack) > 1 && !stack[len(stack)-1].isolate {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		default: // X6
+			levels[i] = top.level
+			if top.override != 255 && classes[i] != bcBN {
+				classes[i] = top.override
 			}
 		}
-		levels[i] = curLevel
-		if override != 255 && classes[i] != bcBN {
-			classes[i] = override
+	}
+
+	dirOfLevel := func(lv int) bidiClass {
+		if lv%2 == 1 {
+			return bcR
 		}
+		return bcL
 	}
+	sor := dirOfLevel(baseLevel)
 
-	sor := bcL
-	if baseLevel%2 == 1 {
-		sor = bcR
-	}
-
-	// W1: NSM takes previous type (or sor).
+	// W1: NSM takes previous non-BN type (or ON after isolate controls, or sor).
 	for i := 0; i < n; i++ {
 		if classes[i] == bcNSM {
-			if i == 0 {
-				classes[i] = sor
+			prevIdx := i - 1
+			for prevIdx >= 0 && classes[prevIdx] == bcBN &&
+				runes[prevIdx] != 0x2066 && runes[prevIdx] != 0x2067 &&
+				runes[prevIdx] != 0x2068 && runes[prevIdx] != 0x2069 {
+				prevIdx--
+			}
+			if prevIdx < 0 {
+				classes[i] = dirOfLevel(levels[i])
+			} else if rPrev := runes[prevIdx]; rPrev == 0x2066 || rPrev == 0x2067 || rPrev == 0x2068 || rPrev == 0x2069 {
+				classes[i] = bcON
 			} else {
-				classes[i] = classes[i-1]
+				classes[i] = classes[prevIdx]
 			}
 		}
 	}
@@ -627,20 +907,49 @@ func reorderBiDi(s string, dir Direction) string {
 	}
 	// W4: Single ES between EN->EN; single CS between EN->EN or AN->AN.
 	for i := 1; i+1 < n; i++ {
-		if classes[i] == bcES && classes[i-1] == bcEN && classes[i+1] == bcEN {
+		if classes[i] != bcES && classes[i] != bcCS {
+			continue
+		}
+		p := i - 1
+		for p >= 0 && classes[p] == bcBN {
+			p--
+		}
+		q := i + 1
+		for q < n && classes[q] == bcBN {
+			q++
+		}
+		if p < 0 || q >= n {
+			continue
+		}
+		if classes[i] == bcES && classes[p] == bcEN && classes[q] == bcEN {
 			classes[i] = bcEN
-		} else if classes[i] == bcCS && classes[i-1] == classes[i+1] && (classes[i-1] == bcEN || classes[i-1] == bcAN) {
-			classes[i] = classes[i-1]
+		} else if classes[i] == bcCS && classes[p] == classes[q] && (classes[p] == bcEN || classes[p] == bcAN) {
+			classes[i] = classes[p]
 		}
 	}
-	// W5: ET adjacent to EN -> EN.
-	for i := 0; i < n; i++ {
-		if classes[i] == bcET {
-			adjEN := (i > 0 && classes[i-1] == bcEN) || (i+1 < n && classes[i+1] == bcEN)
-			if adjEN {
-				classes[i] = bcEN
+	// W5: Contiguous ET runs adjacent to EN on either side -> EN.
+	for i := 0; i < n; {
+		if classes[i] != bcET {
+			i++
+			continue
+		}
+		j := i
+		for j < n && (classes[j] == bcET || classes[j] == bcBN) {
+			j++
+		}
+		p := i - 1
+		for p >= 0 && classes[p] == bcBN {
+			p--
+		}
+		adjEN := (p >= 0 && classes[p] == bcEN) || (j < n && classes[j] == bcEN)
+		if adjEN {
+			for k := i; k < j; k++ {
+				if classes[k] == bcET {
+					classes[k] = bcEN
+				}
 			}
 		}
+		i = j
 	}
 	// W6: Remaining ES/ET/CS -> ON.
 	for i := 0; i < n; i++ {
@@ -658,34 +967,157 @@ func reorderBiDi(s string, dir Direction) string {
 		}
 	}
 
-	// N1-N2: Resolve neutrals (WS, ON, BN).
-	isNeutral := func(c bidiClass) bool { return c == bcWS || c == bcON || c == bcBN }
-	strongSide := func(c bidiClass) bidiClass {
-		if c == bcL {
-			return bcL
+	// N0: Paired Bracket Algorithm (UAX #9 BD16 & Rule N0).
+	strongSide := func(c bidiClass) (bidiClass, bool) {
+		switch c {
+		case bcL:
+			return bcL, true
+		case bcR, bcEN, bcAN:
+			return bcR, true
+		default:
+			return 0, false
 		}
-		return bcR // R, EN, AN all act as R for neutral resolution (N1)
 	}
+	{
+		type openBr struct {
+			idx   int
+			close rune
+			level int
+		}
+		type brPair struct {
+			openIdx, closeIdx int
+		}
+		var brStack []openBr
+		var pairs []brPair
+		for i, r := range runes {
+			if classes[i] != bcON {
+				continue
+			}
+			if closeR, isOpen := bidiPairedOpen[r]; isOpen {
+				if len(brStack) >= 63 {
+					break // UAX #9 BD16 stack limit
+				}
+				brStack = append(brStack, openBr{idx: i, close: closeR, level: levels[i]})
+			} else if bidiPairedClose[r] {
+				for sIdx := len(brStack) - 1; sIdx >= 0; sIdx-- {
+					if brStack[sIdx].close == r && brStack[sIdx].level == levels[i] {
+						pairs = append(pairs, brPair{openIdx: brStack[sIdx].idx, closeIdx: i})
+						brStack = brStack[:sIdx]
+						break
+					}
+				}
+			}
+		}
+		sort.Slice(pairs, func(i, j int) bool { return pairs[i].openIdx < pairs[j].openIdx })
+		for _, pair := range pairs {
+			e := dirOfLevel(levels[pair.openIdx])
+			opp := bcL
+			if e == bcL {
+				opp = bcR
+			}
+			foundE, foundOpp := false, false
+			for k := pair.openIdx + 1; k < pair.closeIdx; k++ {
+				if st, ok := strongSide(classes[k]); ok {
+					if st == e {
+						foundE = true
+						break
+					}
+					if st == opp {
+						foundOpp = true
+					}
+				}
+			}
+			var resolved bidiClass
+			hasResolved := false
+			if foundE {
+				resolved = e
+				hasResolved = true
+			} else if foundOpp {
+				// Search backwards for preceding strong type in context (sos = e).
+				ctx := e
+				for k := pair.openIdx - 1; k >= 0; k-- {
+					if levels[k] != levels[pair.openIdx] {
+						prevLv := levels[k]
+						if levels[pair.openIdx] > prevLv {
+							prevLv = levels[pair.openIdx]
+						}
+						ctx = dirOfLevel(prevLv)
+						break
+					}
+					if st, ok := strongSide(classes[k]); ok {
+						ctx = st
+						break
+					}
+				}
+				if ctx == opp {
+					resolved = opp
+				} else {
+					resolved = e
+				}
+				hasResolved = true
+			}
+			if hasResolved {
+				classes[pair.openIdx] = resolved
+				classes[pair.closeIdx] = resolved
+				// Trailing NSMs immediately after resolved brackets take the same type.
+				for _, pos := range []int{pair.openIdx, pair.closeIdx} {
+					for k := pos + 1; k < n && origClasses[k] == bcNSM; k++ {
+						classes[k] = resolved
+					}
+				}
+			}
+		}
+	}
+
+	// N1-N2: Resolve remaining neutrals (WS, ON, BN) within each embedding level.
+	isNeutral := func(c bidiClass) bool { return c == bcWS || c == bcON || c == bcBN }
 	for i := 0; i < n; {
 		if !isNeutral(classes[i]) {
 			i++
 			continue
 		}
+		lv := levels[i]
 		j := i
-		for j < n && isNeutral(classes[j]) {
+		for j < n && isNeutral(classes[j]) && levels[j] == lv {
 			j++
 		}
-		prevS := sor
-		if i > 0 {
-			prevS = strongSide(classes[i-1])
+		var prevS bidiClass
+		if i > 0 && levels[i-1] == lv {
+			if st, ok := strongSide(classes[i-1]); ok {
+				prevS = st
+			} else {
+				prevS = dirOfLevel(lv)
+			}
+		} else {
+			prevLv := baseLevel
+			if i > 0 {
+				prevLv = levels[i-1]
+			}
+			if lv > prevLv {
+				prevLv = lv
+			}
+			prevS = dirOfLevel(prevLv)
 		}
-		nextS := sor
-		if j < n {
-			nextS = strongSide(classes[j])
+		var nextS bidiClass
+		if j < n && levels[j] == lv {
+			if st, ok := strongSide(classes[j]); ok {
+				nextS = st
+			} else {
+				nextS = dirOfLevel(lv)
+			}
+		} else {
+			nextLv := baseLevel
+			if j < n {
+				nextLv = levels[j]
+			}
+			if lv > nextLv {
+				nextLv = lv
+			}
+			nextS = dirOfLevel(nextLv)
 		}
-		fill := sor
+		fill := dirOfLevel(lv) // N2
 		if prevS == nextS {
-			fill = prevS
+			fill = prevS // N1
 		}
 		for k := i; k < j; k++ {
 			classes[k] = fill
@@ -716,12 +1148,14 @@ func reorderBiDi(s string, dir Direction) string {
 
 	// L4: Mirror paired punctuation in odd (RTL) levels, and strip explicit bidi controls.
 	type item struct {
-		r     rune
-		level int
+		r       rune
+		level   int
+		origIdx int
+		isMark  bool
 	}
 	items := make([]item, 0, n)
 	for i, r := range runes {
-		if classifyBidi(r) == bcBN || r == 0x200E || r == 0x200F || r == 0x061C {
+		if origClasses[i] == bcBN || r == 0x200E || r == 0x200F || r == 0x061C {
 			continue
 		}
 		if levels[i]%2 == 1 {
@@ -729,7 +1163,12 @@ func reorderBiDi(s string, dir Direction) string {
 				r = m
 			}
 		}
-		items = append(items, item{r: r, level: levels[i]})
+		items = append(items, item{
+			r:       r,
+			level:   levels[i],
+			origIdx: i,
+			isMark:  origClasses[i] == bcNSM || unicode.Is(unicode.Mn, r),
+		})
 	}
 
 	// L2: Reverse contiguous sequences at or above each level down to 1.
@@ -748,6 +1187,31 @@ func reorderBiDi(s string, dir Direction) string {
 			}
 			i = j
 		}
+	}
+
+	// L3: Reorder combining marks in odd (RTL) levels back after their base
+	// character in original logical order so glyph engines attach diacritics to
+	// the correct preceding base glyph.
+	for i := 0; i < len(items); {
+		if items[i].level%2 == 1 && items[i].isMark {
+			j := i
+			for j < len(items) && items[j].isMark && items[j].level == items[i].level {
+				j++
+			}
+			if j < len(items) && !items[j].isMark && items[j].level == items[i].level && items[j].origIdx < items[i].origIdx {
+				base := items[j]
+				// Reverse the mark run back to logical order and place after base.
+				marks := make([]item, j-i)
+				for k := 0; k < j-i; k++ {
+					marks[k] = items[j-1-k]
+				}
+				items[i] = base
+				copy(items[i+1:j+1], marks)
+				i = j + 1
+				continue
+			}
+		}
+		i++
 	}
 
 	out := make([]rune, len(items))
