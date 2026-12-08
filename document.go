@@ -92,7 +92,8 @@ type Document struct {
 	CompressObjects bool
 
 	// Linearize writes the document as a Fast Web View (ISO 32000-1 Annex F)
-	// linearized PDF. Ignored or rejected if combined with encryption.
+	// linearized PDF, supporting both unencrypted and encrypted documents
+	// (including ISO/TS 32004 MAC protection).
 	Linearize bool
 
 	// UseUTF8Strings writes non-ASCII text strings as PDF 2.0 UTF-8 with BOM
@@ -319,9 +320,6 @@ func (d *Document) addAlpha(fill, stroke float64) int {
 }
 
 func (d *Document) addExtGState(s alphaState) int {
-	if s.blend == BlendNormal {
-		s.blend = ""
-	}
 	if i, ok := d.alphaIndex[s]; ok {
 		return i
 	}

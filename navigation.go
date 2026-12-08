@@ -1,6 +1,7 @@
 package gopdf
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"sort"
@@ -85,7 +86,7 @@ func (r *Reader) parseDestination(v any) (Destination, bool) {
 	dest := Destination{Page: -1}
 	switch p := arr[0].(type) {
 	case Ref:
-		dest.Page = r.pageIndexByObjNum(p.Num)
+		dest.Page = r.pageIndexByRef(p)
 	case int64:
 		dest.Page = int(p)
 	case int:
@@ -130,6 +131,18 @@ func (r *Reader) pageIndexByObjNum(objNum int) int {
 	return -1
 }
 
+func (r *Reader) pageIndexByRef(ref Ref) int {
+	for i := range r.pages {
+		if n, ok := r.pageObjectNumber(i); ok && n == ref.Num {
+			if r.refFor(n) == ref {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
 // SetNamedDestination adds or updates a named destination in an incremental
 // update, pointing to y points from the top of the 0-based page.
 func (u *Updater) SetNamedDestination(name string, page int, y float64) error {
@@ -144,30 +157,42 @@ func (u *Updater) SetNamedDestination(name string, page int, y float64) error {
 		return fmt.Errorf("gopdf: page %d is not an indirect object", page)
 	}
 	pageH := u.r.pages[page].mediaBox[3]
-	destArr := Array{Ref{Num: pNum}, Name("XYZ"), nil, pageH - y, nil}
+	destArr := Array{u.refFor(pNum), Name("XYZ"), nil, pageH - y, nil}
 
 	catNum, cat, err := u.catalogForEdit()
 	if err != nil {
 		return err
 	}
 	names := Dict{}
-	if existing, ok := u.r.resolve(cat["Names"]).(Dict); ok {
+	if existing, ok := u.resolveForEdit(cat["Names"]).(Dict); ok {
 		names = cloneDict(existing)
 	}
-	// Flatten existing /Dests entries, insert/replace name, write sorted leaf tree.
-	entries := make(map[string]any)
-	for _, e := range u.r.nameTree(names["Dests"], 0) {
-		entries[e.key] = e.value
+	// Flatten existing /Dests entries (consulting pending updates), insert/replace name,
+	// encode keys consistently with GoTo /D, and write a byte-order sorted leaf tree.
+	type encodedDest struct {
+		keyBytes []byte
+		val      any
 	}
-	entries[name] = destArr
-	keys := make([]string, 0, len(entries))
-	for k := range entries {
-		keys = append(keys, k)
+	dedup := make(map[string]int)
+	var items []encodedDest
+	putEntry := func(k string, v any) {
+		kb := textStringBytes(k)
+		ks := string(kb)
+		if idx, exists := dedup[ks]; exists {
+			items[idx].val = v
+			return
+		}
+		dedup[ks] = len(items)
+		items = append(items, encodedDest{keyBytes: kb, val: v})
 	}
-	sort.Strings(keys)
-	arr := make(Array, 0, len(keys)*2)
-	for _, k := range keys {
-		arr = append(arr, String(k), entries[k])
+	for _, e := range u.nameTree(names["Dests"]) {
+		putEntry(e.key, e.value)
+	}
+	putEntry(name, destArr)
+	sort.Slice(items, func(i, j int) bool { return bytes.Compare(items[i].keyBytes, items[j].keyBytes) < 0 })
+	arr := make(Array, 0, len(items)*2)
+	for _, it := range items {
+		arr = append(arr, String(it.keyBytes), it.val)
 	}
 	destTreeNum := u.add(Dict{"Names": arr})
 	names["Dests"] = Ref{Num: destTreeNum}
@@ -443,15 +468,50 @@ type Action struct {
 	CommandArgs string
 	// Next holds chained follow-up actions from /Next.
 	Next []Action
+
+	// doc, when bound by Document/Page setters, resolves SetOCGState layer names
+	// to indirect OCG dictionary references during serialization.
+	doc *Document
 }
+
+func (a Action) withDoc(d *Document) Action {
+	a.doc = d
+	if len(a.Next) > 0 {
+		next := make([]Action, len(a.Next))
+		for i, n := range a.Next {
+			next[i] = n.withDoc(d)
+		}
+		a.Next = next
+	}
+	return a
+}
+
+func cloneActionWithDoc(a *Action, d *Document) *Action {
+	if a == nil {
+		return nil
+	}
+	cp := a.withDoc(d)
+	return &cp
+}
+
+const maxActionNodes = 512
 
 func parseAction(r *Reader, v any) *Action {
-	return parseActionDepth(r, v, 0)
+	budget := maxActionNodes
+	return parseActionDepth(r, v, 0, make(map[Ref]bool), &budget)
 }
 
-func parseActionDepth(r *Reader, v any, depth int) *Action {
-	if depth > 8 || r == nil {
+func parseActionDepth(r *Reader, v any, depth int, active map[Ref]bool, budget *int) *Action {
+	if depth > 8 || r == nil || budget == nil || *budget <= 0 {
 		return nil
+	}
+	*budget--
+	if ref, ok := v.(Ref); ok {
+		if active[ref] {
+			return nil
+		}
+		active[ref] = true
+		defer delete(active, ref)
 	}
 	d, ok := r.resolve(v).(Dict)
 	if !ok {
@@ -493,15 +553,17 @@ func parseActionDepth(r *Reader, v any, depth int) *Action {
 			act.JavaScript = decodeTextString(raw)
 		}
 	}
-	if destObj := d["D"]; destObj != nil {
-		switch dt := r.resolve(destObj).(type) {
-		case String:
-			act.DestName = decodeTextString(dt)
-		case Name:
-			act.DestName = string(dt)
-		default:
-			if dest, ok := r.parseDestination(destObj); ok {
-				act.Dest = &dest
+	if act.Type == "GoTo" || act.Type == "GoToR" || act.Type == "GoToE" {
+		if destObj := d["D"]; destObj != nil {
+			switch dt := r.resolve(destObj).(type) {
+			case String:
+				act.DestName = decodeTextString(dt)
+			case Name:
+				act.DestName = string(dt)
+			default:
+				if dest, ok := r.parseDestination(destObj); ok {
+					act.Dest = &dest
+				}
 			}
 		}
 	}
@@ -512,14 +574,25 @@ func parseActionDepth(r *Reader, v any, depth int) *Action {
 			}
 		}
 	}
-	if t := r.resolve(d["T"]); t != nil {
-		switch tt := t.(type) {
-		case String:
-			act.Fields = append(act.Fields, decodeTextString(tt))
-		case Array:
-			for _, e := range tt {
-				if s, ok := r.resolve(e).(String); ok {
+	if act.Type == "Hide" {
+		if t := r.resolve(d["T"]); t != nil {
+			switch tt := t.(type) {
+			case String:
+				act.Fields = append(act.Fields, decodeTextString(tt))
+			case Dict:
+				if s, ok := r.resolve(tt["T"]).(String); ok {
 					act.Fields = append(act.Fields, decodeTextString(s))
+				}
+			case Array:
+				for _, e := range tt {
+					switch et := r.resolve(e).(type) {
+					case String:
+						act.Fields = append(act.Fields, decodeTextString(et))
+					case Dict:
+						if s, ok := r.resolve(et["T"]).(String); ok {
+							act.Fields = append(act.Fields, decodeTextString(s))
+						}
+					}
 				}
 			}
 		}
@@ -584,6 +657,8 @@ func parseActionDepth(r *Reader, v any, depth int) *Action {
 		}
 		if prb, ok := r.resolve(d["PreserveRB"]).(bool); ok {
 			act.PreserveRB = prb
+		} else {
+			act.PreserveRB = true
 		}
 	case "Rendition":
 		if op, ok := toInt(r.resolve(d["OP"])); ok {
@@ -623,15 +698,18 @@ func parseActionDepth(r *Reader, v any, depth int) *Action {
 			}
 		}
 	}
-	if nxt := d["Next"]; nxt != nil {
+	if nxt := d["Next"]; nxt != nil && *budget > 0 {
 		switch nt := r.resolve(nxt).(type) {
 		case Dict:
-			if subAct := parseActionDepth(r, nt, depth+1); subAct != nil {
+			if subAct := parseActionDepth(r, nxt, depth+1, active, budget); subAct != nil {
 				act.Next = append(act.Next, *subAct)
 			}
 		case Array:
 			for _, e := range nt {
-				if subAct := parseActionDepth(r, e, depth+1); subAct != nil {
+				if *budget <= 0 {
+					break
+				}
+				if subAct := parseActionDepth(r, e, depth+1, active, budget); subAct != nil {
 					act.Next = append(act.Next, *subAct)
 				}
 			}
@@ -641,6 +719,13 @@ func parseActionDepth(r *Reader, v any, depth int) *Action {
 }
 
 func (a Action) toDict(pageRef func(pageIdx int) any) Dict {
+	return a.toDictWith(pageRef, nil)
+}
+
+func (a Action) toDictWith(pageRef func(pageIdx int) any, layerRef func(name string) any) Dict {
+	if layerRef == nil && a.doc != nil {
+		layerRef = a.doc.layerRefLookup()
+	}
 	d := Dict{"Type": Name("Action"), "S": Name(a.Type)}
 	switch a.Type {
 	case "URI":
@@ -766,15 +851,19 @@ func (a Action) toDict(pageRef func(pageIdx int) any) Dict {
 				st = append(st, Name(ch.State))
 			}
 			for _, ln := range ch.Layers {
-				st = append(st, String(textStringBytes(ln)))
+				if layerRef != nil {
+					if ref := layerRef(ln); ref != nil {
+						st = append(st, ref)
+						continue
+					}
+				}
+				st = append(st, Dict{"Type": Name("OCG"), "Name": String(textStringBytes(ln))})
 			}
 		}
 		if len(st) > 0 {
 			d["State"] = st
 		}
-		if a.PreserveRB {
-			d["PreserveRB"] = true
-		}
+		d["PreserveRB"] = a.PreserveRB
 	case "Rendition":
 		d["OP"] = int64(a.RenditionOp)
 		if a.RenditionName != "" {
@@ -804,11 +893,11 @@ func (a Action) toDict(pageRef func(pageIdx int) any) Dict {
 		d["Command"] = cmd
 	}
 	if len(a.Next) == 1 {
-		d["Next"] = a.Next[0].toDict(pageRef)
+		d["Next"] = a.Next[0].toDictWith(pageRef, layerRef)
 	} else if len(a.Next) > 1 {
 		arr := make(Array, len(a.Next))
 		for i, nxt := range a.Next {
-			arr[i] = nxt.toDict(pageRef)
+			arr[i] = nxt.toDictWith(pageRef, layerRef)
 		}
 		d["Next"] = arr
 	}
@@ -839,7 +928,10 @@ func (r *Reader) OpenAction() (*Action, *Destination) {
 }
 
 // SetOpenAction sets the catalog's /OpenAction dictionary.
-func (d *Document) SetOpenAction(a Action) { d.openAction = &a }
+func (d *Document) SetOpenAction(a Action) {
+	cp := a.withDoc(d)
+	d.openAction = &cp
+}
 
 // SetOpenAction updates /OpenAction in an incremental update.
 func (u *Updater) SetOpenAction(a Action) error {
@@ -847,12 +939,12 @@ func (u *Updater) SetOpenAction(a Action) error {
 	if err != nil {
 		return err
 	}
-	cat["OpenAction"] = a.toDict(func(idx int) any {
+	cat["OpenAction"] = a.toDictWith(func(idx int) any {
 		if n, ok := u.r.pageObjectNumber(idx); ok {
-			return Ref{Num: n}
+			return u.refFor(n)
 		}
 		return nil
-	})
+	}, u.layerRefLookup())
 	u.set(catNum, cat)
 	return nil
 }
@@ -1122,7 +1214,7 @@ func (r *Reader) Articles() []Article {
 			}
 			pg := -1
 			if pRef, ok := bd["P"].(Ref); ok {
-				pg = r.pageIndexByObjNum(pRef.Num)
+				pg = r.pageIndexByRef(pRef)
 			}
 			var rect [4]float64
 			if pg >= 0 {

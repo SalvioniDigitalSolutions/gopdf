@@ -14,7 +14,7 @@ import (
 // single/dual threshold array).
 
 func (rn *renderer) paintHalftone(path *rasterPath, evenOdd bool, rgb [3]float64, alpha float64, gs *renderState) {
-	if alpha <= 0 {
+	if alpha <= 0 && (rn.knockoutBase == nil || gs.alphaIsShape) {
 		return
 	}
 	dpi := rn.opts.dpi()
@@ -27,19 +27,19 @@ func (rn *renderer) paintHalftone(path *rasterPath, evenOdd bool, rgb [3]float64
 	}
 	fillPathIn(path, rn.w, rn.h, limit, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
-			a := cov[x]
-			if a <= 0 {
+			c := cov[x]
+			if c <= 0 {
 				continue
 			}
-			if a > 1 {
-				a = 1
+			if c > 1 {
+				c = 1
 			}
-			a *= alpha * clip.at(x, y)
-			if a <= 0 {
+			f, q := rn.shapeOpacity(c, alpha, clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
 			screened := screenHalftoneRGB(rgb, ht, x, y, dpi, origin)
-			rn.blended(x, y, screened[0], screened[1], screened[2], a, mode)
+			rn.blended(x, y, screened[0], screened[1], screened[2], f, q, mode)
 		}
 	})
 }

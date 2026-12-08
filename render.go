@@ -187,15 +187,24 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 		base = base.mul(rotationMatrix(pi.rotate, visSize, dpiScale))
 	}
 
+	subRuns := maxSubRuns
+	nestedRuns := maxNestedSubRuns
 	rn := &renderer{r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
 		pageRotate: pi.rotate, dpiScale: dpiScale,
-		hidden: hiddenLayersFor(r, opts.OCConfig, opts.OCEvent)}
+		hidden:          hiddenLayersFor(r, opts.OCConfig, opts.OCEvent),
+		subRunBudget:    &subRuns,
+		nestedRunBudget: &nestedRuns,
+		iccCache:        make(map[Ref]*iccColorProfile),
+		csCache:         make(map[Ref]*colorSpace),
+		ocHiddenMemo:    make(map[int]bool),
+		ocVEMemo:        make(map[int]bool),
+	}
 	rn.loadOutputIntentSpaces(pi.dict)
 	if kind, ok := rn.transparencyGroup(pi.dict); ok {
 		// ISO 32000-1 §11.4.7: Page-level transparency group establishes the
 		// page's blending colour space and backdrop compositing.
 		kind.isolated = true
-		rn.drawGroup(content, pi.resources, base, newRenderState(), 0, kind)
+		rn.drawGroup(content, pi.resources, base, newRenderState(), 0, kind, nil)
 	} else {
 		rn.run(content, pi.resources, base, newRenderState(), 0)
 	}
@@ -436,13 +445,25 @@ type renderer struct {
 	opts RenderOpts
 	// baseCTM is the transform the page began with, which is the space a
 	// pattern is placed in however deep it is used.
-	baseCTM        matrix
-	pageRotate     int
-	dpiScale       float64
-	maskDepth      int
-	patternDepth   int
-	activePatterns map[*rawStream]bool
-	patternBudget  *int
+	baseCTM         matrix
+	pageRotate      int
+	dpiScale        float64
+	maskDepth       int
+	patternDepth    int
+	activePatterns  map[*rawStream]bool
+	activeForms     map[*rawStream]bool
+	activeType3     map[*rawStream]bool
+	patternBudget   *int
+	subRunBudget    *int
+	nestedRunBudget *int
+	// iccCache and csCache memoize parsed ICC profiles and colour spaces by
+	// indirect object Ref across a page render (including patterns and groups).
+	iccCache map[Ref]*iccColorProfile
+	csCache  map[Ref]*colorSpace
+	// ocHiddenMemo and ocVEMemo memoize OCMD and /VE evaluation results by
+	// indirect object number for the current page render.
+	ocHiddenMemo map[int]bool
+	ocVEMemo     map[int]bool
 	// groupDepth bounds how deep a transparency group may nest before
 	// its own surface stops being worth allocating.
 	groupDepth int
@@ -453,9 +474,6 @@ type renderer struct {
 	// textKnockoutActive marks a temporary knockout backdrop frozen at BT
 	// for translucent/blended text objects with /TK true (§11.7.4.4).
 	textKnockoutActive bool
-	// aisActive reflects the current ExtGState /AIS flag (§11.6.4.4) during
-	// compositing so knockout groups treat alpha as shape rather than opacity.
-	aisActive bool
 	// groupShape tracks accumulated per-pixel group alpha for non-isolated
 	// transparency groups so initial backdrop colour can be removed per
 	// ISO 32000-1 §11.4.4.
@@ -490,13 +508,50 @@ func newCanvas(w, h int, opaqueBlack bool) *image.NRGBA {
 	return m
 }
 
-const maxRenderDepth = 12
+const (
+	maxRenderDepth   = 12
+	maxSubRuns       = 32768
+	maxNestedSubRuns = 4096
+)
+
+// consumeSubRun bounds total Form XObject and Type 3 glyph stream invocations
+// per page (and strictly bounds depth >= 2 recursive DAG fan-out).
+func (rn *renderer) consumeSubRun(depth int) bool {
+	if depth <= 0 {
+		return true
+	}
+	if rn.subRunBudget == nil {
+		b := maxSubRuns
+		rn.subRunBudget = &b
+	}
+	if rn.nestedRunBudget == nil {
+		b := maxNestedSubRuns
+		rn.nestedRunBudget = &b
+	}
+	if *rn.subRunBudget <= 0 {
+		return false
+	}
+	*rn.subRunBudget--
+	if depth >= 2 {
+		if *rn.nestedRunBudget <= 0 {
+			return false
+		}
+		*rn.nestedRunBudget--
+	}
+	return true
+}
 
 // run interprets one content stream.
 func (rn *renderer) run(content []byte, resources any, base matrix, gs renderState, depth int) {
 	if depth > maxRenderDepth {
 		return
 	}
+	prevKO := rn.knockoutBase
+	prevTKO := rn.textKnockoutActive
+	defer func() {
+		rn.knockoutBase = prevKO
+		rn.textKnockoutActive = prevTKO
+	}()
 	gs.ctm = base
 	res, _ := rn.r.resolve(resources).(Dict)
 
@@ -603,7 +658,6 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 				stack = stack[:n-1]
 				ts = tsStack[n-1]
 				tsStack = tsStack[:n-1]
-				rn.aisActive = gs.alphaIsShape
 			}
 		case "cm":
 			if len(operands) >= 6 {
@@ -691,7 +745,6 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			if len(operands) >= 1 {
 				if n, ok := operands[0].val.(Name); ok {
 					rn.applyExtGState(&gs, res, n)
-					rn.aisActive = gs.alphaIsShape
 				}
 			}
 
@@ -897,6 +950,10 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 
 		// --- text ---
 		case "BT":
+			if rn.textKnockoutActive {
+				rn.knockoutBase = nil
+				rn.textKnockoutActive = false
+			}
 			ts.tm, ts.tlm = identity(), identity()
 		case "ET":
 			rn.endTextObject(&gs)
@@ -1053,7 +1110,7 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 		}
 		// Too fine to tile, or a kind not drawn: a mid grey says
 		// something is there without claiming to be it.
-		rn.paint(path, evenOdd, [3]float64{0.6, 0.6, 0.6}, gs.fillAlpha, gs.clip, gs.mode)
+		rn.paintState(path, evenOdd, [3]float64{0.6, 0.6, 0.6}, gs.fillAlpha, gs, gs.mode)
 		return
 	}
 	if gs.fillOverprint && gs.overprintMode == 1 && gs.fillIsCMYK &&
@@ -1063,14 +1120,14 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 	}
 	if gs.fillOverprint && gs.mode == blendNormal && gs.fillSpace != nil &&
 		(gs.fillSpace.family == "Separation" || gs.fillSpace.family == "DeviceN") {
-		rn.paint(path, evenOdd, gs.fill, gs.fillAlpha, gs.clip, blendMultiply)
+		rn.paintState(path, evenOdd, gs.fill, gs.fillAlpha, gs, blendMultiply)
 		return
 	}
 	if rn.opts.ApplyHalftones && gs.halftone != nil {
 		rn.paintHalftone(path, evenOdd, gs.fill, gs.fillAlpha, gs)
 		return
 	}
-	rn.paint(path, evenOdd, gs.fill, gs.fillAlpha, gs.clip, gs.mode)
+	rn.paintState(path, evenOdd, gs.fill, gs.fillAlpha, gs, gs.mode)
 }
 
 // stroke paints the current path's outline.
@@ -1080,17 +1137,28 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 	}
 	st := gs.line
 	// A width is given in user space and drawn in device space.
-	st.width = gs.line.width * matrixScale(gs.ctm)
+	scale := matrixScale(gs.ctm)
+	if !isFinite(gs.line.width) || !isFinite(scale) {
+		return
+	}
+	st.width = gs.line.width * scale
+	if !isFinite(st.width) {
+		return
+	}
+	maxW := math.Max(float64(rn.w+rn.h)*4+1024, 1e6)
+	if st.width > maxW {
+		st.width = maxW
+	}
 	if gs.strokeAdjust && st.width > 0 && st.width < 1.0 {
 		st.width = 1.0
 	}
 	if len(st.dash) > 0 {
 		scaled := make([]float64, len(st.dash))
 		for i, d := range st.dash {
-			scaled[i] = d * matrixScale(gs.ctm)
+			scaled[i] = d * scale
 		}
 		st.dash = scaled
-		st.dashPhase = gs.line.dashPhase * matrixScale(gs.ctm)
+		st.dashPhase = gs.line.dashPhase * scale
 	}
 	outline := strokeOutline(path, st)
 	if gs.strokePattern != "" {
@@ -1100,7 +1168,7 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 		if rn.fillWithPattern(outline, &patGS, false, res, gs.strokePattern, gs.strokePatternRGB, patNone) {
 			return
 		}
-		rn.paint(outline, false, [3]float64{0.6, 0.6, 0.6}, gs.strokeAlpha, gs.clip, gs.mode)
+		rn.paintState(outline, false, [3]float64{0.6, 0.6, 0.6}, gs.strokeAlpha, gs, gs.mode)
 		return
 	}
 	if gs.strokeOverprint && gs.overprintMode == 1 && gs.strokeIsCMYK &&
@@ -1110,14 +1178,14 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState, res Dict) {
 	}
 	if gs.strokeOverprint && gs.mode == blendNormal && gs.strokeSpace != nil &&
 		(gs.strokeSpace.family == "Separation" || gs.strokeSpace.family == "DeviceN") {
-		rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, blendMultiply)
+		rn.paintState(outline, false, gs.stroke, gs.strokeAlpha, gs, blendMultiply)
 		return
 	}
 	if rn.opts.ApplyHalftones && gs.halftone != nil {
 		rn.paintHalftone(outline, false, gs.stroke, gs.strokeAlpha, gs)
 		return
 	}
-	rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, gs.mode)
+	rn.paintState(outline, false, gs.stroke, gs.strokeAlpha, gs, gs.mode)
 }
 
 // rgbToCMYKWithState converts a device RGB triple to CMYK applying any active
@@ -1145,7 +1213,7 @@ func (gs *renderState) rgbToCMYKWithState(r, g, b float64) (c, m, y, k float64) 
 // backdrop channels rather than knocking them out.
 func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]float64,
 	gs *renderState, alpha float64) {
-	if alpha <= 0 {
+	if alpha <= 0 && (rn.knockoutBase == nil || gs.alphaIsShape) {
 		return
 	}
 	clip, mode := gs.clip, gs.mode
@@ -1155,23 +1223,23 @@ func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]f
 	}
 	fillPathIn(path, rn.w, rn.h, limit, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
-			a := cov[x]
-			if a <= 0 {
+			c := cov[x]
+			if c <= 0 {
 				continue
 			}
-			if a > 1 {
-				a = 1
+			if c > 1 {
+				c = 1
 			}
-			a *= alpha * clip.at(x, y)
-			if a <= 0 {
+			f, q := rn.shapeOpacity(c, alpha, clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
 			i := rn.dst.PixOffset(x, y)
 			p := rn.dst.Pix
-			c, m, yy, k := gs.rgbToCMYKWithState(
+			c0, m, yy, k := gs.rgbToCMYKWithState(
 				float64(p[i])/255.0, float64(p[i+1])/255.0, float64(p[i+2])/255.0)
 			if cmyk[0] > 0 {
-				c = cmyk[0]
+				c0 = cmyk[0]
 			}
 			if cmyk[1] > 0 {
 				m = cmyk[1]
@@ -1182,11 +1250,11 @@ func (rn *renderer) paintOverprintCMYK(path *rasterPath, evenOdd bool, cmyk [4]f
 			if cmyk[3] > 0 {
 				k = cmyk[3]
 			}
-			rgb := gs.applyTransferCMYK(c, m, yy, k)
+			rgb := gs.applyTransferCMYK(c0, m, yy, k)
 			rn.blended(x, y,
 				uint8(clamp01(rgb[0])*255+0.5),
 				uint8(clamp01(rgb[1])*255+0.5),
-				uint8(clamp01(rgb[2])*255+0.5), a, mode)
+				uint8(clamp01(rgb[2])*255+0.5), f, q, mode)
 		}
 	})
 }
@@ -1249,10 +1317,22 @@ func (rn *renderer) chargePaint(path *rasterPath, limit image.Rectangle) bool {
 	return rn.chargePattern(box.Dx() * box.Dy())
 }
 
-// paint composites a path's coverage in one colour.
+// paint composites a path's coverage in one colour without a renderState.
 func (rn *renderer) paint(path *rasterPath, evenOdd bool, rgb [3]float64,
 	alpha float64, clip *clipMask, mode blendMode) {
-	if alpha <= 0 {
+	rn.paintMask(path, evenOdd, rgb, alpha, clip, nil, false, mode)
+}
+
+// paintState composites a path's coverage using the clip, soft mask, and /AIS
+// settings of gs.
+func (rn *renderer) paintState(path *rasterPath, evenOdd bool, rgb [3]float64,
+	alpha float64, gs *renderState, mode blendMode) {
+	rn.paintMask(path, evenOdd, rgb, alpha, gs.clip, gs.softMask, gs.alphaIsShape, mode)
+}
+
+func (rn *renderer) paintMask(path *rasterPath, evenOdd bool, rgb [3]float64,
+	alpha float64, clip, softMask *clipMask, ais bool, mode blendMode) {
+	if alpha <= 0 && (rn.knockoutBase == nil || ais) {
 		return
 	}
 	limit := rn.paintLimit(clip)
@@ -1264,20 +1344,47 @@ func (rn *renderer) paint(path *rasterPath, evenOdd bool, rgb [3]float64,
 	cb := uint8(clamp01(rgb[2])*255 + 0.5)
 	fillPathIn(path, rn.w, rn.h, limit, evenOdd, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
-			a := cov[x]
-			if a <= 0 {
+			c := cov[x]
+			if c <= 0 {
 				continue
 			}
-			if a > 1 {
-				a = 1
+			if c > 1 {
+				c = 1
 			}
-			a *= alpha * clip.at(x, y)
-			if a <= 0 {
+			f, q := rn.shapeOpacity(c, alpha, clip, softMask, ais, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
-			rn.blended(x, y, cr, cg, cb, a, mode)
+			rn.blended(x, y, cr, cg, cb, f, q, mode)
 		}
 	})
+}
+
+// shapeOpacity splits element coverage cov, constant/source alpha, clip mask,
+// and soft mask into ISO 32000-1 §11.6.4.4 shape f and opacity q.
+func (rn *renderer) shapeOpacity(cov, alpha float64, clip, softMask *clipMask, ais bool, x, y int) (f, q float64) {
+	c := clip.at(x, y)
+	if c <= 0 {
+		return 0, 0
+	}
+	if rn.knockoutBase == nil {
+		return cov * c, alpha
+	}
+	if ais {
+		return cov * c * alpha, 1
+	}
+	if softMask == nil {
+		return cov * c, alpha
+	}
+	sm := softMask.at(x, y)
+	if sm <= 0 {
+		return 0, 0
+	}
+	geom := c / sm
+	if geom > 1 {
+		geom = 1
+	}
+	return cov * geom, alpha * sm
 }
 
 // defaultSpace looks up ISO 32000-1 §8.6.5.6 DefaultGray / DefaultRGB /
@@ -1326,12 +1433,8 @@ func (rn *renderer) loadOutputIntentSpaces(page Dict) {
 			if !ok {
 				continue
 			}
-			raw, err := rn.r.decodeStream(profStm.dict, profStm.data)
-			if err != nil {
-				continue
-			}
-			prof, err := parseICCProfile(raw)
-			if err != nil {
+			prof := rn.parseICCStream(od["DestOutputProfile"], profStm)
+			if prof == nil {
 				continue
 			}
 			cs := &colorSpace{n: prof.channels, family: "ICCBased", icc: prof}
@@ -1358,29 +1461,61 @@ func (rn *renderer) loadOutputIntentSpaces(page Dict) {
 	}
 }
 
-// blend puts one colour over what is already there.
-func (rn *renderer) blend(x, y int, r, g, b uint8, a float64) {
+// blend puts one colour over what is already there, respecting ISO 32000-1
+// §11.4.6 knockout compositing when rn.knockoutBase is active.
+// f is element shape coverage in [0, 1] and q is element opacity in [0, 1].
+func (rn *renderer) blend(x, y int, r, g, b uint8, f, q float64) {
+	di := rn.dst.PixOffset(x, y)
+	p := rn.dst.Pix
+	if rn.knockoutBase != nil && image.Pt(x, y).In(rn.knockoutBase.Rect) {
+		if rn.groupShape != nil {
+			idx := y*rn.w + x
+			prev := float64(rn.groupShape[idx])
+			rn.groupShape[idx] = float32((1-f)*prev + f*q)
+		}
+		ki := rn.knockoutBase.PixOffset(x, y)
+		bp := rn.knockoutBase.Pix
+		// Step 1: composite element opacity q over initial group backdrop (knockoutBase).
+		bA := float64(bp[ki+3]) / 255
+		tA := q + bA*(1-q)
+		tR := float64(r)*q + float64(bp[ki])*bA*(1-q)
+		tG := float64(g)*q + float64(bp[ki+1])*bA*(1-q)
+		tB := float64(b)*q + float64(bp[ki+2])*bA*(1-q)
+		// Step 2: interpolate fraction f of knockout result with fraction (1-f) of dst.
+		prevA := float64(p[di+3]) / 255
+		outA := (1-f)*prevA + f*tA
+		if outA <= 0 {
+			p[di], p[di+1], p[di+2], p[di+3] = 0, 0, 0, 0
+			return
+		}
+		mixPremul := func(prevC uint8, tPremul float64) uint8 {
+			v := ((1-f)*float64(prevC)*prevA + f*tPremul) / outA
+			if v < 0 {
+				v = 0
+			} else if v > 255 {
+				v = 255
+			}
+			return uint8(v + 0.5)
+		}
+		p[di] = mixPremul(p[di], tR)
+		p[di+1] = mixPremul(p[di+1], tG)
+		p[di+2] = mixPremul(p[di+2], tB)
+		p[di+3] = uint8(clamp01(outA)*255 + 0.5)
+		return
+	}
+	a := f * q
+	if a <= 0 {
+		return
+	}
 	if rn.groupShape != nil {
 		idx := y*rn.w + x
 		prev := float64(rn.groupShape[idx])
 		rn.groupShape[idx] = float32(prev + a*(1-prev))
 	}
-	i := rn.dst.PixOffset(x, y)
-	p := rn.dst.Pix
-	// In a knockout group each operation composites against what the
-	// group started with rather than against the ones before it, so two
-	// overlapping shapes stay opaque to each other however transparent
-	// the group as a whole is. When /AIS is true (alpha-is-shape, §11.6.4.4),
-	// alpha represents shape f_k with opacity q_k=1, so the element only
-	// knocks out fraction f_k of the previous element in dst.
-	back := p
-	if rn.knockoutBase != nil && !rn.aisActive {
-		back = rn.knockoutBase.Pix
-	}
-	dstA := float64(back[i+3]) / 255
+	dstA := float64(p[di+3]) / 255
 	outA := a + dstA*(1-a)
 	if outA <= 0 {
-		p[i], p[i+1], p[i+2], p[i+3] = 0, 0, 0, 0
+		p[di], p[di+1], p[di+2], p[di+3] = 0, 0, 0, 0
 		return
 	}
 	mix := func(src, dst uint8) uint8 {
@@ -1393,10 +1528,10 @@ func (rn *renderer) blend(x, y int, r, g, b uint8, a float64) {
 		}
 		return uint8(v + 0.5)
 	}
-	p[i] = mix(r, back[i])
-	p[i+1] = mix(g, back[i+1])
-	p[i+2] = mix(b, back[i+2])
-	p[i+3] = uint8(clamp01(outA)*255 + 0.5)
+	p[di] = mix(r, p[di])
+	p[di+1] = mix(g, p[di+1])
+	p[di+2] = mix(b, p[di+2])
+	p[di+3] = uint8(clamp01(outA)*255 + 0.5)
 }
 
 // applyExtGState reads the entries of a graphics state dictionary that
@@ -1465,8 +1600,10 @@ func (rn *renderer) applyExtGState(gs *renderState, res Dict, name Name) {
 	} else if ucr, has := d["UCR"]; has {
 		gs.ucrFunc = rn.loadOptionalFunc(ucr)
 	}
-	if ht, has := d["HT"]; has {
-		gs.halftone = parseHalftone(rn.r, ht, 0)
+	if rn.opts.ApplyHalftones {
+		if ht, has := d["HT"]; has {
+			gs.halftone = parseHalftone(rn.r, ht, 0)
+		}
 	}
 	if hto := floatArray(rn.r, d["HTO"]); len(hto) >= 2 {
 		gs.halftoneOrigin = [2]float64{hto[0], hto[1]}
@@ -1546,53 +1683,47 @@ func (rn *renderer) doXObject(res Dict, name Name, gs renderState, depth int) {
 	}
 	switch rn.r.resolve(stm.dict["Subtype"]) {
 	case Name("Form"):
+		if depth >= maxRenderDepth || rn.activeForms[stm] || !rn.consumeSubRun(depth+1) {
+			return
+		}
 		content, err := rn.r.decodeStream(stm.dict, stm.data)
 		if err != nil {
 			return
 		}
+		if !rn.chargePattern(64 + len(content)/16) {
+			return
+		}
+		if rn.activeForms == nil {
+			rn.activeForms = make(map[*rawStream]bool)
+		}
+		rn.activeForms[stm] = true
+		defer delete(rn.activeForms, stm)
+
 		inner := gs.ctm
 		if m := floatArray(rn.r, stm.dict["Matrix"]); len(m) == 6 {
 			inner = matrix{m[0], m[1], m[2], m[3], m[4], m[5]}.mul(gs.ctm)
 		}
-		sub := gs
-		// A transparency group is composited as a whole and the soft
-		// mask in force applies to that composite, so the group cannot
-		// undo it from the inside. Illustrator writes exactly that:
-		// /GS0 gs sets a mask, the form it applies to sets /SMask /None
-		// on its first line, and a renderer that treats the mask as
-		// ordinary state throws it away and paints the artwork solid.
-		// Folding the mask into the group's base clip makes it immovable
-		// for everything the group draws.
-		if grp, ok := rn.r.resolve(stm.dict["Group"]).(Dict); ok &&
-			rn.r.resolve(grp["S"]) == Name("Transparency") && sub.softMask != nil {
-			sub.baseClip = combineMasks(sub.baseClip, sub.softMask)
-			sub.softMask = nil
-			sub.clip = sub.baseClip
-		}
-		// A form's bounding box clips what it draws.
+		var bboxPath *rasterPath
 		if bb := floatArray(rn.r, stm.dict["BBox"]); len(bb) == 4 {
-			var box rasterPath
-			corners := [][2]float64{{bb[0], bb[1]}, {bb[2], bb[1]}, {bb[2], bb[3]}, {bb[0], bb[3]}}
-			for i, c := range corners {
-				x, y := inner.apply(c[0], c[1])
-				if i == 0 {
-					box.moveTo(point{x, y})
-				} else {
-					box.lineTo(point{x, y})
-				}
-			}
-			box.close()
-			sub.baseClip = rn.intersectClip(sub.baseClip, &box, false)
-			sub.clip = combineMasks(sub.baseClip, sub.softMask)
+			bboxPath = boxPath(bb, inner)
 		}
 		formRes := stm.dict["Resources"]
 		if formRes == nil {
 			formRes = res
 		}
+		// ISO 32000-1 §11.6.6: route transparency groups through drawGroup
+		// whenever isolation, knockout, blending space, caller alpha, blend
+		// mode, or soft mask must apply once to the finished group composite
+		// rather than to each interior paint operation.
 		if kind, ok := rn.transparencyGroup(stm.dict); ok &&
-			(kind.needsOwnSurface() || sub.fillAlpha < 1 || sub.mode != blendNormal) {
-			rn.drawGroup(content, formRes, inner, sub, depth, kind)
+			(kind.needsOwnSurface() || gs.fillAlpha < 1 || gs.mode != blendNormal || gs.softMask != nil) {
+			rn.drawGroup(content, formRes, inner, gs, depth, kind, bboxPath)
 			return
+		}
+		sub := gs
+		if bboxPath != nil {
+			sub.baseClip = rn.intersectClip(sub.baseClip, bboxPath, false)
+			sub.clip = combineMasks(sub.baseClip, sub.softMask)
 		}
 		rn.run(content, formRes, inner, sub, depth+1)
 	case Name("Image"):
@@ -1661,15 +1792,14 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState, res Dic
 	cmykOP := !stencil && gs.fillOverprint && gs.overprintMode == 1 && img.ColorSpace == "DeviceCMYK"
 	fillPathIn(&box, rn.w, rn.h, limit, false, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
-			a := cov[x]
-			if a <= 0 {
+			cv := cov[x]
+			if cv <= 0 {
 				continue
 			}
-			if a > 1 {
-				a = 1
+			if cv > 1 {
+				cv = 1
 			}
-			a *= gs.fillAlpha * gs.clip.at(x, y)
-			if a <= 0 {
+			if gs.clip.at(x, y) <= 0 {
 				continue
 			}
 			u, v := inv.apply(float64(x)+0.5, float64(y)+0.5)
@@ -1694,7 +1824,21 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState, res Dic
 				if c.R >= 128 {
 					continue // an unpainted sample
 				}
-				rn.blended(x, y, ink[0], ink[1], ink[2], a, gs.mode)
+				f, q := rn.shapeOpacity(cv, gs.fillAlpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+				if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
+					continue
+				}
+				rn.blended(x, y, ink[0], ink[1], ink[2], f, q, gs.mode)
+				continue
+			}
+			imgA := float64(c.A) / 255
+			var f, q float64
+			if gs.alphaIsShape {
+				f, q = rn.shapeOpacity(cv*imgA, gs.fillAlpha, gs.clip, gs.softMask, true, x, y)
+			} else {
+				f, q = rn.shapeOpacity(cv, gs.fillAlpha*imgA, gs.clip, gs.softMask, false, x, y)
+			}
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
 			if cmykOP {
@@ -1719,11 +1863,10 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState, res Dic
 				}
 				rgb := gs.applyTransferCMYK(outC, outM, outY, outK)
 				rn.blended(x, y, clampByte(rgb[0]*255), clampByte(rgb[1]*255), clampByte(rgb[2]*255),
-					a*float64(c.A)/255, gs.mode)
+					f, q, gs.mode)
 				continue
 			}
-			rn.blended(x, y, c.R, c.G, c.B,
-				a*float64(c.A)/255, gs.mode)
+			rn.blended(x, y, c.R, c.G, c.B, f, q, gs.mode)
 		}
 	})
 }

@@ -13,7 +13,10 @@ type formXObject struct {
 	group           any  // optional /Group (transparency group)
 	refDict         Dict // optional /Ref (Reference XObject, §8.10.4)
 	content         []byte
-	useDocResources bool // true for authored transparency groups
+	useDocResources bool       // true for authored transparency groups
+	maxPattern      int        // patterns defined before this XObject (prevents cyclic refs)
+	mcAFProps       []mcAFProp // marked-content /AF properties created inside this group
+	mcAFRefs        []rawRef   // resolved rawRefs built during serialization
 }
 
 // matrix is a PDF transformation matrix [a b c d e f].

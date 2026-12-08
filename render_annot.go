@@ -223,6 +223,11 @@ func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matri
 	if sub == "" {
 		return
 	}
+	for _, f := range rect {
+		if !isFinite(f) {
+			return
+		}
+	}
 	rgb := [3]float64{1, 0.92, 0.24} // sensible default yellow
 	switch sub {
 	case "Underline", "StrikeOut", "Squiggly", "Square", "Circle", "Line", "Polygon", "PolyLine", "Stamp", "Redact":
@@ -245,14 +250,22 @@ func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matri
 	}
 	borderW := 1.0
 	if bs, ok := rn.r.resolve(a["BS"]).(Dict); ok {
-		if w, ok := toFloat(rn.r.resolve(bs["W"])); ok && w >= 0 {
+		if w, ok := toFloat(rn.r.resolve(bs["W"])); ok && isFinite(w) && w >= 0 {
 			borderW = w
 		}
-	} else if bd := floatArray(rn.r, a["Border"]); len(bd) >= 3 {
+	} else if bd := floatArray(rn.r, a["Border"]); len(bd) >= 3 && isFinite(bd[2]) && bd[2] >= 0 {
 		borderW = bd[2]
 	}
 
-	strokeW := borderW * matrixScale(base)
+	scale := matrixScale(base)
+	strokeW := borderW * scale
+	if !isFinite(strokeW) {
+		strokeW = 1.0
+	}
+	maxStrokeW := float64(rn.w+rn.h)*2 + 1024
+	if strokeW > maxStrokeW {
+		strokeW = maxStrokeW
+	}
 	if strokeW < 0.75 {
 		strokeW = 0.75
 	}
@@ -322,25 +335,72 @@ func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matri
 			strokePath(&p, rgb, alpha)
 		}
 	case "Squiggly":
+		const (
+			maxQuadSquigglySteps  = 4096
+			maxAnnotSquigglySteps = 8192
+		)
+		totalSteps := 0
 		for _, q := range quads() {
-			var p rasterPath
+			if totalSteps >= maxAnnotSquigglySteps {
+				break
+			}
+			if !isFinite(q[0]) || !isFinite(q[1]) || !isFinite(q[2]) || !isFinite(q[3]) || q[0] > q[2] {
+				continue
+			}
 			step := 3.0
 			amp := 1.5
-			first := true
+			padX := strokeW + math.Abs(base[2])*amp + 4
+			padY := strokeW + math.Abs(base[3])*amp + 4
+			lo, hi, vis := clipIntervalLinear(q[0], q[2], base[0], base[2]*q[1]+base[4], -padX, float64(rn.w)+padX)
+			if vis {
+				lo, hi, vis = clipIntervalLinear(lo, hi, base[1], base[3]*q[1]+base[5], -padY, float64(rn.h)+padY)
+			}
+			if !vis {
+				continue
+			}
+			// Preserve zig-zag phase relative to q[0] when clipping the start.
+			uxStart := lo
 			up := false
-			for ux := q[0]; ux <= q[2]; ux += step {
+			if k := math.Floor((lo - q[0]) / step); isFinite(k) && k > 0 && k < 1e15 {
+				uxStart = q[0] + k*step
+				if uxStart < q[0] {
+					uxStart = q[0]
+				}
+				up = int64(k)&1 != 0
+			}
+			rem := maxAnnotSquigglySteps - totalSteps
+			if rem > maxQuadSquigglySteps {
+				rem = maxQuadSquigglySteps
+			}
+			if span := hi - uxStart; isFinite(span) && span > 0 && span/step > float64(rem) {
+				step = span / float64(rem)
+			}
+			var p rasterPath
+			first := true
+			steps := 0
+			for ux := uxStart; ux <= hi && steps < rem; {
 				uy := q[1]
 				if up {
 					uy += amp
 				}
 				up = !up
 				dx, dy := base.apply(ux, uy)
+				if !isFinite(dx) || !isFinite(dy) {
+					break
+				}
 				if first {
 					p.moveTo(point{dx, dy})
 					first = false
 				} else {
 					p.lineTo(point{dx, dy})
 				}
+				steps++
+				totalSteps++
+				next := ux + step
+				if next <= ux || !isFinite(next) {
+					break
+				}
+				ux = next
 			}
 			strokePath(&p, rgb, alpha)
 		}
@@ -614,49 +674,132 @@ func (rn *renderer) annotBorderPath(a Dict, normal *rasterPath, rect []float64, 
 	if len(verts) < 3 {
 		return normal
 	}
+	for _, pt := range verts {
+		if !isFinite(pt.x) || !isFinite(pt.y) {
+			return normal
+		}
+	}
 	// Compute signed area to orient outward normal consistently.
 	var area float64
 	for i := range verts {
 		aPt, bPt := verts[i], verts[(i+1)%len(verts)]
 		area += aPt.x*bPt.y - bPt.x*aPt.y
 	}
+	if !isFinite(area) {
+		return normal
+	}
 	outSign := 1.0
 	if area < 0 {
 		outSign = -1.0
 	}
 	arcChord := (6.0 + 4.0*intensity) * matrixScale(base)
-	if arcChord < 4 {
+	if !isFinite(arcChord) || arcChord < 4 {
 		arcChord = 4
 	}
+	const maxCloudyArcs = 2048
+	pad := arcChord*2 + 16
+	totalArcs := 0
 	var cloudy rasterPath
 	cloudy.moveTo(verts[0])
 	for i := range verts {
 		p0, p1 := verts[i], verts[(i+1)%len(verts)]
 		dx, dy := p1.x-p0.x, p1.y-p0.y
 		segLen := math.Hypot(dx, dy)
+		if !isFinite(segLen) {
+			return normal
+		}
 		if segLen < 1e-6 {
 			continue
+		}
+		tMin, tMax, vis := clipSegmentToBox(p0, p1, -pad, -pad, float64(rn.w)+pad, float64(rn.h)+pad)
+		if !vis || totalArcs >= maxCloudyArcs {
+			cloudy.lineTo(p1)
+			continue
+		}
+		if tMin > 0 {
+			cloudy.lineTo(point{p0.x + dx*tMin, p0.y + dy*tMin})
 		}
 		// Outward unit normal in screen coordinates.
 		nx := (dy / segLen) * outSign
 		ny := (-dx / segLen) * outSign
-		steps := int(math.Round(segLen / arcChord))
-		if steps < 1 {
-			steps = 1
+		visLen := segLen * (tMax - tMin)
+		rem := maxCloudyArcs - totalArcs
+		stepsF := math.Round(visLen / arcChord)
+		steps := 1
+		if stepsF > 1 {
+			if stepsF > float64(rem) {
+				steps = rem
+			} else {
+				steps = int(stepsF)
+			}
 		}
-		bulge := (segLen / float64(steps)) * 0.55
+		totalArcs += steps
+		chord := visLen / float64(steps)
+		if chord > arcChord*2 {
+			chord = arcChord * 2
+		}
+		bulge := chord * 0.55
+		spanT := tMax - tMin
 		for s := 0; s < steps; s++ {
-			t0 := float64(s) / float64(steps)
-			t1 := float64(s+1) / float64(steps)
+			t0 := tMin + spanT*float64(s)/float64(steps)
+			t1 := tMin + spanT*float64(s+1)/float64(steps)
 			a0 := point{p0.x + dx*t0, p0.y + dy*t0}
 			a1 := point{p0.x + dx*t1, p0.y + dy*t1}
 			c1 := point{a0.x + (a1.x-a0.x)*0.25 + nx*bulge, a0.y + (a1.y-a0.y)*0.25 + ny*bulge}
 			c2 := point{a0.x + (a1.x-a0.x)*0.75 + nx*bulge, a0.y + (a1.y-a0.y)*0.75 + ny*bulge}
 			cloudy.curveTo(c1, c2, a1)
 		}
+		if tMax < 1 {
+			cloudy.lineTo(p1)
+		}
 	}
 	cloudy.close()
 	return &cloudy
+}
+
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// clipIntervalLinear intersects [lo, hi] with {t : minV <= a*t + b <= maxV}.
+func clipIntervalLinear(lo, hi, a, b, minV, maxV float64) (float64, float64, bool) {
+	if !isFinite(lo) || !isFinite(hi) || !isFinite(a) || !isFinite(b) || lo > hi {
+		return 0, 0, false
+	}
+	if a == 0 {
+		if b < minV || b > maxV {
+			return 0, 0, false
+		}
+		return lo, hi, true
+	}
+	var t0, t1 float64
+	if a > 0 {
+		t0 = (minV - b) / a
+		t1 = (maxV - b) / a
+	} else {
+		t0 = (maxV - b) / a
+		t1 = (minV - b) / a
+	}
+	if t0 > lo {
+		lo = t0
+	}
+	if t1 < hi {
+		hi = t1
+	}
+	if !isFinite(lo) || !isFinite(hi) || lo > hi {
+		return 0, 0, false
+	}
+	return lo, hi, true
+}
+
+// clipSegmentToBox returns the parameter interval [t0, t1] ⊆ [0, 1] where
+// p0 + t*(p1 - p0) lies within [minX, maxX] × [minY, maxY].
+func clipSegmentToBox(p0, p1 point, minX, minY, maxX, maxY float64) (float64, float64, bool) {
+	lo, hi, ok := clipIntervalLinear(0, 1, p1.x-p0.x, p0.x, minX, maxX)
+	if !ok {
+		return 0, 0, false
+	}
+	return clipIntervalLinear(lo, hi, p1.y-p0.y, p0.y, minY, maxY)
 }
 
 func (rn *renderer) annotLineEndingPair(a Dict) [2]Name {

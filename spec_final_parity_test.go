@@ -146,8 +146,13 @@ func TestFinalParityRenderSubtleties(t *testing.T) {
 	rCMYK := NewReaderOrFail(t, makeGroupCSPDF("DeviceCMYK"))
 	imgCMYK, _ := rCMYK.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
 	cRGB, cCMYK := px(imgRGB, 30, 30), px(imgCMYK, 30, 30)
-	if cRGB == cCMYK {
-		t.Errorf("DeviceCMYK group pixel (%v) == DeviceRGB group pixel (%v); expected subtractive CMYK blend difference", cCMYK, cRGB)
+	// Per ISO 32000-1 §11.3.5 / Table 136, Multiply over red with 50%-alpha cyan
+	// darkens red to ~(128, 0, 0) in both DeviceRGB and subtractive DeviceCMYK.
+	if cRGB.R < 120 || cRGB.R > 136 || cRGB.G > 4 || cRGB.B > 4 {
+		t.Errorf("DeviceRGB group pixel = %v, want dark red ~(128,0,0)", cRGB)
+	}
+	if cCMYK.R < 120 || cCMYK.R > 136 || cCMYK.G > 4 || cCMYK.B > 4 {
+		t.Errorf("DeviceCMYK group pixel = %v, want dark red ~(128,0,0) (subtractive Multiply)", cCMYK)
 	}
 
 	// 3. Active /OutputIntents ICC working space (ApplyOutputIntent) + PDF 2.0 page-level override.

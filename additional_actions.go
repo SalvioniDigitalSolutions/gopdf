@@ -23,24 +23,28 @@ func (a *CatalogActions) isEmpty() bool {
 }
 
 func (a *CatalogActions) toDict(pageRef func(int) any) Dict {
+	return a.toDictWith(pageRef, nil)
+}
+
+func (a *CatalogActions) toDictWith(pageRef func(int) any, layerRef func(string) any) Dict {
 	if a.isEmpty() {
 		return nil
 	}
 	d := Dict{}
 	if a.WillClose != nil {
-		d["WC"] = a.WillClose.toDict(pageRef)
+		d["WC"] = a.WillClose.toDictWith(pageRef, layerRef)
 	}
 	if a.WillSave != nil {
-		d["WS"] = a.WillSave.toDict(pageRef)
+		d["WS"] = a.WillSave.toDictWith(pageRef, layerRef)
 	}
 	if a.DidSave != nil {
-		d["DS"] = a.DidSave.toDict(pageRef)
+		d["DS"] = a.DidSave.toDictWith(pageRef, layerRef)
 	}
 	if a.WillPrint != nil {
-		d["WP"] = a.WillPrint.toDict(pageRef)
+		d["WP"] = a.WillPrint.toDictWith(pageRef, layerRef)
 	}
 	if a.DidPrint != nil {
-		d["DP"] = a.DidPrint.toDict(pageRef)
+		d["DP"] = a.DidPrint.toDictWith(pageRef, layerRef)
 	}
 	return d
 }
@@ -57,15 +61,19 @@ func (a *PageActions) isEmpty() bool {
 }
 
 func (a *PageActions) toDict(pageRef func(int) any) Dict {
+	return a.toDictWith(pageRef, nil)
+}
+
+func (a *PageActions) toDictWith(pageRef func(int) any, layerRef func(string) any) Dict {
 	if a.isEmpty() {
 		return nil
 	}
 	d := Dict{}
 	if a.Open != nil {
-		d["O"] = a.Open.toDict(pageRef)
+		d["O"] = a.Open.toDictWith(pageRef, layerRef)
 	}
 	if a.Close != nil {
-		d["C"] = a.Close.toDict(pageRef)
+		d["C"] = a.Close.toDictWith(pageRef, layerRef)
 	}
 	return d
 }
@@ -92,41 +100,63 @@ func (a *AnnotActions) isEmpty() bool {
 }
 
 func (a *AnnotActions) toDict(pageRef func(int) any) Dict {
+	return a.toDictWith(pageRef, nil)
+}
+
+func (a *AnnotActions) toDictWith(pageRef func(int) any, layerRef func(string) any) Dict {
 	if a.isEmpty() {
 		return nil
 	}
 	d := Dict{}
 	if a.Enter != nil {
-		d["E"] = a.Enter.toDict(pageRef)
+		d["E"] = a.Enter.toDictWith(pageRef, layerRef)
 	}
 	if a.Exit != nil {
-		d["X"] = a.Exit.toDict(pageRef)
+		d["X"] = a.Exit.toDictWith(pageRef, layerRef)
 	}
 	if a.Down != nil {
-		d["D"] = a.Down.toDict(pageRef)
+		d["D"] = a.Down.toDictWith(pageRef, layerRef)
 	}
 	if a.Up != nil {
-		d["U"] = a.Up.toDict(pageRef)
+		d["U"] = a.Up.toDictWith(pageRef, layerRef)
 	}
 	if a.Focus != nil {
-		d["Fo"] = a.Focus.toDict(pageRef)
+		d["Fo"] = a.Focus.toDictWith(pageRef, layerRef)
 	}
 	if a.Blur != nil {
-		d["Bl"] = a.Blur.toDict(pageRef)
+		d["Bl"] = a.Blur.toDictWith(pageRef, layerRef)
 	}
 	if a.PageOpen != nil {
-		d["PO"] = a.PageOpen.toDict(pageRef)
+		d["PO"] = a.PageOpen.toDictWith(pageRef, layerRef)
 	}
 	if a.PageClose != nil {
-		d["PC"] = a.PageClose.toDict(pageRef)
+		d["PC"] = a.PageClose.toDictWith(pageRef, layerRef)
 	}
 	if a.PageVisible != nil {
-		d["PV"] = a.PageVisible.toDict(pageRef)
+		d["PV"] = a.PageVisible.toDictWith(pageRef, layerRef)
 	}
 	if a.PageInvisible != nil {
-		d["PI"] = a.PageInvisible.toDict(pageRef)
+		d["PI"] = a.PageInvisible.toDictWith(pageRef, layerRef)
 	}
 	return d
+}
+
+func cloneAnnotActionsForDoc(aa *AnnotActions, d *Document) *AnnotActions {
+	if aa.isEmpty() {
+		return nil
+	}
+	return &AnnotActions{
+		Enter:         cloneActionWithDoc(aa.Enter, d),
+		Exit:          cloneActionWithDoc(aa.Exit, d),
+		Down:          cloneActionWithDoc(aa.Down, d),
+		Up:            cloneActionWithDoc(aa.Up, d),
+		Focus:         cloneActionWithDoc(aa.Focus, d),
+		Blur:          cloneActionWithDoc(aa.Blur, d),
+		PageOpen:      cloneActionWithDoc(aa.PageOpen, d),
+		PageClose:     cloneActionWithDoc(aa.PageClose, d),
+		PageVisible:   cloneActionWithDoc(aa.PageVisible, d),
+		PageInvisible: cloneActionWithDoc(aa.PageInvisible, d),
+	}
 }
 
 // FieldActions holds interactive form field trigger actions from a field's /AA
@@ -143,21 +173,25 @@ func (a *FieldActions) isEmpty() bool {
 }
 
 func (a *FieldActions) toDict(pageRef func(int) any) Dict {
+	return a.toDictWith(pageRef, nil)
+}
+
+func (a *FieldActions) toDictWith(pageRef func(int) any, layerRef func(string) any) Dict {
 	if a.isEmpty() {
 		return nil
 	}
 	d := Dict{}
 	if a.Keystroke != nil {
-		d["K"] = a.Keystroke.toDict(pageRef)
+		d["K"] = a.Keystroke.toDictWith(pageRef, layerRef)
 	}
 	if a.Format != nil {
-		d["F"] = a.Format.toDict(pageRef)
+		d["F"] = a.Format.toDictWith(pageRef, layerRef)
 	}
 	if a.Validate != nil {
-		d["V"] = a.Validate.toDict(pageRef)
+		d["V"] = a.Validate.toDictWith(pageRef, layerRef)
 	}
 	if a.Calculate != nil {
-		d["C"] = a.Calculate.toDict(pageRef)
+		d["C"] = a.Calculate.toDictWith(pageRef, layerRef)
 	}
 	return d
 }
@@ -257,8 +291,13 @@ func (d *Document) SetCatalogActions(aa *CatalogActions) {
 		d.catalogActions = nil
 		return
 	}
-	cp := *aa
-	d.catalogActions = &cp
+	d.catalogActions = &CatalogActions{
+		WillClose: cloneActionWithDoc(aa.WillClose, d),
+		WillSave:  cloneActionWithDoc(aa.WillSave, d),
+		DidSave:   cloneActionWithDoc(aa.DidSave, d),
+		WillPrint: cloneActionWithDoc(aa.WillPrint, d),
+		DidPrint:  cloneActionWithDoc(aa.DidPrint, d),
+	}
 }
 
 // SetPageActions sets page-level additional actions (/Page /AA).
@@ -268,8 +307,10 @@ func (p *Page) SetPageActions(aa *PageActions) {
 		p.pageActions = nil
 		return
 	}
-	cp := *aa
-	p.pageActions = &cp
+	p.pageActions = &PageActions{
+		Open:  cloneActionWithDoc(aa.Open, p.doc),
+		Close: cloneActionWithDoc(aa.Close, p.doc),
+	}
 }
 
 // SetCatalogActions sets or clears /Catalog /AA in an incremental update.
@@ -287,9 +328,9 @@ func (u *Updater) SetCatalogActions(aa *CatalogActions) error {
 			}
 			return nil
 		}
-		cat["AA"] = aa.toDict(pageRefFn)
+		cat["AA"] = aa.toDictWith(pageRefFn, u.layerRefLookup())
 	}
-	u.SetObject(u.refFor(catNum), cat)
+	u.set(catNum, cat)
 	return nil
 }
 
@@ -302,7 +343,7 @@ func (u *Updater) SetPageActions(page int, aa *PageActions) error {
 	if !ok {
 		return fmt.Errorf("gopdf: page %d is not an indirect object", page)
 	}
-	pDict := cloneDict(u.r.pages[page].dict)
+	pDict := cloneDict(u.pageDict(pNum, page))
 	if aa.isEmpty() {
 		delete(pDict, "AA")
 	} else {
@@ -312,8 +353,8 @@ func (u *Updater) SetPageActions(page int, aa *PageActions) error {
 			}
 			return nil
 		}
-		pDict["AA"] = aa.toDict(pageRefFn)
+		pDict["AA"] = aa.toDictWith(pageRefFn, u.layerRefLookup())
 	}
-	u.SetObject(u.refFor(pNum), pDict)
+	u.set(pNum, pDict)
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 // Image is an image registered with a Document, ready to be placed on any
 // of its pages with Page.DrawImage.
 type Image struct {
+	doc    *Document
 	index  int
 	width  int
 	height int
@@ -230,6 +231,7 @@ func jpegIsAdobe(raw []byte) bool {
 func (d *Document) addImageData(data *imageData) *Image {
 	d.images = append(d.images, data)
 	return &Image{
+		doc:    d,
 		index:  len(d.images) - 1,
 		width:  data.width,
 		height: data.height,

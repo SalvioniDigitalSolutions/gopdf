@@ -78,6 +78,31 @@ func (d *Document) writeAcroForm(ow *offsetWriter, ctx *writeCtx, fontNums []fon
 // appearance streams.
 func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	beginObj func(int), endObj func()) error {
+	return d.writeAcroFieldWithPageRef(ow, ctx, f, beginObj, endObj, nil)
+}
+
+// writeAcroFieldWithPageRef emits a field, its widget annotations and their
+// appearance streams, resolving local GoTo destinations in /A and /AA via
+// pageRefFn (mapping 0-based page index to indirect page object number).
+func (d *Document) writeAcroFieldWithPageRef(ow *offsetWriter, ctx *writeCtx, f *acroField,
+	beginObj func(int), endObj func(), pageRefFn func(int) int) error {
+
+	var litCtx writeCtx
+	if ctx != nil {
+		litCtx = *ctx
+	}
+	litCtx.refsAreLiteral = true
+
+	var resolvePage func(int) any
+	if pageRefFn != nil {
+		resolvePage = func(idx int) any {
+			if n := pageRefFn(idx); n > 0 {
+				return Ref{Num: n}
+			}
+			return nil
+		}
+	}
+	layerRefFn := d.layerRefLookup()
 
 	single := len(f.widgets) == 1
 
@@ -122,7 +147,7 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	}
 	if f.action != nil {
 		ow.str(" /A ")
-		writeValue(ow, f.action.toDict(nil), ctx)
+		writeValue(ow, f.action.toDictWith(resolvePage, layerRefFn), &litCtx)
 	}
 	if f.seedValue != nil {
 		ow.str(" /SV ")
@@ -141,7 +166,7 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	}
 	if !f.aa.isEmpty() {
 		ow.str(" /AA ")
-		writeValue(ow, f.aa.toDict(nil), ctx)
+		writeValue(ow, f.aa.toDictWith(resolvePage, layerRefFn), &litCtx)
 	}
 	if len(f.options) > 0 {
 		ow.str(" /Opt [")

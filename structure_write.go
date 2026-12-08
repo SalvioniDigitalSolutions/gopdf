@@ -148,7 +148,7 @@ func (p *Page) BeginTag(role string, opts TagOptions) *StructTag {
 	parent.children = append(parent.children, tag)
 	p.mcidTags = append(p.mcidTags, tag)
 	p.tagStack = append(p.tagStack, tag)
-	p.op("/%s <</MCID %d>> BDC", role, mcid)
+	p.op("%s <</MCID %d>> BDC", formatPDFName(role), mcid)
 	return tag
 }
 
@@ -199,8 +199,17 @@ func (p *Page) BeginArtifact(kind string) {
 	if kind == "" {
 		p.op("/Artifact BMC")
 	} else {
-		p.op("/Artifact <</Type /%s>> BDC", kind)
+		p.op("/Artifact <</Type %s>> BDC", formatPDFName(kind))
 	}
+}
+
+// formatPDFName escapes name with PDF #XX name syntax matching writeName so
+// content-stream operators stay syntactically valid even when role or artifact
+// names contain spaces, delimiters, or non-ASCII bytes.
+func formatPDFName(name string) string {
+	var b strings.Builder
+	writeName(&b, Name(name))
+	return b.String()
 }
 
 // EndArtifact closes the innermost BeginArtifact opened on this page.

@@ -106,7 +106,11 @@ type pageInfo struct {
 	rotate    int
 }
 
-const maxObjects = 1 << 23
+const (
+	maxObjects        = 1 << 23
+	maxObjStmPrealloc = 4096
+	maxObjStmEntries  = 1 << 19
+)
 
 // Open reads a PDF file from disk. Encrypted files open when they have an
 // empty user password; otherwise Open returns ErrPasswordRequired and the
@@ -202,6 +206,9 @@ func (r *Reader) load(password string) error {
 		return err // repairing cannot supply credentials
 	}
 	if rerr := r.repair(password); rerr != nil {
+		if errors.Is(rerr, ErrPasswordRequired) || errors.Is(rerr, ErrCertificateRequired) {
+			return rerr
+		}
 		return err
 	}
 	r.repaired = true
@@ -222,14 +229,18 @@ func (r *Reader) repair(password string) error {
 	r.objStms = make(map[int]*objStm)
 	r.crypt, r.encryptNum = nil, 0
 	r.pages, r.pageRefs = nil, nil
-	if err := r.reconstructXref(); err != nil {
+	if err := r.reconstructXrefWithPassword(password); err != nil {
 		return err
 	}
 	return r.finishLoad(password)
 }
 
-// finishLoad sets up decryption and walks the page tree.
-func (r *Reader) finishLoad(password string) error {
+// initCrypt configures r.crypt from r.trailer["Encrypt"] if present and not
+// yet initialized.
+func (r *Reader) initCrypt(password string) error {
+	if r.crypt != nil {
+		return nil
+	}
 	if encRef := r.trailer["Encrypt"]; encRef != nil {
 		if ref, ok := encRef.(Ref); ok {
 			r.encryptNum = ref.Num
@@ -252,6 +263,14 @@ func (r *Reader) finishLoad(password string) error {
 			}
 		}
 		r.objStms = make(map[int]*objStm)
+	}
+	return nil
+}
+
+// finishLoad sets up decryption and walks the page tree.
+func (r *Reader) finishLoad(password string) error {
+	if err := r.initCrypt(password); err != nil {
+		return err
 	}
 	return r.loadPages()
 }
@@ -714,11 +733,13 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		}
 		return t, nil
 	case *rawStream:
+		// ISO 32000-1 §7.5.8.2: cross-reference streams and their dictionary
+		// strings (such as /ID and /AuthCode /MAC) are never encrypted.
+		if r.resolve(t.dict["Type"]) == Name("XRef") {
+			return t, nil
+		}
 		if _, err := r.decryptObject(t.dict, num, gen); err != nil {
 			return nil, err
-		}
-		if r.resolveShallow(t.dict["Type"]) == Name("XRef") {
-			return t, nil
 		}
 		method, err := r.streamCryptMethod(t.dict)
 		if err != nil {
@@ -737,27 +758,43 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 // streamCryptMethod resolves the per-stream encryption method per ISO 32000-1
 // §7.4.10 (/Filter /Crypt), §7.6.5 (/EFF, /EncryptMetadata), and /StmF.
 func (r *Reader) streamCryptMethod(d Dict) (cryptMethod, error) {
+	return r.streamCryptMethodWith(d, r.resolve)
+}
+
+// streamCryptMethodWith resolves the per-stream encryption method using the
+// provided resolver (allowing Updater and Linearize to resolve indirect
+// /Filter, /DecodeParms, and /Type entries in their own object graphs).
+func (r *Reader) streamCryptMethodWith(d Dict, resolve func(any) any) (cryptMethod, error) {
+	if r.crypt == nil {
+		return cryptNone, nil
+	}
+	if resolve == nil {
+		resolve = r.resolve
+	}
+	if resolve(d["Type"]) == Name("XRef") {
+		return cryptNone, nil
+	}
 	// Check if the stream explicitly starts with a /Crypt filter.
 	var firstFilter Name
 	var firstParms Dict
-	switch f := r.resolveShallow(d["Filter"]).(type) {
+	switch f := resolve(d["Filter"]).(type) {
 	case Name:
 		firstFilter = f
-		firstParms, _ = r.resolveShallow(d["DecodeParms"]).(Dict)
+		firstParms, _ = resolve(d["DecodeParms"]).(Dict)
 	case Array:
 		if len(f) > 0 {
-			firstFilter, _ = r.resolveShallow(f[0]).(Name)
+			firstFilter, _ = resolve(f[0]).(Name)
 		}
-		if pa, ok := r.resolveShallow(d["DecodeParms"]).(Array); ok && len(pa) > 0 {
-			firstParms, _ = r.resolveShallow(pa[0]).(Dict)
-		} else if pd, ok := r.resolveShallow(d["DecodeParms"]).(Dict); ok {
+		if pa, ok := resolve(d["DecodeParms"]).(Array); ok && len(pa) > 0 {
+			firstParms, _ = resolve(pa[0]).(Dict)
+		} else if pd, ok := resolve(d["DecodeParms"]).(Dict); ok {
 			firstParms = pd
 		}
 	}
 	if firstFilter == "Crypt" {
 		cfName := Name("Identity")
 		if firstParms != nil {
-			if n, ok := r.resolveShallow(firstParms["Name"]).(Name); ok && n != "" {
+			if n, ok := resolve(firstParms["Name"]).(Name); ok && n != "" {
 				cfName = n
 			}
 		}
@@ -769,7 +806,7 @@ func (r *Reader) streamCryptMethod(d Dict) (cryptMethod, error) {
 		}
 		return cryptNone, fmt.Errorf("gopdf: unknown crypt filter /%s", cfName)
 	}
-	switch r.resolveShallow(d["Type"]) {
+	switch resolve(d["Type"]) {
 	case Name("Metadata"):
 		if !r.crypt.encryptMetadata {
 			return cryptNone, nil
@@ -778,15 +815,6 @@ func (r *Reader) streamCryptMethod(d Dict) (cryptMethod, error) {
 		return r.crypt.eff, nil
 	}
 	return r.crypt.stmF, nil
-}
-
-// resolveShallow resolves a value without recursing into the object cache,
-// avoiding reentrancy while an object is still being decrypted.
-func (r *Reader) resolveShallow(v any) any {
-	if _, ok := v.(Ref); ok {
-		return nil
-	}
-	return v
 }
 
 // refFor returns an indirect reference to object num carrying its current
@@ -798,25 +826,52 @@ func (r *Reader) refFor(num int) Ref {
 	return Ref{Num: num}
 }
 
-// resolve follows indirect references until a direct value is reached.
-func (r *Reader) resolve(v any) any {
+// refMatchesXref reports whether ref identifies a live in-use object in r.xref
+// with a matching generation number (ISO 32000-1 §7.3.10, §7.5.7).
+func (r *Reader) refMatchesXref(ref Ref) bool {
+	entry, exists := r.xref[ref.Num]
+	if !exists {
+		return false
+	}
+	if entry.inObjStm {
+		return ref.Gen == 0
+	}
+	return entry.offset >= 0 && entry.gen == ref.Gen
+}
+
+// resolveErr follows indirect references up to 32 hops, enforcing strict
+// ISO 32000-1 §7.3.10 generation matching and returning object loading errors.
+func (r *Reader) resolveErr(v any) (any, error) {
 	for i := 0; i < 32; i++ {
 		ref, ok := v.(Ref)
 		if !ok {
-			return v
+			return v, nil
 		}
-		if entry, exists := r.xref[ref.Num]; exists && !entry.inObjStm && entry.offset >= 0 && entry.gen != ref.Gen {
-			// ISO 32000-1 §7.3.10: an indirect reference whose generation does
-			// not match the current in-use xref entry resolves to null.
-			return nil
+		if entry, exists := r.xref[ref.Num]; exists {
+			if entry.inObjStm {
+				if ref.Gen != 0 {
+					return nil, nil
+				}
+			} else if entry.offset < 0 || entry.gen != ref.Gen {
+				return nil, nil
+			}
 		}
 		obj, err := r.object(ref.Num)
 		if err != nil {
-			return nil
+			return nil, err
 		}
 		v = obj
 	}
-	return nil
+	return nil, nil
+}
+
+// resolve follows indirect references until a direct value is reached.
+func (r *Reader) resolve(v any) any {
+	val, err := r.resolveErr(v)
+	if err != nil {
+		return nil
+	}
+	return val
 }
 
 // parseIndirectAt parses "N G obj ... endobj" at a byte offset, returning
@@ -863,8 +918,12 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 	start := p.pos
 
 	length, hasLen := toInt(r.resolve(dict["Length"]))
-	end := start + length
-	if !hasLen || length < 0 || end > len(r.data) || !followedByEndstream(r.data, end) {
+	validLen := hasLen && length >= 0 && length <= len(r.data)-start
+	var end int
+	if validLen {
+		end = start + length
+	}
+	if !validLen || !followedByEndstream(r.data, end) {
 		// Broken /Length: recover by scanning for endstream.
 		i := bytes.Index(r.data[start:], []byte("endstream"))
 		if i < 0 {
@@ -879,6 +938,9 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 }
 
 func followedByEndstream(data []byte, pos int) bool {
+	if pos < 0 || pos > len(data) {
+		return false
+	}
 	for pos < len(data) && isWS(data[pos]) {
 		pos++
 	}
@@ -907,16 +969,31 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 	if n < 0 || n > maxObjects || first < 0 || first > len(data) {
 		return nil, errSyntax
 	}
+	// Each "num off" pair in data[:first] requires at least 3 bytes plus a
+	// separator between pairs (4*k - 1 <= first), capping n and preventing
+	// unbounded eager pre-allocation from crafted /N values.
+	maxPairs := (first + 1) / 4
+	if n > maxPairs {
+		n = maxPairs
+	}
+	if n > maxObjStmEntries {
+		return nil, errSyntax
+	}
+	initCap := n
+	if initCap > maxObjStmPrealloc {
+		initCap = maxObjStmPrealloc
+	}
 	stm := &objStm{
 		data:       data,
 		first:      first,
-		offsets:    make(map[int]int, n),
-		byIndexNum: make([]int, 0, n),
-		byIndexOff: make([]int, 0, n),
+		offsets:    make(map[int]int, initCap),
+		byIndexNum: make([]int, 0, initCap),
+		byIndexOff: make([]int, 0, initCap),
 	}
 	if extRef, ok := raw.dict["Extends"].(Ref); ok && extRef.Num != stmNum {
 		stm.extends = extRef.Num
 	}
+	maxOff := int64(len(data) - first)
 	hp := &parser{data: data[:first]}
 	for i := 0; i < n; i++ {
 		num, err1 := hp.expectInt()
@@ -924,9 +1001,19 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 		if err1 != nil || err2 != nil {
 			break
 		}
-		stm.offsets[int(num)] = int(off)
-		stm.byIndexNum = append(stm.byIndexNum, int(num))
-		stm.byIndexOff = append(stm.byIndexOff, int(off))
+		objNum := -1
+		if num >= 0 && num <= int64(maxObjects) {
+			objNum = int(num)
+		}
+		objOff := -1
+		if off >= 0 && off < maxOff {
+			objOff = int(off)
+		}
+		if objNum >= 0 && objOff >= 0 {
+			stm.offsets[objNum] = objOff
+		}
+		stm.byIndexNum = append(stm.byIndexNum, objNum)
+		stm.byIndexOff = append(stm.byIndexOff, objOff)
 	}
 	r.objStms[stmNum] = stm
 	return stm, nil
@@ -937,6 +1024,7 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 func (r *Reader) objStmObject(stmNum, objNum, stmIdx int) (any, error) {
 	seen := make(map[int]bool)
 	cur := stmNum
+	totalEntries := 0
 	for depth := 0; cur != 0 && depth < 32; depth++ {
 		if seen[cur] {
 			break
@@ -946,13 +1034,17 @@ func (r *Reader) objStmObject(stmNum, objNum, stmIdx int) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		totalEntries += len(stm.byIndexNum)
+		if totalEntries > maxObjStmEntries {
+			return nil, errors.New("gopdf: object stream /Extends chain exceeds entry limit")
+		}
 		off := -1
 		if cur == stmNum && stmIdx >= 0 && stmIdx < len(stm.byIndexNum) && stm.byIndexNum[stmIdx] == objNum {
 			off = stm.byIndexOff[stmIdx]
 		} else if o, ok := stm.offsets[objNum]; ok {
 			off = o
 		}
-		if off >= 0 && stm.first+off < len(stm.data) {
+		if off >= 0 && stm.first >= 0 && stm.first <= len(stm.data) && off < len(stm.data)-stm.first {
 			p := &parser{data: stm.data, pos: stm.first + off, r: r}
 			v, err := p.next()
 			if err != nil {
@@ -1066,14 +1158,11 @@ func (r *Reader) mediaBox(v any) *[4]float64 {
 func (r *Reader) pageContent(page Dict) ([]byte, error) {
 	var parts [][]byte
 	appendStream := func(v any) error {
-		if ref, ok := v.(Ref); ok {
-			obj, err := r.object(ref.Num)
-			if err != nil {
-				return err
-			}
-			v = obj
+		obj, err := r.resolveErr(v)
+		if err != nil {
+			return err
 		}
-		stm, ok := v.(*rawStream)
+		stm, ok := obj.(*rawStream)
 		if !ok {
 			return nil
 		}
@@ -1084,15 +1173,19 @@ func (r *Reader) pageContent(page Dict) ([]byte, error) {
 		parts = append(parts, data)
 		return nil
 	}
-	switch c := r.resolve(page["Contents"]).(type) {
+	c, err := r.resolveErr(page["Contents"])
+	if err != nil {
+		return nil, err
+	}
+	switch ct := c.(type) {
 	case Array:
-		for _, e := range c {
+		for _, e := range ct {
 			if err := appendStream(e); err != nil {
 				return nil, err
 			}
 		}
 	default:
-		if err := appendStream(page["Contents"]); err != nil {
+		if err := appendStream(ct); err != nil {
 			return nil, err
 		}
 	}

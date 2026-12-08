@@ -1,8 +1,10 @@
 package gopdf
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 )
 
@@ -107,7 +109,7 @@ func (d *Document) buildRenditionDict(ren Rendition, depth int) Dict {
 					stmDict["Subtype"] = Name(ren.Clip.MIMEType)
 				}
 				d.raw = append(d.raw, &rawStream{dict: stmDict, data: append([]byte(nil), ren.Clip.Data...)})
-				fs["EF"] = Dict{"F": stmRef}
+				fs["EF"] = Dict{"F": stmRef, "UF": stmRef}
 			}
 			fsRef := rawRef(len(d.raw))
 			d.raw = append(d.raw, fs)
@@ -135,24 +137,48 @@ func (d *Document) buildRenditionsTree() any {
 	if len(d.renditions) == 0 {
 		return nil
 	}
-	items := append([]namedRendition(nil), d.renditions...)
-	sort.SliceStable(items, func(i, j int) bool { return items[i].key < items[j].key })
+	type encodedRendition struct {
+		keyBytes []byte
+		ren      Rendition
+	}
+	dedup := make(map[string]int, len(d.renditions))
+	items := make([]encodedRendition, 0, len(d.renditions))
+	for _, it := range d.renditions {
+		kb := textStringBytes(it.key)
+		ks := string(kb)
+		if idx, exists := dedup[ks]; exists {
+			items[idx].ren = it.ren
+			continue
+		}
+		dedup[ks] = len(items)
+		items = append(items, encodedRendition{keyBytes: kb, ren: it.ren})
+	}
+	sort.Slice(items, func(i, j int) bool { return bytes.Compare(items[i].keyBytes, items[j].keyBytes) < 0 })
 	flat := make(Array, 0, len(items)*2)
 	for _, it := range items {
 		rd := d.buildRenditionDict(it.ren, 0)
 		ref := rawRef(len(d.raw))
 		d.raw = append(d.raw, rd)
-		flat = append(flat, String(textStringBytes(it.key)), ref)
+		flat = append(flat, String(it.keyBytes), ref)
 	}
 	tree := rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{"Names": flat})
 	return tree
 }
 
-func parseRenditionDict(r *Reader, v any, depth int) (Rendition, bool) {
-	if depth > 6 {
+const maxRenditionNodes = 512
+
+func parseRenditionDict(r *Reader, v any, depth int, visited map[Ref]bool, budget *int) (Rendition, bool) {
+	if depth > 6 || r == nil || budget == nil || *budget <= 0 {
 		return Rendition{}, false
 	}
+	if ref, ok := v.(Ref); ok {
+		if visited[ref] {
+			return Rendition{}, false
+		}
+		visited[ref] = true
+	}
+	*budget--
 	d, ok := r.resolve(v).(Dict)
 	if !ok {
 		return Rendition{}, false
@@ -166,7 +192,10 @@ func parseRenditionDict(r *Reader, v any, depth int) (Rendition, bool) {
 	}
 	if ren.Type == "SR" {
 		for _, sub := range arrayOf(r, d["R"]) {
-			if sr, ok := parseRenditionDict(r, sub, depth+1); ok {
+			if *budget <= 0 {
+				break
+			}
+			if sr, ok := parseRenditionDict(r, sub, depth+1, visited, budget); ok {
 				ren.SubRenditions = append(ren.SubRenditions, sr)
 			}
 		}
@@ -225,8 +254,12 @@ func (r *Reader) Renditions() map[string]Rendition {
 		return nil
 	}
 	out := make(map[string]Rendition, len(entries))
+	budget := maxRenditionNodes
 	for _, e := range entries {
-		if ren, ok := parseRenditionDict(r, e.value, 0); ok {
+		if budget <= 0 {
+			break
+		}
+		if ren, ok := parseRenditionDict(r, e.value, 0, make(map[Ref]bool), &budget); ok {
 			out[e.key] = ren
 		}
 	}
@@ -245,10 +278,13 @@ func (p *Page) AddScreenAnnotation(x, y, w, h float64, title string, action *Act
 	if title != "" {
 		d["T"] = String(textStringBytes(title))
 	}
-	if action != nil {
-		d["A"] = action.toDict(nil)
-	}
-	p.annots = append(p.annots, &pendingAnnot{dict: d, bbox: [4]float64{0, 0, w, h}})
+	p.annots = append(p.annots, &pendingAnnot{
+		dict:   d,
+		bbox:   [4]float64{0, 0, w, h},
+		action: cloneActionWithDoc(action, p.doc),
+		aa:     cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:    p.doc,
+	})
 }
 
 // --- 13.3 Sounds & 13.4 Movies ---
@@ -305,7 +341,12 @@ func (p *Page) AddSoundAnnotation(x, y, w, h float64, sound SoundObject, opts No
 	d := annotBase(AnnotSound, rect, sound.Description, opts, opts.Color)
 	d["Sound"] = sndRef
 	d["Name"] = Name("Speaker")
-	p.annots = append(p.annots, &pendingAnnot{dict: d, bbox: [4]float64{0, 0, w, h}})
+	p.annots = append(p.annots, &pendingAnnot{
+		dict: d,
+		bbox: [4]float64{0, 0, w, h},
+		aa:   cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:  p.doc,
+	})
 	return nil
 }
 
@@ -411,7 +452,12 @@ func (p *Page) AddMovieAnnotation(x, y, w, h float64, movie MovieObject, opts No
 	if len(act) > 0 {
 		d["A"] = act
 	}
-	p.annots = append(p.annots, &pendingAnnot{dict: d, bbox: [4]float64{0, 0, w, h}})
+	p.annots = append(p.annots, &pendingAnnot{
+		dict: d,
+		bbox: [4]float64{0, 0, w, h},
+		aa:   cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:  p.doc,
+	})
 	return nil
 }
 
@@ -445,7 +491,9 @@ func (r *Reader) PageMovies(page int) ([]MovieAnnotation, error) {
 					ma.Movie.File = decodeTextString(fs)
 				}
 			}
-			if asp := floatArray(r, md["Aspect"]); len(asp) >= 2 {
+			if asp := floatArray(r, md["Aspect"]); len(asp) >= 2 &&
+				!math.IsNaN(asp[0]) && !math.IsInf(asp[0], 0) &&
+				!math.IsNaN(asp[1]) && !math.IsInf(asp[1], 0) {
 				ma.Movie.Aspect = [2]int{int(asp[0]), int(asp[1])}
 			}
 			ma.Movie.Rotate, _ = toInt(r.resolve(md["Rotate"]))
@@ -495,8 +543,23 @@ func (d *Document) buildAltPresentationsTree() any {
 	if len(d.altPresentations) == 0 {
 		return nil
 	}
-	items := append([]namedAltPres(nil), d.altPresentations...)
-	sort.SliceStable(items, func(i, j int) bool { return items[i].key < items[j].key })
+	type encodedAltPres struct {
+		keyBytes []byte
+		ap       AlternatePresentation
+	}
+	dedup := make(map[string]int, len(d.altPresentations))
+	items := make([]encodedAltPres, 0, len(d.altPresentations))
+	for _, it := range d.altPresentations {
+		kb := textStringBytes(it.key)
+		ks := string(kb)
+		if idx, exists := dedup[ks]; exists {
+			items[idx].ap = it.ap
+			continue
+		}
+		dedup[ks] = len(items)
+		items = append(items, encodedAltPres{keyBytes: kb, ap: it.ap})
+	}
+	sort.Slice(items, func(i, j int) bool { return bytes.Compare(items[i].keyBytes, items[j].keyBytes) < 0 })
 	flat := make(Array, 0, len(items)*2)
 	for _, it := range items {
 		tp := it.ap.Type
@@ -508,11 +571,41 @@ func (d *Document) buildAltPresentationsTree() any {
 			dict["Subtype"] = Name(it.ap.Subtype)
 		}
 		if len(it.ap.Resources) > 0 {
-			resArr := make(Array, len(it.ap.Resources))
-			for i, rn := range it.ap.Resources {
-				resArr[i] = String(textStringBytes(rn))
+			var startRes []byte
+			resDedup := make(map[string]struct{}, len(it.ap.Resources))
+			resKeys := make([][]byte, 0, len(it.ap.Resources))
+			for _, rn := range it.ap.Resources {
+				if rn == "" {
+					continue
+				}
+				kb := textStringBytes(rn)
+				if startRes == nil {
+					startRes = kb
+				}
+				ks := string(kb)
+				if _, exists := resDedup[ks]; exists {
+					continue
+				}
+				resDedup[ks] = struct{}{}
+				resKeys = append(resKeys, kb)
 			}
-			dict["Resources"] = Dict{"Names": resArr}
+			sort.Slice(resKeys, func(i, j int) bool { return bytes.Compare(resKeys[i], resKeys[j]) < 0 })
+			if len(resKeys) > 0 {
+				resNames := make(Array, 0, len(resKeys)*2)
+				for _, kb := range resKeys {
+					fsRef := rawRef(len(d.raw))
+					d.raw = append(d.raw, Dict{
+						"Type": Name("Filespec"),
+						"F":    String(kb),
+						"UF":   String(kb),
+					})
+					resNames = append(resNames, String(kb), fsRef)
+				}
+				resTreeRef := rawRef(len(d.raw))
+				d.raw = append(d.raw, Dict{"Names": resNames})
+				dict["Resources"] = resTreeRef
+				dict["StartResource"] = String(startRes)
+			}
 		}
 		if it.ap.AutoAdvance {
 			dict["AutoAdvance"] = true
@@ -522,7 +615,7 @@ func (d *Document) buildAltPresentationsTree() any {
 		}
 		ref := rawRef(len(d.raw))
 		d.raw = append(d.raw, dict)
-		flat = append(flat, String(textStringBytes(it.key)), ref)
+		flat = append(flat, String(it.keyBytes), ref)
 	}
 	tree := rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{"Names": flat})
@@ -551,16 +644,10 @@ func (r *Reader) AlternatePresentations() map[string]AlternatePresentation {
 			ap.Type = string(tp)
 		}
 		if sub, ok := r.resolve(d["Subtype"]).(Name); ok {
-			ap.Subtype = unescapeName(string(sub))
+			ap.Subtype = string(sub)
 		}
-		if resDict, ok := r.resolve(d["Resources"]).(Dict); ok {
-			if arr, ok := r.resolve(resDict["Names"]).(Array); ok {
-				for _, elem := range arr {
-					if s, ok := r.resolve(elem).(String); ok {
-						ap.Resources = append(ap.Resources, decodeTextString(s))
-					}
-				}
-			}
+		for _, re := range r.nameTree(d["Resources"], 0) {
+			ap.Resources = append(ap.Resources, re.key)
 		}
 		ap.AutoAdvance, _ = r.resolve(d["AutoAdvance"]).(bool)
 		ap.Loop, _ = r.resolve(d["Loop"]).(bool)
@@ -681,7 +768,12 @@ func (p *Page) Add3DAnnotation(x, y, w, h float64, art Artwork3D, opts NoteOptio
 	if art.ActivationWhen != "" {
 		d["3DA"] = Dict{"A": Name(art.ActivationWhen)}
 	}
-	p.annots = append(p.annots, &pendingAnnot{dict: d, bbox: [4]float64{0, 0, w, h}})
+	p.annots = append(p.annots, &pendingAnnot{
+		dict: d,
+		bbox: [4]float64{0, 0, w, h},
+		aa:   cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:  p.doc,
+	})
 	return nil
 }
 
@@ -798,15 +890,31 @@ func (p *Page) AddRichMediaAnnotation(x, y, w, h float64, rm RichMedia, opts Not
 	if len(rm.Assets) == 0 {
 		return errors.New("gopdf: RichMedia annotation requires at least one asset")
 	}
-	assets := append([]RichMediaAsset(nil), rm.Assets...)
-	sort.SliceStable(assets, func(i, j int) bool { return assets[i].Name < assets[j].Name })
-
-	assetRefs := make(map[string]rawRef, len(assets))
-	namesArr := make(Array, 0, len(assets)*2)
-	for _, a := range assets {
+	type encodedAsset struct {
+		keyBytes []byte
+		asset    RichMediaAsset
+	}
+	dedup := make(map[string]int, len(rm.Assets))
+	assets := make([]encodedAsset, 0, len(rm.Assets))
+	for _, a := range rm.Assets {
 		if a.Name == "" {
 			return errors.New("gopdf: RichMedia asset requires a non-empty Name")
 		}
+		kb := textStringBytes(a.Name)
+		ks := string(kb)
+		if idx, exists := dedup[ks]; exists {
+			assets[idx].asset = a
+			continue
+		}
+		dedup[ks] = len(assets)
+		assets = append(assets, encodedAsset{keyBytes: kb, asset: a})
+	}
+	sort.Slice(assets, func(i, j int) bool { return bytes.Compare(assets[i].keyBytes, assets[j].keyBytes) < 0 })
+
+	assetRefs := make(map[string]rawRef, len(assets))
+	namesArr := make(Array, 0, len(assets)*2)
+	for _, it := range assets {
+		a := it.asset
 		stmRef := rawRef(len(p.doc.raw))
 		p.doc.raw = append(p.doc.raw, &rawStream{
 			dict: Dict{"Type": Name("EmbeddedFile"), "Params": Dict{"Size": int64(len(a.Data))}},
@@ -815,12 +923,12 @@ func (p *Page) AddRichMediaAnnotation(x, y, w, h float64, rm RichMedia, opts Not
 		fsRef := rawRef(len(p.doc.raw))
 		p.doc.raw = append(p.doc.raw, Dict{
 			"Type": Name("Filespec"),
-			"F":    String(textStringBytes(a.Name)),
-			"UF":   String(textStringBytes(a.Name)),
-			"EF":   Dict{"F": stmRef},
+			"F":    String(it.keyBytes),
+			"UF":   String(it.keyBytes),
+			"EF":   Dict{"F": stmRef, "UF": stmRef},
 		})
 		assetRefs[a.Name] = fsRef
-		namesArr = append(namesArr, String(textStringBytes(a.Name)), fsRef)
+		namesArr = append(namesArr, String(it.keyBytes), fsRef)
 	}
 	assetsTreeRef := rawRef(len(p.doc.raw))
 	p.doc.raw = append(p.doc.raw, Dict{"Names": namesArr})
@@ -875,7 +983,12 @@ func (p *Page) AddRichMediaAnnotation(x, y, w, h float64, rm RichMedia, opts Not
 	d := annotBase(AnnotRichMedia, rect, rm.Description, opts, opts.Color)
 	d["RichMediaContent"] = contentRef
 	d["RichMediaSettings"] = settingsRef
-	p.annots = append(p.annots, &pendingAnnot{dict: d, bbox: [4]float64{0, 0, w, h}})
+	p.annots = append(p.annots, &pendingAnnot{
+		dict: d,
+		bbox: [4]float64{0, 0, w, h},
+		aa:   cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:  p.doc,
+	})
 	return nil
 }
 

@@ -144,29 +144,18 @@ func (r *Reader) MarkedTagged() bool {
 // Structure returns the document's structure tree, or nil if it has
 // none.
 func (r *Reader) Structure() []*StructNode {
-	root, ok := r.resolve(r.Catalog()["StructTreeRoot"]).(Dict)
+	s, root, ok := r.newStructReader()
 	if !ok {
 		return nil
 	}
-	roles := map[string]string{}
-	if m, ok := r.resolve(root["RoleMap"]).(Dict); ok {
-		for k, v := range m {
-			if to, ok := r.resolve(v).(Name); ok {
-				roles[string(k)] = string(to)
-			}
-		}
-	}
-	classes := map[string][]StructAttr{}
-	if cm, ok := r.resolve(root["ClassMap"]).(Dict); ok {
-		for k, v := range cm {
-			if attrs := parseStructAttrValue(r, v); len(attrs) > 0 {
-				classes[string(k)] = attrs
-			}
-		}
-	}
-	s := &structReader{r: r, roles: roles, classes: classes, seen: map[int]bool{}}
 	return s.children(root["K"], 0)
 }
+
+const (
+	maxStructNodes  = 100000
+	maxStructItems  = 250000
+	maxStructVisits = 500000
+)
 
 // structReader walks the tree, remembering where it has been.
 type structReader struct {
@@ -174,23 +163,37 @@ type structReader struct {
 	roles   map[string]string
 	classes map[string][]StructAttr
 	seen    map[int]bool
+	nodes   int
+	items   int
+	visits  int
 }
 
 func (s *structReader) readK(v any, defaultPage int, depth int) ([]*StructNode, []structItem) {
-	if depth > 64 || v == nil {
+	if depth > 64 || v == nil || s.nodes >= maxStructNodes || s.items >= maxStructItems || s.visits >= maxStructVisits {
 		return nil, nil
 	}
+	s.visits++
 	res := s.r.resolve(v)
 	switch t := res.(type) {
 	case int64:
-		if defaultPage >= 0 {
+		if defaultPage >= 0 && s.items < maxStructItems {
+			s.items++
 			return nil, []structItem{{hasMCID: true, page: defaultPage, mcid: int(t)}}
 		}
 		return nil, nil
 	case Array:
+		if ref, ok := v.(Ref); ok {
+			if s.seen[ref.Num] {
+				return nil, nil
+			}
+			s.seen[ref.Num] = true
+		}
 		var children []*StructNode
 		var items []structItem
 		for _, e := range t {
+			if s.nodes >= maxStructNodes || s.items >= maxStructItems || s.visits >= maxStructVisits {
+				break
+			}
 			c, it := s.readK(e, defaultPage, depth+1)
 			children = append(children, c...)
 			items = append(items, it...)
@@ -199,6 +202,9 @@ func (s *structReader) readK(v any, defaultPage int, depth int) ([]*StructNode, 
 	case Dict:
 		ty := s.r.resolve(t["Type"])
 		if ty == Name("MCR") {
+			if s.items >= maxStructItems {
+				return nil, nil
+			}
 			if mcid, ok := toInt(s.r.resolve(t["MCID"])); ok {
 				pg := defaultPage
 				if pgRef, ok := t["Pg"].(Ref); ok {
@@ -209,12 +215,16 @@ func (s *structReader) readK(v any, defaultPage int, depth int) ([]*StructNode, 
 					stmRef = sr
 				}
 				if pg >= 0 || stmRef.Num != 0 {
+					s.items++
 					return nil, []structItem{{hasMCID: true, page: pg, mcid: mcid, stmRef: stmRef}}
 				}
 			}
 			return nil, nil
 		}
 		if ty == Name("OBJR") {
+			if s.items >= maxStructItems {
+				return nil, nil
+			}
 			pg := defaultPage
 			if pgRef, ok := t["Pg"].(Ref); ok {
 				pg = s.r.pageIndexOf(pgRef)
@@ -233,6 +243,7 @@ func (s *structReader) readK(v any, defaultPage int, depth int) ([]*StructNode, 
 					subtype = string(sub)
 				}
 			}
+			s.items++
 			return nil, []structItem{{
 				hasOBJR: true,
 				objRef:  StructObjectRef{Page: pg, ObjRef: objRef, Subtype: subtype},
@@ -241,12 +252,17 @@ func (s *structReader) readK(v any, defaultPage int, depth int) ([]*StructNode, 
 		if t["S"] == nil {
 			return nil, nil
 		}
+		if s.nodes >= maxStructNodes || s.items >= maxStructItems {
+			return nil, nil
+		}
 		if ref, ok := v.(Ref); ok {
 			if s.seen[ref.Num] {
 				return nil, nil
 			}
 			s.seen[ref.Num] = true
 		}
+		s.nodes++
+		s.items++
 		child := s.node(t, depth)
 		return []*StructNode{child}, []structItem{{child: child}}
 	}
@@ -273,7 +289,11 @@ func (s *structReader) node(d Dict, depth int) *StructNode {
 		}
 		return ""
 	}
-	n.ID = text("ID")
+	// Per ISO 32000-1 §14.7.2 Table 323, /ID is a byte string (matching /IDTree
+	// keys and Table /Headers entries byte-for-byte without PDFDocEncoding).
+	if rawID, ok := s.r.resolve(d["ID"]).(String); ok {
+		n.ID = string(rawID)
+	}
 	n.Title, n.Alt = text("T"), text("Alt")
 	n.ActualText = text("ActualText")
 	n.Expansion = text("E")
@@ -361,6 +381,45 @@ func (r *Reader) newStructReader() (*structReader, Dict, bool) {
 	return &structReader{r: r, roles: roles, classes: classes, seen: map[int]bool{}}, root, true
 }
 
+// idTreeLookup searches a /StructTreeRoot /IDTree name tree using raw byte
+// string keys per ISO 32000-1 §14.7.2, with cycle and node-budget protection.
+func (r *Reader) idTreeLookup(v any, target string) (any, bool) {
+	const maxIDTreeNodes = 65536
+	seen := make(map[int]bool)
+	visited := 0
+	var walk func(v any, depth int) (any, bool)
+	walk = func(v any, depth int) (any, bool) {
+		if depth > 32 || visited >= maxIDTreeNodes {
+			return nil, false
+		}
+		if ref, ok := v.(Ref); ok {
+			if seen[ref.Num] {
+				return nil, false
+			}
+			seen[ref.Num] = true
+		}
+		node, ok := r.resolve(v).(Dict)
+		if !ok {
+			return nil, false
+		}
+		visited++
+		if arr, ok := r.resolve(node["Names"]).(Array); ok {
+			for i := 0; i+1 < len(arr); i += 2 {
+				if key, ok := r.resolve(arr[i]).(String); ok && string(key) == target {
+					return arr[i+1], true
+				}
+			}
+		}
+		for _, kid := range arrayOf(r, node["Kids"]) {
+			if val, found := walk(kid, depth+1); found {
+				return val, true
+			}
+		}
+		return nil, false
+	}
+	return walk(v, 0)
+}
+
 // StructByID looks up a structure element by its /ID string via the
 // /StructTreeRoot /IDTree name tree (ISO 32000-1 §14.7.2), falling back to a
 // full tree scan if /IDTree is omitted.
@@ -373,11 +432,13 @@ func (r *Reader) StructByID(id string) *StructNode {
 		return nil
 	}
 	if idTree := root["IDTree"]; idTree != nil {
-		for _, e := range r.nameTree(idTree, 0) {
-			if e.key == id {
-				if d, ok := r.resolve(e.value).(Dict); ok && d["S"] != nil {
-					return s.node(d, 0)
+		if val, found := r.idTreeLookup(idTree, id); found {
+			if d, ok := r.resolve(val).(Dict); ok && d["S"] != nil {
+				if ref, isRef := val.(Ref); isRef {
+					s.seen[ref.Num] = true
 				}
+				s.nodes++
+				return s.node(d, 0)
 			}
 		}
 	}
@@ -423,6 +484,10 @@ func (r *Reader) StructNodeForMCID(page, mcid int) *StructNode {
 			return nil
 		}
 		if d, ok := r.resolve(arr[mcid]).(Dict); ok && d["S"] != nil {
+			if ref, isRef := arr[mcid].(Ref); isRef {
+				s.seen[ref.Num] = true
+			}
+			s.nodes++
 			return s.node(d, 0)
 		}
 		return nil
@@ -446,6 +511,10 @@ func (r *Reader) StructNodeForObject(structParent int) *StructNode {
 			continue
 		}
 		if d, ok := r.resolve(e.value).(Dict); ok && d["S"] != nil {
+			if ref, isRef := e.value.(Ref); isRef {
+				s.seen[ref.Num] = true
+			}
+			s.nodes++
 			return s.node(d, 0)
 		}
 		return nil
@@ -491,6 +560,7 @@ func (r *Reader) StructText() string {
 		}
 		return c
 	}
+	stmFallbackCache := make(map[Ref]map[int]string)
 	mcidText := func(it structItem) string {
 		if it.stmRef.Num != 0 {
 			if it.page >= 0 {
@@ -498,41 +568,80 @@ func (r *Reader) StructText() string {
 					return sm[it.mcid]
 				}
 			}
-			// Fallback: extract directly from the Form XObject stream if /Pg was omitted.
-			if stm, ok := r.resolve(it.stmRef).(*rawStream); ok {
-				if data, err := r.decodeStream(stm.dict, stm.data); err == nil {
-					ex := &textExtractor{
-						r:          r,
-						lastY:      math.Inf(1),
-						visited:    make(map[Ref]bool),
-						mcidMode:   true,
-						mcidBuf:    make(map[int]*strings.Builder),
-						mcidStmBuf: make(map[Ref]map[int]*strings.Builder),
-						activeStm:  it.stmRef,
-					}
-					ex.run(data, stm.dict["Resources"], identityMatrix, 0)
-					if b := ex.mcidStmBuf[it.stmRef][it.mcid]; b != nil {
-						return b.String()
+			// Fallback: extract directly from the Form XObject stream once if /Pg was omitted.
+			sm, cached := stmFallbackCache[it.stmRef]
+			if !cached {
+				if stm, ok := r.resolve(it.stmRef).(*rawStream); ok {
+					if data, err := r.decodeStream(stm.dict, stm.data); err == nil {
+						ex := &textExtractor{
+							r:          r,
+							lastY:      math.Inf(1),
+							visited:    make(map[Ref]bool),
+							mcidMode:   true,
+							mcidBuf:    make(map[int]*strings.Builder),
+							mcidStmBuf: make(map[Ref]map[int]*strings.Builder),
+							activeStm:  it.stmRef,
+						}
+						ex.run(data, stm.dict["Resources"], identityMatrix, 0)
+						if inner := ex.mcidStmBuf[it.stmRef]; len(inner) > 0 {
+							sm = make(map[int]string, len(inner))
+							for id, b := range inner {
+								sm[id] = b.String()
+							}
+						}
 					}
 				}
+				stmFallbackCache[it.stmRef] = sm
 			}
-			return ""
+			return sm[it.mcid]
 		}
 		return loadPage(it.page).page[it.mcid]
 	}
-	var b []string
+	var out strings.Builder
+	full := false
+	writePart := func(s string) {
+		if s == "" || full {
+			return
+		}
+		sep := 0
+		if out.Len() > 0 {
+			sep = 1
+		}
+		rem := maxExtractedText - out.Len() - sep
+		if rem <= 0 {
+			full = true
+			return
+		}
+		if len(s) > rem {
+			s = truncateUTF8(s, rem)
+			full = true
+			if s == "" {
+				return
+			}
+		}
+		if sep == 1 {
+			out.WriteByte('\n')
+		}
+		out.WriteString(s)
+		if out.Len() >= maxExtractedText {
+			full = true
+		}
+	}
 	var walk func(nodes []*StructNode, depth int)
 	walk = func(nodes []*StructNode, depth int) {
-		if depth > 64 {
+		if depth > 64 || full {
 			return
 		}
 		for _, n := range nodes {
+			if full {
+				return
+			}
 			if n.ActualText != "" {
-				b = append(b, n.ActualText)
+				writePart(n.ActualText)
 				continue // the element says what it says; the glyphs below do not
 			}
 			if n.Alt != "" {
-				b = append(b, n.Alt)
+				writePart(n.Alt)
 				walk(n.Children, depth+1)
 				continue
 			}
@@ -540,20 +649,53 @@ func (r *Reader) StructText() string {
 				walk(n.Children, depth+1)
 				continue
 			}
-			var run string
+			var run strings.Builder
+			var lastByte byte
 			flush := func() {
-				if run != "" {
-					b = append(b, run)
-					run = ""
+				if run.Len() > 0 {
+					writePart(run.String())
+					run.Reset()
+					lastByte = 0
 				}
 			}
 			for _, it := range n.items {
+				if full {
+					return
+				}
 				if it.hasMCID {
+					budget := maxExtractedText - out.Len()
+					if out.Len() > 0 && budget > 0 {
+						budget--
+					}
+					if budget <= 0 || run.Len() >= budget {
+						flush()
+						full = true
+						return
+					}
 					if t := mcidText(it); t != "" {
-						if run != "" && run[len(run)-1] != ' ' && run[len(run)-1] != '\n' && t[0] != ' ' {
-							run += " "
+						if run.Len() > 0 && lastByte != ' ' && lastByte != '\n' && t[0] != ' ' {
+							if run.Len() < budget {
+								run.WriteByte(' ')
+								lastByte = ' '
+							} else {
+								flush()
+								full = true
+								return
+							}
 						}
-						run += t
+						rem := budget - run.Len()
+						if len(t) > rem {
+							t = truncateUTF8(t, rem)
+							if len(t) > 0 {
+								run.WriteString(t)
+								lastByte = t[len(t)-1]
+							}
+							flush()
+							full = true
+							return
+						}
+						run.WriteString(t)
+						lastByte = t[len(t)-1]
 					}
 				} else if it.child != nil {
 					flush()
@@ -564,18 +706,11 @@ func (r *Reader) StructText() string {
 		}
 	}
 	walk(tree, 0)
-	return joinLines(b)
+	return out.String()
 }
 
 func joinLines(parts []string) string {
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += "\n"
-		}
-		out += p
-	}
-	return out
+	return strings.Join(parts, "\n")
 }
 
 // StructOutline returns the headings a tagged document declares, in
@@ -592,6 +727,7 @@ func (r *Reader) StructOutline() []StructHeading {
 		return m[mcid]
 	}
 	var out []StructHeading
+	remaining := maxExtractedText
 	var walk func(nodes []*StructNode, depth int)
 	walk = func(nodes []*StructNode, depth int) {
 		if depth > 64 {
@@ -600,8 +736,9 @@ func (r *Reader) StructOutline() []StructHeading {
 		for _, n := range nodes {
 			if level := headingLevel(n.Role); level > 0 {
 				txt := headingText(n)
-				if txt == "" {
-					txt = nodeMCIDText(n, mcidText, 0)
+				if txt == "" && remaining > 0 {
+					txt = nodeMCIDTextBounded(n, mcidText, remaining)
+					remaining -= len(txt)
 				}
 				out = append(out, StructHeading{
 					Level: level, Text: txt, Page: n.Page,
@@ -615,25 +752,65 @@ func (r *Reader) StructOutline() []StructHeading {
 }
 
 func nodeMCIDText(n *StructNode, mcidText func(page, mcid int) string, depth int) string {
-	if n == nil || depth > 64 {
+	return nodeMCIDTextBounded(n, mcidText, maxExtractedText)
+}
+
+func nodeMCIDTextBounded(n *StructNode, mcidText func(page, mcid int) string, limit int) string {
+	if n == nil || limit <= 0 {
 		return ""
 	}
-	var out string
-	for _, it := range n.items {
-		var part string
-		if it.hasMCID {
-			part = mcidText(it.page, it.mcid)
-		} else if it.child != nil {
-			part = nodeMCIDText(it.child, mcidText, depth+1)
+	var out strings.Builder
+	var lastByte byte
+	full := false
+	var appendText func(part string)
+	appendText = func(part string) {
+		if part == "" || full {
+			return
 		}
-		if part != "" {
-			if out != "" && out[len(out)-1] != ' ' && part[0] != ' ' {
-				out += " "
+		if out.Len() > 0 && lastByte != ' ' && part[0] != ' ' {
+			if out.Len() >= limit {
+				full = true
+				return
 			}
-			out += part
+			out.WriteByte(' ')
+			lastByte = ' '
+		}
+		rem := limit - out.Len()
+		if rem <= 0 {
+			full = true
+			return
+		}
+		if len(part) > rem {
+			part = truncateUTF8(part, rem)
+			full = true
+			if part == "" {
+				return
+			}
+		}
+		out.WriteString(part)
+		lastByte = part[len(part)-1]
+		if out.Len() >= limit {
+			full = true
 		}
 	}
-	return out
+	var walk func(node *StructNode, depth int)
+	walk = func(node *StructNode, depth int) {
+		if node == nil || depth > 64 || full {
+			return
+		}
+		for _, it := range node.items {
+			if full {
+				return
+			}
+			if it.hasMCID {
+				appendText(mcidText(it.page, it.mcid))
+			} else if it.child != nil {
+				walk(it.child, depth+1)
+			}
+		}
+	}
+	walk(n, 0)
+	return out.String()
 }
 
 // StructHeading is one heading of a tagged document.
@@ -724,11 +901,11 @@ func parseStructAttrDict(r *Reader, d Dict) (StructAttr, bool) {
 				a.WritingMode = string(nm)
 			}
 		case "ColSpan":
-			if f, ok := toFloat(v); ok {
+			if f, ok := toFloat(v); ok && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f <= 1<<30 {
 				a.ColSpan = int(f)
 			}
 		case "RowSpan":
-			if f, ok := toFloat(v); ok {
+			if f, ok := toFloat(v); ok && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f <= 1<<30 {
 				a.RowSpan = int(f)
 			}
 		case "Scope":

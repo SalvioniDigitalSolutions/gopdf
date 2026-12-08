@@ -125,7 +125,10 @@ func (u *Updater) rebuildPageTree() error {
 
 	kids := make(Array, 0, len(order)+len(u.appendedPages))
 	for _, idx := range order {
-		num, _ := u.r.pageObjectNumber(idx)
+		num, ok := u.r.pageObjectNumber(idx)
+		if !ok {
+			return fmt.Errorf("gopdf: page %d is not an indirect object", idx)
+		}
 		pi := u.r.pages[idx]
 		dict := cloneDict(u.pageDict(num, idx))
 		// Attributes that used to come from an ancestor must now be
@@ -137,6 +140,11 @@ func (u *Updater) rebuildPageTree() error {
 		if _, ok := dict["MediaBox"]; !ok {
 			dict["MediaBox"] = Array{
 				pi.mediaBox[0], pi.mediaBox[1], pi.mediaBox[2], pi.mediaBox[3],
+			}
+		}
+		if _, ok := dict["CropBox"]; !ok && pi.cropBox != nil {
+			dict["CropBox"] = Array{
+				pi.cropBox[0], pi.cropBox[1], pi.cropBox[2], pi.cropBox[3],
 			}
 		}
 		if _, ok := dict["Rotate"]; !ok && pi.rotate != 0 {

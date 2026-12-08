@@ -170,12 +170,18 @@ type Layer struct {
 	// Usage holds the optional /Usage dictionary (§8.11.4.4) when present.
 	Usage *LayerUsage
 
-	// doc links back to the owning Document for SetUsage mutations.
+	// doc links back to the owning Document for SetUsage mutations and ownership checks.
 	doc *Document
+	// r links back to the owning Reader when returned by Reader.Layers().
+	r *Reader
 	// ref is the group object, once the document has one.
 	ref  rawRef
 	uref Ref
 	set  bool
+}
+
+func (l *Layer) belongsTo(d *Document) bool {
+	return l != nil && l.set && d != nil && l.doc == d
 }
 
 // SetUsage attaches an ISO 32000-1 §8.11.4.4 /Usage dictionary (View, Print,
@@ -268,10 +274,10 @@ func OCOr(es ...VisibilityExpr) VisibilityExpr {
 	return VisibilityExpr{op: "Or", operands: es}
 }
 
-func (e VisibilityExpr) toPDF() (any, error) {
+func (e VisibilityExpr) toPDF(d *Document) (any, error) {
 	if e.op == "" {
-		if e.layer == nil || !e.layer.set {
-			return nil, errors.New("gopdf: visibility expression references an invalid layer")
+		if !e.layer.belongsTo(d) {
+			return nil, errors.New("gopdf: visibility expression references an invalid or foreign layer")
 		}
 		return e.layer.ref, nil
 	}
@@ -284,7 +290,7 @@ func (e VisibilityExpr) toPDF() (any, error) {
 	arr := make(Array, 0, 1+len(e.operands))
 	arr = append(arr, Name(e.op))
 	for _, sub := range e.operands {
-		v, err := sub.toPDF()
+		v, err := sub.toPDF(d)
 		if err != nil {
 			return nil, err
 		}
@@ -297,8 +303,13 @@ func (e VisibilityExpr) toPDF() (any, error) {
 // controls visibility from multiple layers via a policy (/P) or boolean
 // visibility expression (/VE).
 type LayerMembership struct {
+	doc *Document
 	ref rawRef
 	set bool
+}
+
+func (m *LayerMembership) belongsTo(d *Document) bool {
+	return m != nil && m.set && d != nil && m.doc == d
 }
 
 // AddLayerMembership creates an /OCMD combining layers under policy.
@@ -311,12 +322,12 @@ func (d *Document) AddLayerMembership(policy VisibilityPolicy, layers ...*Layer)
 	}
 	ocgs := make(Array, 0, len(layers))
 	for _, l := range layers {
-		if l == nil || !l.set {
-			return nil, errors.New("gopdf: layer membership contains an invalid layer")
+		if !l.belongsTo(d) {
+			return nil, errors.New("gopdf: layer membership contains an invalid or foreign layer")
 		}
 		ocgs = append(ocgs, l.ref)
 	}
-	m := &LayerMembership{set: true}
+	m := &LayerMembership{doc: d, set: true}
 	m.ref = rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{
 		"Type": Name("OCMD"),
@@ -332,11 +343,11 @@ func (d *Document) AddLayerVisibilityExpr(expr VisibilityExpr) (*LayerMembership
 	if expr.op == "" {
 		return nil, errors.New("gopdf: visibility expression root must be OCNot, OCAnd, or OCOr")
 	}
-	ve, err := expr.toPDF()
+	ve, err := expr.toPDF(d)
 	if err != nil {
 		return nil, err
 	}
-	m := &LayerMembership{set: true}
+	m := &LayerMembership{doc: d, set: true}
 	m.ref = rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{
 		"Type": Name("OCMD"),
@@ -348,10 +359,10 @@ func (d *Document) AddLayerVisibilityExpr(expr VisibilityExpr) (*LayerMembership
 // BeginLayerMembership starts a run of content controlled by an /OCMD. Close
 // it with EndLayer.
 func (p *Page) BeginLayerMembership(m *LayerMembership) {
-	if m == nil || !m.set {
+	if !m.belongsTo(p.doc) {
 		return
 	}
-	name := p.doc.layerMembershipResName(m)
+	name := p.resPrefix + p.doc.layerMembershipResName(m)
 	p.op("/OC /%s BDC", name)
 	p.layerDepth++
 }
@@ -370,10 +381,10 @@ func (d *Document) layerMembershipResName(m *LayerMembership) string {
 // BeginLayer needs an EndLayer, and they may not overlap: a viewer
 // reading a stream that closes them out of order draws the wrong things.
 func (p *Page) BeginLayer(l *Layer) {
-	if l == nil || !l.set {
+	if !l.belongsTo(p.doc) {
 		return
 	}
-	name := p.doc.layerResName(l)
+	name := p.resPrefix + p.doc.layerResName(l)
 	p.op("/OC /%s BDC", name)
 	p.layerDepth++
 }
@@ -405,7 +416,7 @@ func layerName(i int) string { return fmt.Sprintf("OC%d", i) }
 // buildLayers returns the /OCProperties for the declared layers, or nil
 // if there are none. Like the other catalog trees it runs before object
 // numbers are handed out.
-func buildOCUsageApps(as []OCUsageApp) Array {
+func buildOCUsageApps(d *Document, as []OCUsageApp) Array {
 	if len(as) == 0 {
 		return nil
 	}
@@ -423,13 +434,14 @@ func buildOCUsageApps(as []OCUsageApp) Array {
 		if len(a.Layers) > 0 {
 			ocgs := make(Array, 0, len(a.Layers))
 			for _, l := range a.Layers {
-				if l != nil && l.set {
+				if l.belongsTo(d) {
 					ocgs = append(ocgs, l.ref)
 				}
 			}
-			if len(ocgs) > 0 {
-				ad["OCGs"] = ocgs
+			if len(ocgs) == 0 {
+				continue
 			}
+			ad["OCGs"] = ocgs
 		}
 		out = append(out, ad)
 	}
@@ -452,7 +464,7 @@ func (d *Document) buildLayers() any {
 	if len(off) > 0 {
 		cfg["OFF"] = off
 	}
-	if as := buildOCUsageApps(d.ocDefaultAS); len(as) > 0 {
+	if as := buildOCUsageApps(d, d.ocDefaultAS); len(as) > 0 {
 		cfg["AS"] = as
 	}
 	ocProps := Dict{"OCGs": all, "D": cfg}
@@ -472,7 +484,7 @@ func (d *Document) buildLayers() any {
 			if len(c.ON) > 0 {
 				arr := make(Array, 0, len(c.ON))
 				for _, l := range c.ON {
-					if l != nil && l.set {
+					if l.belongsTo(d) {
 						arr = append(arr, l.ref)
 					}
 				}
@@ -483,7 +495,7 @@ func (d *Document) buildLayers() any {
 			if len(c.OFF) > 0 {
 				arr := make(Array, 0, len(c.OFF))
 				for _, l := range c.OFF {
-					if l != nil && l.set {
+					if l.belongsTo(d) {
 						arr = append(arr, l.ref)
 					}
 				}
@@ -491,7 +503,7 @@ func (d *Document) buildLayers() any {
 					cd["OFF"] = arr
 				}
 			}
-			if as := buildOCUsageApps(c.AS); len(as) > 0 {
+			if as := buildOCUsageApps(d, c.AS); len(as) > 0 {
 				cd["AS"] = as
 			}
 			cfgs = append(cfgs, cd)
@@ -506,17 +518,64 @@ func (d *Document) buildLayers() any {
 // layerProperties is the /Properties entry a page's resources need, or
 // nil when no layer or membership dictionary was drawn on.
 func (d *Document) layerProperties() Dict {
+	return d.layerPropertiesPrefixed("")
+}
+
+func (d *Document) layerPropertiesPrefixed(prefix string) Dict {
 	if len(d.layerUsed) == 0 && len(d.layerMemUsed) == 0 {
 		return nil
 	}
 	out := Dict{}
 	for i, l := range d.layerUsed {
-		out[Name(layerName(i))] = l.ref
+		if l.belongsTo(d) {
+			out[Name(prefix+layerName(i))] = l.ref
+		}
 	}
 	for i, m := range d.layerMemUsed {
-		out[Name(fmt.Sprintf("OCM%d", i))] = m.ref
+		if m.belongsTo(d) {
+			out[Name(prefix+fmt.Sprintf("OCM%d", i))] = m.ref
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
+}
+
+// layerRefLookup returns a callback resolving declared layer names on d to
+// their writer-side OCG rawRefs (for SetOCGState actions).
+func (d *Document) layerRefLookup() func(string) any {
+	if d == nil || len(d.layers) == 0 {
+		return nil
+	}
+	return func(name string) any {
+		for _, l := range d.layers {
+			if l.belongsTo(d) && l.Name == name {
+				return l.ref
+			}
+		}
+		return nil
+	}
+}
+
+// layerRefLookup returns a callback resolving existing Reader layer names on u
+// to their indirect OCG Refs (for SetOCGState actions in incremental updates).
+func (u *Updater) layerRefLookup() func(string) any {
+	if u == nil || u.r == nil {
+		return nil
+	}
+	layers := u.r.Layers()
+	if len(layers) == 0 {
+		return nil
+	}
+	return func(name string) any {
+		for _, l := range layers {
+			if l.Name == name && l.uref.Num > 0 {
+				return l.uref
+			}
+		}
+		return nil
+	}
 }
 
 // --- reading and changing an existing document ---
@@ -542,7 +601,7 @@ func (r *Reader) Layers() []Layer {
 			return
 		}
 		seen[ref.Num] = true
-		l := Layer{On: !hidden[ref.Num], Usage: parseLayerUsage(r, d["Usage"]), uref: ref, set: true}
+		l := Layer{On: !hidden[ref.Num], Usage: parseLayerUsage(r, d["Usage"]), r: r, uref: ref, set: true}
 		if n, ok := r.resolve(d["Name"]).(String); ok {
 			l.Name = decodeTextString(n)
 		}
@@ -650,12 +709,13 @@ func (r *Reader) OCConfigs() []OCConfig {
 // SetLayerVisible turns a layer of an existing document on or off,
 // appended incrementally. The layer is named as Layers reports it.
 func (u *Updater) SetLayerVisible(name string, on bool) error {
-	props, ok := u.r.resolve(u.pendingValue(u.catalogEntry("OCProperties"))).(Dict)
+	props, ok := u.resolveForEdit(u.catalogEntry("OCProperties")).(Dict)
 	if !ok {
 		return errors.New("gopdf: the document has no optional content")
 	}
+	layers := u.r.Layers()
 	var target Ref
-	for _, l := range u.r.Layers() {
+	for _, l := range layers {
 		if l.Name == name {
 			target = l.uref
 		}
@@ -663,16 +723,46 @@ func (u *Updater) SetLayerVisible(name string, on bool) error {
 	if target.Num == 0 {
 		return errors.New("gopdf: no layer called " + name)
 	}
-	cfg, _ := u.r.resolve(props["D"]).(Dict)
+	cfg, _ := u.resolveForEdit(props["D"]).(Dict)
 	newCfg := cfg.Clone()
 	if newCfg == nil {
 		newCfg = Dict{}
 	}
+	// Derive each layer's current hidden state from the pending configuration
+	// rather than u.r.Layers(), so repeated SetLayerVisible calls in the same
+	// Updater preserve earlier toggles.
+	hidden := make(map[int]bool)
+	if cfg != nil {
+		if u.resolveForEdit(cfg["BaseState"]) == Name("OFF") {
+			if all, ok := u.resolveForEdit(props["OCGs"]).(Array); ok {
+				for _, e := range all {
+					if ref, ok := e.(Ref); ok {
+						hidden[ref.Num] = true
+					}
+				}
+			}
+			if onArr, ok := u.resolveForEdit(cfg["ON"]).(Array); ok {
+				for _, e := range onArr {
+					if ref, ok := e.(Ref); ok {
+						delete(hidden, ref.Num)
+					}
+				}
+			}
+		} else {
+			if offArr, ok := u.resolveForEdit(cfg["OFF"]).(Array); ok {
+				for _, e := range offArr {
+					if ref, ok := e.(Ref); ok {
+						hidden[ref.Num] = true
+					}
+				}
+			}
+		}
+	}
 	// The switched-off list is rebuilt rather than edited, since the one
 	// in the file may name the layer more than once or not at all.
 	var off Array
-	for _, l := range u.r.Layers() {
-		hide := !l.On
+	for _, l := range layers {
+		hide := hidden[l.uref.Num]
 		if l.uref == target {
 			hide = !on
 		}

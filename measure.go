@@ -2,7 +2,15 @@ package gopdf
 
 import (
 	"fmt"
+	"math"
 )
+
+func finiteFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
 
 // Measurement properties, viewports, geospatial coordinates, and PDF 2.0 3D
 // measurement dictionaries (ISO 32000-1 §12.9, ISO 32000-2 §12.9).
@@ -30,7 +38,7 @@ type NumberFormat struct {
 
 func (nf NumberFormat) toDict() Dict {
 	c := nf.ConversionFactor
-	if c == 0 {
+	if c == 0 || math.IsNaN(c) || math.IsInf(c, 0) {
 		c = 1
 	}
 	d := Dict{
@@ -212,7 +220,7 @@ func (m MeasureDict) toDict() Dict {
 		if m.Label != "" {
 			d["UT"] = String(textStringBytes(m.Label))
 		}
-		if m.Value != 0 {
+		if m.Value != 0 && !math.IsNaN(m.Value) && !math.IsInf(m.Value, 0) {
 			d["V"] = m.Value
 		}
 	default: // RL
@@ -236,9 +244,9 @@ func (m MeasureDict) toDict() Dict {
 		putNF("T", m.Angle)
 		putNF("S", m.Slope)
 		if m.Origin != nil {
-			d["O"] = Array{m.Origin[0], m.Origin[1]}
+			d["O"] = Array{finiteFloat(m.Origin[0]), finiteFloat(m.Origin[1])}
 		}
-		if m.CYX != 0 {
+		if m.CYX != 0 && !math.IsNaN(m.CYX) && !math.IsInf(m.CYX, 0) {
 			d["CYX"] = m.CYX
 		}
 	}
@@ -248,7 +256,7 @@ func (m MeasureDict) toDict() Dict {
 func floatSliceToArray(fs []float64) Array {
 	arr := make(Array, len(fs))
 	for i, f := range fs {
-		arr[i] = f
+		arr[i] = finiteFloat(f)
 	}
 	return arr
 }
@@ -389,10 +397,7 @@ func (u *Updater) SetPageViewports(page int, vps []Viewport) error {
 		return fmt.Errorf("gopdf: page %d has no indirect object number", page)
 	}
 	pi := u.r.pages[page]
-	pDict := pi.dict.Clone()
-	if existing, ok := u.changed[num].(Dict); ok {
-		pDict = existing.Clone()
-	}
+	pDict := cloneDict(u.pageDict(num, page))
 	if len(vps) == 0 {
 		delete(pDict, "VP")
 	} else {

@@ -1,8 +1,10 @@
 package gopdf
 
 import (
+	"cmp"
 	"image"
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -235,14 +237,34 @@ func fillBox(p *rasterPath, w, h int) image.Rectangle {
 	if !ok {
 		return image.Rectangle{}
 	}
-	y0 := clampInt(int(math.Floor(minY)), 0, h)
-	y1 := clampInt(int(math.Ceil(maxY))+1, 0, h)
-	x0 := clampInt(int(math.Floor(minX)), 0, w)
-	x1 := clampInt(int(math.Ceil(maxX))+1, 0, w)
+	y0 := clampFloor(minY, 0, h)
+	y1 := clampCeilPlusOne(maxY, 0, h)
+	x0 := clampFloor(minX, 0, w)
+	x1 := clampCeilPlusOne(maxX, 0, w)
 	if y0 >= y1 || x0 >= x1 {
 		return image.Rectangle{}
 	}
 	return image.Rect(x0, y0, x1, y1)
+}
+
+func clampFloor(v float64, lo, hi int) int {
+	if math.IsNaN(v) || v <= float64(lo) {
+		return lo
+	}
+	if v >= float64(hi) {
+		return hi
+	}
+	return clampInt(int(math.Floor(v)), lo, hi)
+}
+
+func clampCeilPlusOne(v float64, lo, hi int) int {
+	if math.IsNaN(v) || v < float64(lo-1) {
+		return lo
+	}
+	if v >= float64(hi-1) {
+		return hi
+	}
+	return clampInt(int(math.Ceil(v))+1, lo, hi)
 }
 
 // subScanline is where sub-scanline s of pixel row y lies.
@@ -376,15 +398,21 @@ func crossingsAt(edges []edge, y float64, out []crossing) []crossing {
 	return out
 }
 
-// sortCrossings orders crossings left to right. Insertion sort:
-// crossings per scanline are few, and they arrive nearly ordered on the
-// sort of artwork a page holds; crossings at one x keep their order.
+// sortCrossings orders crossings left to right, preserving input order for
+// ties. Uses insertion sort for small scanlines and O(n log n) stable sort
+// when a scanline has many crossings.
 func sortCrossings(out []crossing) {
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].x < out[j-1].x; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
+	if len(out) <= 32 {
+		for i := 1; i < len(out); i++ {
+			for j := i; j > 0 && out[j].x < out[j-1].x; j-- {
+				out[j], out[j-1] = out[j-1], out[j]
+			}
 		}
+		return
 	}
+	slices.SortStableFunc(out, func(a, b crossing) int {
+		return cmp.Compare(a.x, b.x)
+	})
 }
 
 // spansAt walks the crossings and adds the inside runs to the columns
@@ -420,7 +448,7 @@ func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
 
 // addSpanIn is addSpan over the columns [lo, hi) only.
 func addSpanIn(cov []float64, lo, hi int, xa, xb, weight float64) bool {
-	if xb <= xa {
+	if math.IsNaN(xa) || math.IsNaN(xb) || xb <= xa {
 		return false
 	}
 	if xa < float64(lo) {

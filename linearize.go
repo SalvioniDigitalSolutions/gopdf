@@ -121,7 +121,12 @@ func Linearize(r *Reader, w io.Writer) error {
 				walkPart4(t[k])
 			}
 		case *rawStream:
-			walkPart4(t.dict)
+			for _, k := range sortedKeys(t.dict) {
+				if k == "Pages" || k == "Length" {
+					continue
+				}
+				walkPart4(t.dict[k])
+			}
 		case Array:
 			for _, e := range t {
 				walkPart4(e)
@@ -133,6 +138,7 @@ func Linearize(r *Reader, w io.Writer) error {
 			walkPart4(v)
 		}
 	}
+	var threadElems []any
 	if threadsVal, ok := cat["Threads"]; ok {
 		if tr, ok := threadsVal.(Ref); ok && tr.Num > 0 && !inPart4[tr.Num] && tr.Num != rootRef.Num && tr.Num != origPagesNum && !isOrigPage[tr.Num] {
 			if arr, ok := r.resolve(tr).(Array); ok {
@@ -143,6 +149,7 @@ func Linearize(r *Reader, w io.Writer) error {
 		}
 		if arr, ok := threadsVal.(Array); ok {
 			for _, elem := range arr {
+				threadElems = append(threadElems, elem)
 				if tr, ok := elem.(Ref); ok && tr.Num > 0 && !inPart4[tr.Num] && tr.Num != rootRef.Num && tr.Num != origPagesNum && !isOrigPage[tr.Num] {
 					if r.resolve(tr) != nil {
 						inPart4[tr.Num] = true
@@ -198,7 +205,12 @@ func Linearize(r *Reader, w io.Writer) error {
 					walk(t[k], false)
 				}
 			case *rawStream:
-				walk(t.dict, false)
+				for _, k := range sortedKeys(t.dict) {
+					if k == "Parent" || k == "Pages" || k == "Thumb" || k == "Length" {
+						continue
+					}
+					walk(t.dict[k], false)
+				}
 			case Array:
 				for _, e := range t {
 					walk(e, false)
@@ -239,6 +251,11 @@ func Linearize(r *Reader, w io.Writer) error {
 		part6 = append(part6, num)
 	}
 
+	origStructRootNum := 0
+	if sr, ok := cat["StructTreeRoot"].(Ref); ok {
+		origStructRootNum = sr.Num
+	}
+
 	// Collect outline hierarchy objects (if /Outlines is present).
 	var outlineObjs []int
 	inOutline := make(map[int]bool)
@@ -247,22 +264,38 @@ func Linearize(r *Reader, w io.Writer) error {
 		walkOutline = func(v any) {
 			switch t := v.(type) {
 			case Ref:
-				if t.Num <= 0 || inOutline[t.Num] || inPart4[t.Num] || isOrigPage[t.Num] || t.Num == rootRef.Num {
+				if t.Num <= 0 || inOutline[t.Num] || inPart4[t.Num] || isOrigPage[t.Num] ||
+					t.Num == rootRef.Num || t.Num == origPagesNum || (origStructRootNum != 0 && t.Num == origStructRootNum) {
 					return
 				}
 				obj := r.resolve(t)
 				if obj == nil {
 					return
 				}
+				if d, ok := obj.(Dict); ok {
+					if r.resolve(d["Type"]) == Name("Pages") {
+						return
+					}
+					if _, hasLin := d["Linearized"]; hasLin {
+						return
+					}
+				}
 				inOutline[t.Num] = true
 				outlineObjs = append(outlineObjs, t.Num)
 				walkOutline(obj)
 			case Dict:
 				for _, k := range sortedKeys(t) {
-					if k == "Dest" || k == "A" || k == "SE" {
+					if k == "Pages" {
 						continue
 					}
 					walkOutline(t[k])
+				}
+			case *rawStream:
+				for _, k := range sortedKeys(t.dict) {
+					if k == "Pages" || k == "Length" {
+						continue
+					}
+					walkOutline(t.dict[k])
 				}
 			case Array:
 				for _, e := range t {
@@ -273,13 +306,16 @@ func Linearize(r *Reader, w io.Writer) error {
 		walkOutline(outRef)
 	}
 	// ISO 32000-1 §F.3.6: when PageMode is UseOutlines, the outline hierarchy
-	// belongs in Part 6 (the first-page section).
+	// belongs in Part 6 (the first-page section). Track the exact contiguous
+	// slice of outline objects actually placed so Table F.8 stays consistent.
+	var placedOutlines []int
 	outlinesInPart6 := r.resolve(cat["PageMode"]) == Name("UseOutlines") && len(outlineObjs) > 0
 	if outlinesInPart6 {
 		for _, num := range outlineObjs {
 			if !inPart6[num] {
 				inPart6[num] = true
 				part6 = append(part6, num)
+				placedOutlines = append(placedOutlines, num)
 			}
 		}
 	}
@@ -324,6 +360,7 @@ func Linearize(r *Reader, w io.Writer) error {
 			if !assigned[num] {
 				assigned[num] = true
 				part9 = append(part9, num)
+				placedOutlines = append(placedOutlines, num)
 			}
 		}
 	}
@@ -357,7 +394,12 @@ func Linearize(r *Reader, w io.Writer) error {
 				walkOther(t[k])
 			}
 		case *rawStream:
-			walkOther(t.dict)
+			for _, k := range sortedKeys(t.dict) {
+				if k == "Pages" || k == "Length" {
+					continue
+				}
+				walkOther(t.dict[k])
+			}
 		case Array:
 			for _, e := range t {
 				walkOther(e)
@@ -365,6 +407,26 @@ func Linearize(r *Reader, w io.Writer) error {
 		}
 	}
 	walkOther(cat)
+	// Part 4 thread dicts and Part 6/9 outline items are already in assigned,
+	// so walk their skipped descendants (/F bead chains, /Dest, /A, /SE) into Part 9.
+	for _, elem := range threadElems {
+		if ref, ok := elem.(Ref); ok {
+			if td := r.resolve(ref); td != nil {
+				walkOther(td)
+			}
+		} else {
+			walkOther(elem)
+		}
+	}
+	for _, oNum := range outlineObjs {
+		if od, ok := r.resolve(r.refFor(oNum)).(Dict); ok {
+			for _, k := range []Name{"Dest", "A", "SE"} {
+				if v, ok := od[k]; ok {
+					walkOther(v)
+				}
+			}
+		}
+	}
 	origInfoNum := 0
 	if ir, ok := r.trailer["Info"].(Ref); ok {
 		origInfoNum = ir.Num
@@ -434,8 +496,10 @@ func Linearize(r *Reader, w io.Writer) error {
 		rec = func(x any) any {
 			switch t := x.(type) {
 			case Ref:
-				if nn, ok := oldToNew[t.Num]; ok {
-					return Ref{Num: nn}
+				if r.refMatchesXref(t) {
+					if nn, ok := oldToNew[t.Num]; ok {
+						return Ref{Num: nn}
+					}
 				}
 				return nil
 			case Dict:
@@ -489,13 +553,17 @@ func Linearize(r *Reader, w io.Writer) error {
 		if pIdx, isPage := pageByOrig[oldNum]; isPage {
 			pd := cloneDict(r.pages[pIdx].dict)
 			delete(pd, "Thumb")
-			pd["Parent"] = Ref{Num: pagesObj}
+			delete(pd, "Parent")
 			if pd["Resources"] == nil && r.pages[pIdx].resources != nil {
 				pd["Resources"] = r.pages[pIdx].resources
 			}
 			if pd["MediaBox"] == nil {
 				mb := r.pages[pIdx].mediaBox
 				pd["MediaBox"] = Array{mb[0], mb[1], mb[2], mb[3]}
+			}
+			if pd["CropBox"] == nil && r.pages[pIdx].cropBox != nil {
+				cb := *r.pages[pIdx].cropBox
+				pd["CropBox"] = Array{cb[0], cb[1], cb[2], cb[3]}
 			}
 			if pd["Rotate"] == nil && r.pages[pIdx].rotate != 0 {
 				pd["Rotate"] = int64(r.pages[pIdx].rotate)
@@ -539,8 +607,54 @@ func Linearize(r *Reader, w io.Writer) error {
 
 	// Pre-encrypt objects once before fixed-point layout passes so AES random
 	// IVs stay byte-identical across passes (ISO 32000-1 §7.6.1, Annex F).
-	var encryptVal func(v any, num int) (any, error)
+	// Also inline any indirect references inside /Encrypt (e.g. indirect /CF,
+	// /Recipients, /O, /U, /KDFSalt) without decrypting them, and prepare
+	// ISO/TS 32004 MAC parameters when MAC protection is active.
+	var macSalt []byte
+	var macAlg MACAlgorithm
+	var writeMAC bool
 	if r.crypt != nil {
+		inlinedEncDict, ok := inlineEncryptValue(r, r.crypt.encDict, make(map[Ref]bool), 0).(Dict)
+		if !ok {
+			return errors.New("gopdf: malformed /Encrypt dictionary")
+		}
+		if s, ok := inlinedEncDict["KDFSalt"].(String); ok && len(s) >= 16 {
+			macSalt = append([]byte(nil), s...)
+		} else if len(r.crypt.kdfSalt) >= 16 {
+			macSalt = append([]byte(nil), r.crypt.kdfSalt...)
+		}
+		macReq := r.MACRequired() || len(macSalt) >= 16 || r.crypt.macAlg != MACNone
+		if macReq || r.HasMAC() {
+			if len(macSalt) < 16 {
+				return errors.New("gopdf: cannot linearize MAC-protected PDF without valid /Encrypt /KDFSalt")
+			}
+			writeMAC = true
+			if _, alg, ok := r.effectiveMACSaltAndAlg(); ok && alg != MACNone {
+				macAlg = alg
+			} else if r.crypt.macAlg != MACNone {
+				macAlg = r.crypt.macAlg
+			} else if alg := r.detectMACAlgorithm(); alg != MACNone {
+				macAlg = alg
+			} else {
+				macAlg = MACSHA256
+			}
+		}
+
+		resolveNew := func(v any) any {
+			for i := 0; i < 32; i++ {
+				ref, ok := v.(Ref)
+				if !ok {
+					return v
+				}
+				next, exists := objs[ref.Num]
+				if !exists {
+					return nil
+				}
+				v = next
+			}
+			return nil
+		}
+		var encryptVal func(v any, num int) (any, error)
 		encryptVal = func(v any, num int) (any, error) {
 			switch t := v.(type) {
 			case String:
@@ -574,7 +688,7 @@ func Linearize(r *Reader, w io.Writer) error {
 				if err != nil {
 					return nil, err
 				}
-				method, err := r.streamCryptMethod(t.dict)
+				method, err := r.streamCryptMethodWith(t.dict, resolveNew)
 				if err != nil {
 					return nil, err
 				}
@@ -587,19 +701,26 @@ func Linearize(r *Reader, w io.Writer) error {
 				return v, nil
 			}
 		}
-		for num, obj := range objs {
+		objNums := make([]int, 0, len(objs))
+		for num := range objs {
+			objNums = append(objNums, num)
+		}
+		sort.Ints(objNums)
+		encObjs := make(map[int]any, len(objs)+1)
+		for _, num := range objNums {
 			if num == encObj {
 				continue
 			}
-			ev, err := encryptVal(obj, num)
+			ev, err := encryptVal(objs[num], num)
 			if err != nil {
 				return err
 			}
-			objs[num] = ev
+			encObjs[num] = ev
 		}
 		if encObj != 0 {
-			objs[encObj] = r.crypt.encDict
+			encObjs[encObj] = inlinedEncDict
 		}
+		objs = encObjs
 	}
 
 	// Preserve trailer /ID when present (required for encrypted PDFs).
@@ -614,11 +735,11 @@ func Linearize(r *Reader, w io.Writer) error {
 
 	// Determine the PDF version header to preserve.
 	version := "1.7"
-	if bytes.HasPrefix(r.headBytes(16), []byte("%PDF-2.0")) {
+	if bytes.HasPrefix(r.headBytes(16), []byte("%PDF-2.0")) || writeMAC {
 		version = "2.0"
 	}
 	header := fmt.Sprintf("%%PDF-%s\n%%\xe2\xe3\xcf\xd3\n", version)
-	litCtx := &writeCtx{refsAreLiteral: true}
+	litCtx := &writeCtx{refsAreLiteral: true, exactReals: true}
 
 	// Helper writing one indirect object and returning its start/end offsets.
 	writeIndirect := func(buf *bytes.Buffer, num int, val any) (start, end int64) {
@@ -698,6 +819,9 @@ func Linearize(r *Reader, w io.Writer) error {
 		}
 		if idTrailer != "" {
 			buf.WriteString(idTrailer)
+		}
+		if writeMAC {
+			buf.WriteString(formatAuthCodePlaceholder())
 		}
 		fmt.Fprintf(&buf, " /Prev %010d >>\nstartxref\n0\n%%%%EOF\n", prevMainXrefStart)
 
@@ -779,12 +903,15 @@ func Linearize(r *Reader, w io.Writer) error {
 		}
 		var outFirstObj, outCount int
 		var outStart, outLen int64
-		if len(outlineObjs) > 0 {
-			outFirstObj = oldToNew[outlineObjs[0]]
-			outCount = len(outlineObjs)
-			outStart = offsets[outFirstObj]
-			lastOutObj := oldToNew[outlineObjs[len(outlineObjs)-1]]
-			outLen = ends[lastOutObj] - outStart
+		if len(placedOutlines) > 0 && len(outlineObjs) > 0 && placedOutlines[0] == outlineObjs[0] {
+			firstObj := oldToNew[placedOutlines[0]]
+			lastObj := oldToNew[placedOutlines[len(placedOutlines)-1]]
+			if ends[lastObj] > offsets[firstObj] {
+				outFirstObj = firstObj
+				outCount = len(placedOutlines)
+				outStart = offsets[firstObj]
+				outLen = ends[lastObj] - outStart
+			}
 		}
 		hintData, sharedOffset, outlineOffset := buildLinearizeHintStream(
 			nPages,
@@ -866,8 +993,62 @@ func Linearize(r *Reader, w io.Writer) error {
 		}
 	}
 
+	if writeMAC {
+		var err error
+		finalBytes, err = patchPDFMAC(append([]byte(nil), finalBytes...), r.crypt.key, macSalt, macAlg)
+		if err != nil {
+			return err
+		}
+	}
+
 	_, err := w.Write(finalBytes)
 	return err
+}
+
+// inlineEncryptValue resolves all indirect references inside an /Encrypt
+// dictionary without decrypting strings (per ISO 32000-1 §7.6.1, strings in
+// /Encrypt are never encrypted) and without mutating r.cache.
+func inlineEncryptValue(r *Reader, v any, visiting map[Ref]bool, depth int) any {
+	if depth > 16 {
+		return nil
+	}
+	switch t := v.(type) {
+	case Ref:
+		if visiting[t] || !r.refMatchesXref(t) {
+			return nil
+		}
+		entry := r.xref[t.Num]
+		var obj any
+		var err error
+		if entry.inObjStm {
+			obj, err = r.objStmObject(entry.stmNum, t.Num, entry.stmIdx)
+		} else {
+			obj, _, err = r.parseIndirectAt(entry.offset)
+		}
+		if err != nil {
+			return nil
+		}
+		visiting[t] = true
+		out := inlineEncryptValue(r, obj, visiting, depth+1)
+		delete(visiting, t)
+		return out
+	case Dict:
+		nd := make(Dict, len(t))
+		for k, val := range t {
+			nd[k] = inlineEncryptValue(r, val, visiting, depth+1)
+		}
+		return nd
+	case Array:
+		na := make(Array, len(t))
+		for i, val := range t {
+			na[i] = inlineEncryptValue(r, val, visiting, depth+1)
+		}
+		return na
+	case String:
+		return String(append([]byte(nil), t...))
+	default:
+		return v
+	}
 }
 
 // bitWriter packs unsigned big-endian bit fields MSB-first for Annex F hint tables.

@@ -220,7 +220,7 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 	for i, a := range d.alphas {
 		beginObj(rs.gsNums[i])
 		ow.printf("<< /Type /ExtGState /ca %s /CA %s", fl(a.fill), fl(a.stroke))
-		if a.blend != "" && a.blend != BlendNormal {
+		if a.blend != "" {
 			ow.str(" /BM ")
 			writeName(ow, Name(a.blend))
 		}
@@ -329,7 +329,9 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 
 	for i, icc := range d.iccSpaces {
 		beginObj(rs.iccStreamNums[i])
-		extra := fmt.Sprintf("/N %d /Alternate /%s ", icc.nComponents, icc.alternate)
+		var altBuf strings.Builder
+		writeName(&altBuf, Name(icc.alternate))
+		extra := fmt.Sprintf("/N %d /Alternate %s ", icc.nComponents, altBuf.String())
 		if err := ow.writeStream(extra, icc.profile, d.Compress); err != nil {
 			return err
 		}
@@ -346,6 +348,12 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		endObj()
 	}
 
+	var subLitCtx writeCtx
+	if ctx != nil {
+		subLitCtx = *ctx
+	}
+	subLitCtx.refsAreLiteral = true
+
 	for i, pat := range d.patterns {
 		beginObj(rs.patternNums[i])
 		paintType := 1
@@ -353,8 +361,11 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 			paintType = 2
 		}
 		var extra strings.Builder
-		fmt.Fprintf(&extra, "/Type /Pattern /PatternType 1 /PaintType %d /TilingType 1 /BBox [0 0 %s %s] /XStep %s /YStep %s /Resources << %s >> ",
-			paintType, fl(pat.w), fl(pat.h), fl(pat.w), fl(pat.h), rs.subResourceDict(-1))
+		fmt.Fprintf(&extra, "/Type /Pattern /PatternType 1 /PaintType %d /TilingType 1 /BBox [0 0 %s %s] /XStep %s /YStep %s /Resources ",
+			paintType, fl(pat.w), fl(pat.h), fl(pat.w), fl(pat.h))
+		patProps := rs.subProps(ctx, pat.mcAFProps, pat.mcAFRefs)
+		writeValue(&extra, rs.subResourceDictObj("", pat.maxXObj, i, patProps), &subLitCtx)
+		extra.WriteByte(' ')
 		if err := ow.writeStream(extra.String(), pat.content, d.Compress); err != nil {
 			return err
 		}
@@ -374,7 +385,10 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		fmt.Fprintf(&extra, "/Type /XObject /Subtype /Form /BBox [%s %s %s %s] ",
 			fl(xo.bbox[0]), fl(xo.bbox[1]), fl(xo.bbox[2]), fl(xo.bbox[3]))
 		if xo.useDocResources {
-			fmt.Fprintf(&extra, "/Resources << %s >> ", rs.subResourceDict(i))
+			extra.WriteString("/Resources ")
+			xoProps := rs.subProps(ctx, xo.mcAFProps, xo.mcAFRefs)
+			writeValue(&extra, rs.subResourceDictObj("", i, xo.maxPattern, xoProps), &subLitCtx)
+			extra.WriteByte(' ')
 		} else if xo.resources != nil {
 			extra.WriteString("/Resources ")
 			writeValue(&extra, xo.resources, ctx)
@@ -398,36 +412,83 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 	return nil
 }
 
-// subResourceDict builds a self-contained resource dictionary for patterns
-// (maxXObj = -1) or transparency group Form XObjects (maxXObj = index, so a
-// group may reference earlier nested groups without cyclic references).
-func (rs *resourceSet) subResourceDict(maxXObj int) string {
-	var b strings.Builder
-	b.WriteString("/ProcSet [/PDF /Text /ImageB /ImageC]")
-	if e := rs.entries("", "Font"); e != "" {
-		fmt.Fprintf(&b, " /Font <<%s >>", e)
+// subProps builds a /Properties dictionary combining the document's active
+// OCG/OCMD layer properties with any marked-content /AF property dicts.
+func (rs *resourceSet) subProps(ctx *writeCtx, mcAFProps []mcAFProp, mcAFRefs []rawRef) Dict {
+	var props Dict
+	if lp := rs.d.layerProperties(); len(lp) > 0 {
+		for k, v := range lp {
+			if rr, ok := v.(rawRef); ok && ctx.ref(rr) > 0 {
+				if props == nil {
+					props = Dict{}
+				}
+				props[k] = rr
+			}
+		}
 	}
-	var xobjs strings.Builder
+	for i, ref := range mcAFRefs {
+		if i < len(mcAFProps) && ctx.ref(ref) > 0 {
+			if props == nil {
+				props = Dict{}
+			}
+			props[Name(mcAFProps[i].resName)] = ref
+		}
+	}
+	return props
+}
+
+// subResourceDictObj builds a self-contained resource Dict for tiling patterns,
+// transparency group Form XObjects, and annotation appearance streams.
+// maxXObj < 0 includes all Form XObjects; maxXObj >= 0 includes indices < maxXObj.
+// maxPattern < 0 includes all tiling patterns; maxPattern >= 0 includes indices < maxPattern.
+func (rs *resourceSet) subResourceDictObj(prefix string, maxXObj, maxPattern int, props Dict) Dict {
+	res := Dict{
+		"ProcSet": Array{Name("PDF"), Name("Text"), Name("ImageB"), Name("ImageC")},
+	}
+	if fonts := rs.entryDict(prefix, "Font"); len(fonts) > 0 {
+		res["Font"] = fonts
+	}
+	xobjs := Dict{}
 	for i, num := range rs.imageNums {
-		fmt.Fprintf(&xobjs, " /I%d %d 0 R", i+1, num)
+		xobjs[Name(fmt.Sprintf("%sI%d", prefix, i+1))] = Ref{Num: num}
 	}
-	for i := 0; i < maxXObj && i < len(rs.xobjNums); i++ {
-		fmt.Fprintf(&xobjs, " /X%d %d 0 R", i+1, rs.xobjNums[i])
+	limitX := len(rs.xobjNums)
+	if maxXObj >= 0 && maxXObj < limitX {
+		limitX = maxXObj
 	}
-	if xobjs.Len() > 0 {
-		fmt.Fprintf(&b, " /XObject <<%s >>", xobjs.String())
+	for i := 0; i < limitX; i++ {
+		xobjs[Name(fmt.Sprintf("%sX%d", prefix, i+1))] = Ref{Num: rs.xobjNums[i]}
+	}
+	if len(xobjs) > 0 {
+		res["XObject"] = xobjs
 	}
 	for _, cat := range []string{"ExtGState", "Shading", "ColorSpace"} {
-		if e := rs.entries("", cat); e != "" {
-			fmt.Fprintf(&b, " /%s <<%s >>", cat, e)
+		if d := rs.entryDict(prefix, cat); len(d) > 0 {
+			res[Name(cat)] = d
 		}
 	}
-	if maxXObj >= 0 {
-		if e := rs.entries("", "Pattern"); e != "" {
-			fmt.Fprintf(&b, " /Pattern <<%s >>", e)
-		}
+	pats := Dict{}
+	limitP := len(rs.patternNums)
+	if maxPattern >= 0 && maxPattern < limitP {
+		limitP = maxPattern
 	}
-	return b.String()
+	for i := 0; i < limitP; i++ {
+		pats[Name(fmt.Sprintf("%sP%d", prefix, i+1))] = Ref{Num: rs.patternNums[i]}
+	}
+	for i, num := range rs.shadePatNums {
+		pats[Name(fmt.Sprintf("%sSP%d", prefix, i+1))] = Ref{Num: num}
+	}
+	if len(pats) > 0 {
+		res["Pattern"] = pats
+	}
+	if len(props) > 0 {
+		pCopy := make(Dict, len(props))
+		for k, v := range props {
+			pCopy[k] = v
+		}
+		res["Properties"] = pCopy
+	}
+	return res
 }
 
 func (d *Document) writeType3Font(ow *offsetWriter, t3 *Type3Font, refs fontRefs,
@@ -467,9 +528,12 @@ func (d *Document) writeType3Font(ow *offsetWriter, t3 *Type3Font, refs fontRefs
 		}
 	}
 	scale := 1.0 / t3.unitsPerEm
+	scaleStr := exactReal(scale, 64)
 	beginObj(refs.font)
-	ow.printf("<< /Type /Font /Subtype /Type3 /Name /%s /FontBBox [0 0 %s %s] /FontMatrix [%s 0 0 %s 0 0]",
-		t3.font.name, fl(t3.unitsPerEm), fl(t3.unitsPerEm), fl(scale), fl(scale))
+	ow.str("<< /Type /Font /Subtype /Type3 /Name ")
+	writeName(ow, Name(t3.font.name))
+	ow.printf(" /FontBBox [0 0 %s %s] /FontMatrix [%s 0 0 %s 0 0]",
+		fl(t3.unitsPerEm), fl(t3.unitsPerEm), scaleStr, scaleStr)
 	ow.printf(" /CharProcs << /.notdef %d 0 R", refs.notdefProc)
 	for i, g := range t3.order {
 		ow.printf(" /%s %d 0 R", g.name, refs.charProcs[i])

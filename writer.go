@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -137,6 +138,9 @@ func (ow *offsetWriter) printf(format string, args ...any) {
 // fl formats a float for a PDF content stream or object: fixed notation,
 // at most 3 decimal places, trailing zeros trimmed.
 func fl(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0"
+	}
 	s := strconv.FormatFloat(v, 'f', 3, 64)
 	s = strings.TrimRight(s, "0")
 	s = strings.TrimRight(s, ".")

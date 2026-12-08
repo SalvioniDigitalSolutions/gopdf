@@ -101,8 +101,56 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	attachTree := d.buildAttachments()
 	renditionsTree := d.buildRenditionsTree()
 	altPresTree := d.buildAltPresentationsTree()
-	webCaptureRef := d.buildWebCapture()
+	webCaptureRef, webIDSTree, webURLSTree := d.buildWebCapture()
 	catAFRefs := d.buildAFSpecs(d.associatedFiles)
+	// Include catalog Associated Files in /Names /EmbeddedFiles reusing the
+	// exact same indirect Filespec rawRefs shared with catalog /AF, sorted by
+	// encoded PDF key bytes per ISO 32000-1 §7.9.6 & ISO 32000-2 §7.6.7.
+	if len(catAFRefs) > 0 {
+		type efEntry struct {
+			key []byte
+			ref any
+		}
+		var combined []efEntry
+		seenKey := make(map[string]int)
+		addEF := func(k []byte, ref any) {
+			ks := string(k)
+			if idx, dup := seenKey[ks]; dup {
+				combined[idx].ref = ref
+				return
+			}
+			seenKey[ks] = len(combined)
+			combined = append(combined, efEntry{key: k, ref: ref})
+		}
+		if rr, ok := attachTree.(rawRef); ok && int(rr) < len(d.raw) {
+			if td, ok := d.raw[rr].(Dict); ok {
+				if flat, ok := td["Names"].(Array); ok {
+					for i := 0; i+1 < len(flat); i += 2 {
+						if ks, ok := flat[i].(String); ok {
+							addEF([]byte(ks), flat[i+1])
+						}
+					}
+				}
+			}
+		}
+		for i, afRef := range catAFRefs {
+			addEF(textStringBytes(d.associatedFiles[i].name), afRef)
+		}
+		sort.Slice(combined, func(i, j int) bool {
+			return bytes.Compare(combined[i].key, combined[j].key) < 0
+		})
+		mergedFlat := make(Array, 0, len(combined)*2)
+		for _, e := range combined {
+			mergedFlat = append(mergedFlat, String(e.key), e.ref)
+		}
+		if rr, ok := attachTree.(rawRef); ok && int(rr) < len(d.raw) {
+			d.raw[rr] = Dict{"Names": mergedFlat}
+		} else {
+			treeRef := rawRef(len(d.raw))
+			d.raw = append(d.raw, Dict{"Names": mergedFlat})
+			attachTree = treeRef
+		}
+	}
 	d.buildStructAFSpecs()
 	catIntentRefs := d.buildOutputIntentRefs(d.outputIntents)
 	pageAFRefs := make([][]rawRef, len(d.pages))
@@ -112,6 +160,12 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		pageAFRefs[i] = d.buildAFSpecs(p.associatedFiles)
 		pageMCAFRefs[i] = d.buildMarkedContentAFProps(p.mcAFProps)
 		pageIntentRefs[i] = d.buildOutputIntentRefs(p.outputIntents)
+	}
+	for _, xo := range d.xobjects {
+		xo.mcAFRefs = d.buildMarkedContentAFProps(xo.mcAFProps)
+	}
+	for _, pat := range d.patterns {
+		pat.mcAFRefs = d.buildMarkedContentAFProps(pat.mcAFProps)
 	}
 	labelTree := d.buildPageLabels()
 	layerProps := d.buildLayers()
@@ -134,8 +188,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	var flatOutlines []*flatOutline
 	if len(d.outlines) > 0 {
 		outlineRootNum = alloc()
-		var walk func(items []*Outline, parentNum int) (first, last, total int)
+		var walk func(items []*Outline, parentNum int) (first, last, visible int)
 		walk = func(items []*Outline, parentNum int) (int, int, int) {
+			if len(items) == 0 {
+				return 0, 0, 0
+			}
 			nums := make([]int, len(items))
 			entries := make([]*flatOutline, len(items))
 			for i := range items {
@@ -152,20 +209,25 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				entries[i] = e
 				flatOutlines = append(flatOutlines, e)
 			}
-			total := len(items)
+			visible := 0
 			for i, o := range items {
-				f, l, t := walk(o.children, nums[i])
-				entries[i].first, entries[i].last, entries[i].count = f, l, t
-				total += t
+				f, l, openDesc := walk(o.children, nums[i])
+				entries[i].first, entries[i].last = f, l
+				if o.closed && openDesc > 0 {
+					entries[i].count = -openDesc
+				} else {
+					entries[i].count = openDesc
+				}
+				visible++
+				if !o.closed {
+					visible += openDesc
+				}
 			}
-			if len(nums) == 0 {
-				return 0, 0, 0
-			}
-			return nums[0], nums[len(nums)-1], total
+			return nums[0], nums[len(nums)-1], visible
 		}
-		first, last, total := walk(d.outlines, outlineRootNum)
+		first, last, visible := walk(d.outlines, outlineRootNum)
 		// Stash the root's wiring in a sentinel entry written specially.
-		flatOutlines = append([]*flatOutline{{num: outlineRootNum, first: first, last: last, count: total}}, flatOutlines...)
+		flatOutlines = append([]*flatOutline{{num: outlineRootNum, first: first, last: last, count: visible}}, flatOutlines...)
 	}
 
 	// Authored form fields: one object per field, plus a separate object
@@ -347,6 +409,12 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		return nil
 	}
+	pageNumFn := func(idx int) int {
+		if idx >= 0 && idx < len(pageNums) {
+			return pageNums[idx]
+		}
+		return 0
+	}
 
 	beginObj(catalogNum)
 	ow.printf("<< /Type /Catalog /Pages %d 0 R", pagesNum)
@@ -397,7 +465,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /AcroForm ")
 		d.writeAcroForm(ow, ctx, fontNums)
 	}
-	if attachTree != nil || destsTreeNum != 0 || renditionsTree != nil || altPresTree != nil {
+	if attachTree != nil || destsTreeNum != 0 || renditionsTree != nil || altPresTree != nil || webIDSTree != nil || webURLSTree != nil {
 		ow.str(" /Names <<")
 		if attachTree != nil {
 			ow.str(" /EmbeddedFiles ")
@@ -413,6 +481,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if altPresTree != nil {
 			ow.str(" /AlternatePresentations ")
 			writeValue(ow, altPresTree, ctx)
+		}
+		if webIDSTree != nil {
+			ow.str(" /IDS ")
+			writeValue(ow, webIDSTree, ctx)
+		}
+		if webURLSTree != nil {
+			ow.str(" /URLS ")
+			writeValue(ow, webURLSTree, ctx)
 		}
 		ow.str(" >>")
 	}
@@ -624,11 +700,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			ow.printf(" /Next %d 0 R", e.next)
 		}
 		if e.first != 0 {
-			cnt := e.count
-			if e.o.closed && cnt > 0 {
-				cnt = -cnt
-			}
-			ow.printf(" /First %d 0 R /Last %d 0 R /Count %d", e.first, e.last, cnt)
+			ow.printf(" /First %d 0 R /Last %d 0 R /Count %d", e.first, e.last, e.count)
 		}
 		if e.o.color != nil {
 			ow.printf(" /C [%s]", e.o.color.components())
@@ -681,14 +753,35 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	}
 	// A layer is named in the content stream and resolved through
 	// /Properties, so a page that draws on one has to carry the entry.
+	layerPropMap := d.layerProperties()
 	layerEntries := ""
-	if props := d.layerProperties(); len(props) > 0 {
+	if len(layerPropMap) > 0 {
 		var b strings.Builder
-		for _, k := range sortedKeys(props) {
-			fmt.Fprintf(&b, " /%s %d 0 R", k, ctx.ref(props[k].(rawRef)))
+		for _, k := range sortedKeys(layerPropMap) {
+			b.WriteByte(' ')
+			writeName(&b, k)
+			fmt.Fprintf(&b, " %d 0 R", ctx.ref(layerPropMap[k].(rawRef)))
 		}
 		layerEntries = b.String()
 		res.WriteString(" /Properties <<" + layerEntries + " >>")
+	}
+
+	resolveOwnDict := func(v any) (Dict, bool) {
+		for step := 0; step < 16; step++ {
+			switch t := v.(type) {
+			case Dict:
+				return t, true
+			case rawRef:
+				if int(t) >= 0 && int(t) < len(d.raw) {
+					v = d.raw[t]
+					continue
+				}
+				return nil, false
+			default:
+				return nil, false
+			}
+		}
+		return nil, false
 	}
 
 	// writePageResources emits the resource dictionary for one page. An
@@ -697,7 +790,9 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	writePageResources := func(p *Page, pIdx int) {
 		var mcAFEntries strings.Builder
 		for idx, pObj := range pageMCAFRefs[pIdx] {
-			fmt.Fprintf(&mcAFEntries, " /%s %d 0 R", p.mcAFProps[idx].resName, rawNum(pObj))
+			mcAFEntries.WriteByte(' ')
+			writeName(&mcAFEntries, Name(p.mcAFProps[idx].resName))
+			fmt.Fprintf(&mcAFEntries, " %d 0 R", rawNum(pObj))
 		}
 		if p.ownResources == nil {
 			if mcAFEntries.Len() == 0 {
@@ -713,9 +808,35 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			return
 		}
 		ow.str("<<")
+		var prefixedLayerEntries strings.Builder
+		if len(layerPropMap) > 0 {
+			for _, lk := range sortedKeys(layerPropMap) {
+				prefixedLayerEntries.WriteByte(' ')
+				writeName(&prefixedLayerEntries, Name(p.resPrefix)+lk)
+				fmt.Fprintf(&prefixedLayerEntries, " %d 0 R", ctx.ref(layerPropMap[lk].(rawRef)))
+			}
+		}
+		propEntries := prefixedLayerEntries.String() + mcAFEntries.String()
 		for _, k := range sortedKeys(p.ownResources) {
+			if k == "Properties" && (len(layerPropMap) > 0 || len(pageMCAFRefs[pIdx]) > 0) {
+				merged := Dict{}
+				if sub, isDict := resolveOwnDict(p.ownResources[k]); isDict {
+					for sk, sv := range sub {
+						merged[sk] = sv
+					}
+				}
+				for lk, lv := range layerPropMap {
+					merged[Name(p.resPrefix)+lk] = lv
+				}
+				for idx, pObj := range pageMCAFRefs[pIdx] {
+					merged[Name(p.mcAFProps[idx].resName)] = pObj
+				}
+				ow.str(" /Properties ")
+				writeValue(ow, merged, ctx)
+				continue
+			}
 			own := ownEntries(p.resPrefix, string(k))
-			sub, isDict := p.ownResources[k].(Dict)
+			sub, isDict := resolveOwnDict(p.ownResources[k])
 			if own == "" || !isDict {
 				ow.str(" ")
 				writeName(ow, k)
@@ -743,7 +864,6 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.printf(" /%s <<%s >>", cat, own)
 			}
 		}
-		propEntries := layerEntries + mcAFEntries.String()
 		if _, exists := p.ownResources["Properties"]; !exists && propEntries != "" {
 			ow.printf(" /Properties <<%s >>", propEntries)
 		}
@@ -795,8 +915,10 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			writeValue(ow, p.pageActions.toDict(pageRefFn), &litCtx)
 		}
 		if vpArr := p.buildViewportsArray(); len(vpArr) > 0 {
+			vpCtx := *ctx
+			vpCtx.exactReals = true
 			ow.str(" /VP ")
-			writeValue(ow, vpArr, ctx)
+			writeValue(ow, vpArr, &vpCtx)
 		}
 		if piDict := buildPieceInfoDict(p.pieceInfo); len(piDict) > 0 {
 			ow.str(" /PieceInfo ")
@@ -817,7 +939,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				"DeviceColorant": Name(si.DeviceColorant),
 			}
 			if si.ColorSpace != "" {
-				siDict["ColorSpace"] = Name(si.ColorSpace)
+				siDict["ColorSpace"] = d.separationColorSpaceArray(si)
 			}
 			var pgRefs Array
 			for _, idx := range si.Pages {
@@ -915,7 +1037,37 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 
 		for _, a := range p.annots {
-			if err := writeAnnotation(ow, ctx, a, beginObj, endObj, d.Compress); err != nil {
+			if a.ap != nil && a.apResources == nil {
+				ac := *a
+				props := rs.subProps(ctx, p.mcAFProps, pageMCAFRefs[i])
+				apRes := rs.subResourceDictObj(p.resPrefix, -1, -1, props)
+				if p.resPrefix != "" {
+					// Also expose unprefixed resource names for appearance callbacks
+					// drawn on an isolated scratch Page (e.g. PrinterMark, TrapNet).
+					unpref := rs.subResourceDictObj("", -1, -1, nil)
+					for _, cat := range resourceCategories {
+						uSub, ok := unpref[Name(cat)].(Dict)
+						if !ok {
+							continue
+						}
+						if existing, ok := apRes[Name(cat)].(Dict); ok {
+							for uk, uv := range uSub {
+								if _, dup := existing[uk]; !dup {
+									existing[uk] = uv
+								}
+							}
+						} else {
+							apRes[Name(cat)] = uSub
+						}
+					}
+				}
+				ac.apResources = apRes
+				if err := writeAnnotationWithPageRef(ow, &litCtx, &ac, beginObj, endObj, d.Compress, pageNumFn); err != nil {
+					return ow.n, err
+				}
+				continue
+			}
+			if err := writeAnnotationWithPageRef(ow, ctx, a, beginObj, endObj, d.Compress, pageNumFn); err != nil {
 				return ow.n, err
 			}
 		}
@@ -945,15 +1097,32 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	}
 
 	if destsTreeNum != 0 {
-		sortedDests := append([]namedDest(nil), d.namedDests...)
-		sort.Slice(sortedDests, func(a, b int) bool { return sortedDests[a].name < sortedDests[b].name })
-		arr := make(Array, 0, len(sortedDests)*2)
-		for _, nd := range sortedDests {
+		type destEntry struct {
+			key []byte
+			val Array
+		}
+		byKey := make(map[string]destEntry, len(d.namedDests))
+		for _, nd := range d.namedDests {
 			idx, ok := pageIndex[nd.page]
 			if !ok {
 				continue
 			}
-			arr = append(arr, String(nd.name), Array{Ref{Num: pageNums[idx]}, Name("XYZ"), nil, nd.page.h - nd.y, nil})
+			kb := textStringBytes(nd.name)
+			byKey[string(kb)] = destEntry{
+				key: kb,
+				val: Array{Ref{Num: pageNums[idx]}, Name("XYZ"), nil, nd.page.h - nd.y, nil},
+			}
+		}
+		entries := make([]destEntry, 0, len(byKey))
+		for _, e := range byKey {
+			entries = append(entries, e)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].key, entries[j].key) < 0
+		})
+		arr := make(Array, 0, len(entries)*2)
+		for _, e := range entries {
+			arr = append(arr, String(e.key), e.val)
 		}
 		beginObj(destsTreeNum)
 		writeValue(ow, Dict{"Names": arr}, &litCtx)
@@ -1012,7 +1181,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	}
 
 	for _, f := range d.acroFields {
-		if err := d.writeAcroField(ow, ctx, f, beginObj, endObj); err != nil {
+		if err := d.writeAcroFieldWithPageRef(ow, ctx, f, beginObj, endObj, pageNumFn); err != nil {
 			return ow.n, err
 		}
 	}
@@ -1096,6 +1265,66 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		return int64(n), err
 	}
 	return ow.n, ow.err
+}
+
+// separationColorSpaceArray builds a valid ISO 32000-1 §8.6.6.4 / Table 364
+// (ISO 32000-2 Table 366) /Separation colour space array for /SeparationInfo.
+func (d *Document) separationColorSpaceArray(si *SeparationInfo) Array {
+	colorant := si.DeviceColorant
+	if colorant == "" {
+		colorant = "All"
+	}
+	alt := si.ColorSpace
+	var c0, c1 Array
+	switch alt {
+	case "DeviceGray", "CalGray":
+		c0 = Array{float64(1)}
+		c1 = Array{float64(0)}
+	case "DeviceRGB", "CalRGB":
+		c0 = Array{float64(1), float64(1), float64(1)}
+		switch colorant {
+		case "Cyan":
+			c1 = Array{float64(0), float64(1), float64(1)}
+		case "Magenta":
+			c1 = Array{float64(1), float64(0), float64(1)}
+		case "Yellow":
+			c1 = Array{float64(1), float64(1), float64(0)}
+		default:
+			c1 = Array{float64(0), float64(0), float64(0)}
+		}
+	default:
+		c0 = Array{float64(0), float64(0), float64(0), float64(0)}
+		switch colorant {
+		case "Cyan":
+			c1 = Array{float64(1), float64(0), float64(0), float64(0)}
+		case "Magenta":
+			c1 = Array{float64(0), float64(1), float64(0), float64(0)}
+		case "Yellow":
+			c1 = Array{float64(0), float64(0), float64(1), float64(0)}
+		case "Black":
+			c1 = Array{float64(0), float64(0), float64(0), float64(1)}
+		default:
+			c1 = Array{float64(0), float64(0), float64(0), float64(1)}
+			for _, sc := range d.spotColors {
+				if sc.name == colorant {
+					c1 = Array{sc.fallback[0], sc.fallback[1], sc.fallback[2], sc.fallback[3]}
+					break
+				}
+			}
+		}
+	}
+	return Array{
+		Name("Separation"),
+		Name(colorant),
+		Name(alt),
+		Dict{
+			"FunctionType": int64(2),
+			"Domain":       Array{int64(0), int64(1)},
+			"C0":           c0,
+			"C1":           c1,
+			"N":            int64(1),
+		},
+	}
 }
 
 // documentID derives the file identifier from the document's content, so

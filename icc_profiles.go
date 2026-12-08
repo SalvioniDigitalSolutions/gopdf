@@ -37,8 +37,9 @@ func BuildSRGBProfile() []byte {
 }
 
 // BuildCMYKProfile returns a valid, compact ICC v2.1 generic CMYK output
-// profile (with A2B0 and B2A0 8-bit CLUTs and realistic media black point)
-// suitable for /ICCBased CMYK colour spaces and PDF/X /DestOutputProfile streams.
+// profile (with all required 'prtr' tags: A2B0/1/2, B2A0/1/2, gamt, wtpt, bkpt,
+// desc, cprt) suitable for /ICCBased CMYK colour spaces and PDF/X
+// /DestOutputProfile streams.
 func BuildCMYKProfile() []byte {
 	cmykProfileOnce.Do(func() {
 		cmykProfileData = generateCMYKProfile()
@@ -282,13 +283,58 @@ func generateCMYKProfile() []byte {
 		b2a.Write(idTbl[:])
 	}
 
+	// gamt: mft1 3-in (PCS XYZ) -> 1-out (0 = in gamut, 1..255 = out of gamut), grid=3.
+	var gamt bytes.Buffer
+	gamt.WriteString("mft1")
+	gamt.Write([]byte{0, 0, 0, 0, 3, 1, grid, 0})
+	gamt.Write(mat[:])
+	for c := 0; c < 3; c++ {
+		gamt.Write(idTbl[:])
+	}
+	for xi := 0; xi < grid; xi++ {
+		x := (float64(xi) / float64(grid-1)) * u1f15
+		for yi := 0; yi < grid; yi++ {
+			y := (float64(yi) / float64(grid-1)) * u1f15
+			for zi := 0; zi < grid; zi++ {
+				z := (float64(zi) / float64(grid-1)) * u1f15
+				d65 := mat3MulVec(bradfordD50ToD65, [3]float64{x, y, z})
+				linR := 3.2404542*d65[0] - 1.5371385*d65[1] - 0.4985314*d65[2]
+				linG := -0.9692660*d65[0] + 1.8760108*d65[1] + 0.0415560*d65[2]
+				linB := 0.0556434*d65[0] - 0.2040259*d65[1] + 1.0572252*d65[2]
+				dist := 0.0
+				for _, ch := range [3]float64{linR, linG, linB} {
+					if ch < 0 {
+						dist += -ch
+					} else if ch > 1 {
+						dist += ch - 1
+					}
+				}
+				if dist <= 0.02 {
+					gamt.WriteByte(0)
+				} else {
+					q := math.Round(iccClamp01(dist) * 255.0)
+					if q < 1 {
+						q = 1
+					}
+					gamt.WriteByte(byte(q))
+				}
+			}
+		}
+	}
+	gamt.Write(idTbl[:])
+
 	return assembleICCProfile("prtr", "CMYK", "XYZ ", []iccTagEntry{
 		{sig: "desc", data: iccDescTag("GOPDF Generic CMYK")},
 		{sig: "cprt", data: iccTextTag("Public Domain")},
 		{sig: "wtpt", data: iccXYZTag(whiteD50)},
 		{sig: "bkpt", data: iccXYZTag(bkpt)},
 		{sig: "A2B0", data: a2b.Bytes()},
+		{sig: "A2B1", ref: "A2B0"},
+		{sig: "A2B2", ref: "A2B0"},
 		{sig: "B2A0", data: b2a.Bytes()},
+		{sig: "B2A1", ref: "B2A0"},
+		{sig: "B2A2", ref: "B2A0"},
+		{sig: "gamt", data: gamt.Bytes()},
 	})
 }
 

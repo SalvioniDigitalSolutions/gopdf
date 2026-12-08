@@ -3,6 +3,7 @@ package gopdf
 import (
 	"image"
 	"io"
+	"strings"
 )
 
 // Drawing new content onto a page during an incremental update.
@@ -42,8 +43,35 @@ func (u *Updater) newDrawingPage(pi pageInfo, resources Dict) *Page {
 		h:         box[3] - box[1],
 		state:     newGstate(),
 		mediaBox:  &box,
-		resPrefix: freeResourcePrefix(resources),
+		resPrefix: freeUpdaterResourcePrefix(u.r, resources),
 	}
+}
+
+// freeUpdaterResourcePrefix chooses a resource prefix that does not collide
+// with any existing Font, XObject, ExtGState, Shading, Pattern, ColorSpace,
+// or Properties name on the source page.
+func freeUpdaterResourcePrefix(r *Reader, res Dict) string {
+	used := make(map[string]bool)
+	for _, cat := range []Name{"Font", "XObject", "ExtGState", "Shading", "Pattern", "ColorSpace", "Properties"} {
+		if sub, ok := r.resolve(res[cat]).(Dict); ok {
+			for k := range sub {
+				used[string(k)] = true
+			}
+		}
+	}
+	for _, prefix := range []string{"Gp", "GpX", "GpXX", "GpXXX"} {
+		clash := false
+		for name := range used {
+			if strings.HasPrefix(name, prefix) {
+				clash = true
+				break
+			}
+		}
+		if !clash {
+			return prefix
+		}
+	}
+	return "GopdfGenerated"
 }
 
 // hasDrawing reports whether anything was drawn on this page.
@@ -52,14 +80,42 @@ func (p *UpdatablePage) hasDrawing() bool {
 }
 
 // needsResources reports whether the update created any drawing resource
-// — a font, image, graphics state or gradient — whether through drawing
-// on a page or through restyling existing text.
+// — a font, image, graphics state, gradient, pattern, color space, or layer
+// property — whether through drawing on a page or through restyling existing text.
 func (u *Updater) needsResources() bool {
 	d := u.res
 	if d == nil {
 		return false
 	}
-	return len(d.fonts)+len(d.images)+len(d.alphas)+len(d.shadings)+len(d.xobjects) > 0
+	return len(d.fonts)+len(d.images)+len(d.alphas)+len(d.shadings)+len(d.xobjects)+
+		len(d.patterns)+len(d.shadingPatterns)+len(d.spotColors)+len(d.iccSpaces)+
+		len(d.customCS)+len(d.layerUsed) > 0
+}
+
+// BeginLayer starts a run of drawn content on an existing layer belonging to
+// the document being updated, wiring its OCG reference into the page's
+// /Properties dictionary under the page's non-colliding resource prefix.
+// Foreign layers (from another Reader or Document) are rejected.
+func (p *UpdatablePage) BeginLayer(l *Layer) {
+	if p == nil || p.Page == nil || p.u == nil || l == nil || !l.set || l.r != p.u.r || l.uref.Num <= 0 {
+		return
+	}
+	d := p.u.scratch()
+	idx := -1
+	for i, seen := range d.layerUsed {
+		if seen.uref == l.uref {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		cp := *l
+		d.layerUsed = append(d.layerUsed, &cp)
+		idx = len(d.layerUsed) - 1
+	}
+	name := p.Page.resPrefix + layerName(idx)
+	p.Page.op("/OC /%s BDC", name)
+	p.Page.layerDepth++
 }
 
 // drawnContent returns the content stream for what was drawn, wrapped so
@@ -137,6 +193,24 @@ func mergeResourceDict(r *Reader, source any, rs *resourceSet,
 		}
 		merged[Name(cat)] = combined
 	}
+	if rs != nil && rs.d != nil && len(rs.d.layerUsed) > 0 {
+		combined := Dict{}
+		if existing, ok := r.resolve(merged["Properties"]).(Dict); ok {
+			for k, v := range existing {
+				combined[k] = v
+			}
+		}
+		added := false
+		for i, l := range rs.d.layerUsed {
+			if l != nil && l.uref.Num > 0 {
+				combined[Name(prefix+layerName(i))] = l.uref
+				added = true
+			}
+		}
+		if added {
+			merged["Properties"] = combined
+		}
+	}
 	if addProcSet {
 		if _, ok := merged["ProcSet"]; !ok {
 			merged["ProcSet"] = Array{
@@ -197,15 +271,143 @@ func (p *UpdatablePage) hasAnnots() bool {
 	return p.Page != nil && (len(p.Page.annots) > 0 || len(p.Page.links) > 0)
 }
 
+// apResourceDict builds a Form XObject /Resources dictionary from the updater's
+// allocated drawing resources (using unprefixed resource names matching sub-pages
+// created for annotation appearance streams).
+func (u *Updater) apResourceDict() Dict {
+	if u.rs == nil {
+		return nil
+	}
+	res := Dict{
+		"ProcSet": Array{Name("PDF"), Name("Text"), Name("ImageB"), Name("ImageC")},
+	}
+	hasAny := false
+	for _, cat := range resourceCategories {
+		if entries := u.rs.entryDict("", cat); len(entries) > 0 {
+			res[Name(cat)] = entries
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return res
+}
+
 // annotObjects writes the page's new annotations as appended objects and
 // returns references to them.
 func (u *Updater) annotObjects(p *UpdatablePage) Array {
+	pageRefFn := func(idx int) any {
+		if n, ok := u.r.pageObjectNumber(idx); ok {
+			return u.refFor(n)
+		}
+		return nil
+	}
+	layerRefFn := u.layerRefLookup()
+	targetRefFn := func(target *Page) any {
+		for _, up := range u.pages {
+			if up.Page == target {
+				if n, ok := u.r.pageObjectNumber(up.index); ok {
+					return u.refFor(n)
+				}
+			}
+		}
+		return nil
+	}
+
 	var refs Array
 	for _, l := range p.Page.links {
-		refs = append(refs, Ref{Num: u.add(linkAnnotDict(p.Page, l))})
+		refs = append(refs, Ref{Num: u.add(linkAnnotDictWith(p.Page, l, pageRefFn, layerRefFn, targetRefFn))})
 	}
-	for _, a := range p.Page.annots {
-		dict := cloneDict(a.dict)
+	if len(p.Page.annots) == 0 {
+		return refs
+	}
+
+	// Materialize any writer-side rawRef objects appended to u.res.raw (such as
+	// Sound, 3D, and RichMedia streams and helper dictionaries) into real
+	// appended objects with indirect Refs.
+	rawMap := make(map[rawRef]Ref)
+	var remapRaw func(v any) any
+	remapRaw = func(v any) any {
+		switch t := v.(type) {
+		case rawRef:
+			if ref, ok := rawMap[t]; ok {
+				return ref
+			}
+			idx := int(t)
+			if u.res == nil || idx < 0 || idx >= len(u.res.raw) {
+				return nil
+			}
+			num := u.nextID
+			u.nextID++
+			ref := Ref{Num: num}
+			rawMap[t] = ref
+			u.set(num, remapRaw(u.res.raw[idx]))
+			return ref
+		case Dict:
+			out := make(Dict, len(t))
+			for k, val := range t {
+				out[k] = remapRaw(val)
+			}
+			return out
+		case Array:
+			out := make(Array, len(t))
+			for i, elem := range t {
+				out[i] = remapRaw(elem)
+			}
+			return out
+		case *rawStream:
+			if t == nil {
+				return nil
+			}
+			nd := make(Dict, len(t.dict))
+			for k, val := range t.dict {
+				nd[k] = remapRaw(val)
+			}
+			return &rawStream{dict: nd, data: append([]byte(nil), t.data...)}
+		default:
+			return v
+		}
+	}
+
+	// Pre-allocate object numbers for every annotation so /Popup, /Parent, and
+	// /IRT cross-references resolve to real indirect Refs.
+	annotObjNums := make([]int, len(p.Page.annots))
+	annotByPtr := make(map[*pendingAnnot]int, len(p.Page.annots))
+	for i, a := range p.Page.annots {
+		num := u.nextID
+		u.nextID++
+		annotObjNums[i] = num
+		annotByPtr[a] = num
+	}
+
+	apRes := u.apResourceDict()
+	for i, a := range p.Page.annots {
+		dict, _ := remapRaw(a.dict).(Dict)
+		if dict == nil {
+			dict = Dict{}
+		}
+		if a.action != nil {
+			dict["A"] = a.action.toDictWith(pageRefFn, layerRefFn)
+		}
+		if !a.aa.isEmpty() {
+			dict["AA"] = a.aa.toDictWith(pageRefFn, layerRefFn)
+		}
+		if a.popup != nil {
+			if popNum, ok := annotByPtr[a.popup]; ok && popNum > 0 {
+				dict["Popup"] = Ref{Num: popNum}
+			}
+		}
+		if a.parent != nil {
+			if parNum, ok := annotByPtr[a.parent]; ok && parNum > 0 {
+				dict["Parent"] = Ref{Num: parNum}
+			}
+		}
+		if a.replyTo != nil {
+			if irtNum, ok := annotByPtr[a.replyTo]; ok && irtNum > 0 {
+				dict["IRT"] = Ref{Num: irtNum}
+			}
+		}
 		if a.ap != nil {
 			stream := &rawStream{
 				dict: Dict{
@@ -215,11 +417,14 @@ func (u *Updater) annotObjects(p *UpdatablePage) Array {
 				data: a.ap,
 			}
 			if a.apResources != nil {
-				stream.dict["Resources"] = a.apResources
+				stream.dict["Resources"] = remapRaw(a.apResources)
+			} else if apRes != nil {
+				stream.dict["Resources"] = apRes
 			}
 			dict["AP"] = Dict{"N": Ref{Num: u.add(stream)}}
 		}
-		refs = append(refs, Ref{Num: u.add(dict)})
+		u.set(annotObjNums[i], dict)
+		refs = append(refs, Ref{Num: annotObjNums[i]})
 	}
 	return refs
 }

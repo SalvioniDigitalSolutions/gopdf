@@ -67,14 +67,21 @@ func (e DeveloperExtension) toDict() Dict {
 	}
 }
 
+func isMultiLevelExtensionPrefix(prefix string) bool {
+	return prefix == "ISO_"
+}
+
 // AddExtension records a developer extension dictionary in the document
-// catalog's /Extensions entry (ISO 32000-1 §7.12).
+// catalog's /Extensions entry (ISO 32000-1 §7.12, ISO 32000-2 §7.12).
+// For multi-level PDF 2.0 prefixes such as "ISO_", distinct ExtensionLevels
+// coexist in an array rather than overwriting one another.
 func (d *Document) AddExtension(ext DeveloperExtension) error {
 	if ext.Prefix == "" {
 		return errors.New("gopdf: developer extension requires a non-empty Prefix")
 	}
+	multi := isMultiLevelExtensionPrefix(ext.Prefix)
 	for i := range d.extensions {
-		if d.extensions[i].Prefix == ext.Prefix {
+		if d.extensions[i].Prefix == ext.Prefix && (!multi || d.extensions[i].ExtensionLevel == ext.ExtensionLevel) {
 			d.extensions[i] = ext
 			return nil
 		}
@@ -89,23 +96,68 @@ func (d *Document) buildExtensionsDict() Dict {
 	}
 	out := make(Dict, len(d.extensions))
 	for _, ext := range d.extensions {
-		out[Name(ext.Prefix)] = ext.toDict()
+		key := Name(ext.Prefix)
+		entry := ext.toDict()
+		switch existing := out[key].(type) {
+		case nil:
+			out[key] = entry
+		case Dict:
+			out[key] = Array{existing, entry}
+		case Array:
+			out[key] = append(existing, entry)
+		default:
+			out[key] = entry
+		}
 	}
 	return out
 }
 
 // AddExtension adds or updates a developer extension entry in the catalog's
-// /Extensions dictionary incrementally.
+// /Extensions dictionary incrementally, preserving PDF 2.0 array entries
+// (such as multiple ISO_ extension levels).
 func (u *Updater) AddExtension(ext DeveloperExtension) error {
 	if ext.Prefix == "" {
 		return errors.New("gopdf: developer extension requires a non-empty Prefix")
 	}
 	var extDict Dict
-	if existing, ok := u.r.resolve(u.pendingValue(u.catalogEntry("Extensions"))).(Dict); ok {
+	if existing, ok := u.resolveForEdit(u.catalogEntry("Extensions")).(Dict); ok {
 		extDict = existing.Clone()
 	} else {
 		extDict = Dict{}
 	}
-	extDict[Name(ext.Prefix)] = ext.toDict()
+	key := Name(ext.Prefix)
+	entry := ext.toDict()
+	cur := u.resolveForEdit(extDict[key])
+	switch v := cur.(type) {
+	case Array:
+		updated := make(Array, 0, len(v)+1)
+		replaced := false
+		for _, item := range v {
+			if d, ok := u.resolveForEdit(item).(Dict); ok {
+				if lvl, ok := toInt(u.resolveForEdit(d["ExtensionLevel"])); ok && lvl == ext.ExtensionLevel {
+					if !replaced {
+						updated = append(updated, entry)
+						replaced = true
+					}
+					continue
+				}
+			}
+			updated = append(updated, item)
+		}
+		if !replaced {
+			updated = append(updated, entry)
+		}
+		extDict[key] = updated
+	case Dict:
+		if isMultiLevelExtensionPrefix(ext.Prefix) {
+			if lvl, ok := toInt(u.resolveForEdit(v["ExtensionLevel"])); !ok || lvl != ext.ExtensionLevel {
+				extDict[key] = Array{v.Clone(), entry}
+				break
+			}
+		}
+		extDict[key] = entry
+	default:
+		extDict[key] = entry
+	}
 	return u.SetCatalogEntry("Extensions", extDict)
 }

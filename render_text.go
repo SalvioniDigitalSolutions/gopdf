@@ -42,6 +42,8 @@ type type3Font struct {
 	charProcs  Dict
 	resources  any
 	names      [256]string
+	decoded    map[*rawStream][]byte
+	decodeErr  map[*rawStream]bool
 }
 
 func newGlyphState() glyphState {
@@ -103,12 +105,35 @@ func (rn *renderer) showText(s []byte, gs *renderState, ts *glyphState, res Dict
 	// ISO 32000-1 §11.7.4.4 Text Knockout (/TK true): freeze the backdrop at
 	// the first translucent or blended show-text operation inside BT...ET so
 	// overlapping glyphs in the same text object knock each other out.
-	if !quiet && gs.textKnockout && rn.knockoutBase == nil &&
-		(gs.fillAlpha < 1 || gs.strokeAlpha < 1 || gs.mode != blendNormal) {
-		base := image.NewNRGBA(image.Rect(0, 0, rn.w, rn.h))
-		copy(base.Pix, rn.dst.Pix)
-		rn.knockoutBase = base
-		rn.textKnockoutActive = true
+	// Restrict the snapshot to the active clip box and charge patternBudget.
+	paintsText := !quiet && rn.opts.IncludeText && len(s) > 0 && ts.mode != 3 && ts.mode != 7
+	needsTK := false
+	if paintsText && gs.textKnockout && rn.knockoutBase == nil {
+		switch ts.mode {
+		case 0, 4:
+			needsTK = gs.fillAlpha < 1 || gs.mode != blendNormal || ts.type3 != nil
+		case 1, 5:
+			needsTK = gs.strokeAlpha < 1 || gs.mode != blendNormal || ts.type3 != nil
+		default:
+			needsTK = gs.fillAlpha < 1 || gs.strokeAlpha < 1 || gs.mode != blendNormal || ts.type3 != nil
+		}
+	}
+	if needsTK {
+		lim := rn.paintLimit(gs.clip)
+		if !lim.Empty() {
+			if !rn.chargePattern(lim.Dx() * lim.Dy()) {
+				return
+			}
+			base := image.NewNRGBA(lim)
+			rowBytes := lim.Dx() * 4
+			for y := lim.Min.Y; y < lim.Max.Y; y++ {
+				srcOff := rn.dst.PixOffset(lim.Min.X, y)
+				dstOff := base.PixOffset(lim.Min.X, y)
+				copy(base.Pix[dstOff:dstOff+rowBytes], rn.dst.Pix[srcOff:srcOff+rowBytes])
+			}
+			rn.knockoutBase = base
+			rn.textKnockoutActive = true
+		}
 	}
 	for _, code := range textCodes(s, ts) {
 		if !quiet {
@@ -258,7 +283,7 @@ func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res 
 				} else {
 					rgb := [3]float64{float64(layer.R) / 255, float64(layer.G) / 255, float64(layer.B) / 255}
 					a := gs.fillAlpha * float64(layer.A) / 255
-					rn.paint(&lp, false, rgb, a, gs.clip, gs.mode)
+					rn.paintState(&lp, false, rgb, a, gs, gs.mode)
 				}
 			}
 			if painted {
@@ -391,12 +416,36 @@ func (rn *renderer) drawType3Glyph(code uint32, gs *renderState, ts *glyphState,
 		rn.text.missing++
 		return
 	}
-	data, err := rn.r.decodeStream(stm.dict, stm.data)
-	if err != nil {
-		rn.text.missing++
+	// Reject direct/indirect Type 3 self-recursion and bound recursive DAG fan-out
+	// before decoding or counting the glyph.
+	if depth >= maxRenderDepth || rn.activeType3[stm] || !rn.consumeSubRun(depth+1) {
 		return
 	}
+	data, cached := t3.decoded[stm]
+	if !cached {
+		if t3.decodeErr[stm] {
+			rn.text.missing++
+			return
+		}
+		var err error
+		data, err = rn.r.decodeStream(stm.dict, stm.data)
+		if err != nil {
+			if t3.decodeErr == nil {
+				t3.decodeErr = make(map[*rawStream]bool)
+			}
+			t3.decodeErr[stm] = true
+			rn.text.missing++
+			return
+		}
+		if t3.decoded == nil {
+			t3.decoded = make(map[*rawStream][]byte)
+		}
+		t3.decoded[stm] = data
+	}
 	if len(data) == 0 {
+		return
+	}
+	if !rn.chargePattern(64 + len(data)/16) {
 		return
 	}
 	rn.text.drawn++
@@ -411,11 +460,28 @@ func (rn *renderer) drawType3Glyph(code uint32, gs *renderState, ts *glyphState,
 	if glyphRes == nil {
 		glyphRes = res
 	}
+	if rn.activeType3 == nil {
+		rn.activeType3 = make(map[*rawStream]bool)
+	}
+	rn.activeType3[stm] = true
+
 	prevOpts := rn.opts
 	prevType3 := rn.inType3
 	prevIgnore := rn.ignoreColor
 	prevClip := rn.text.clip
 	prevClipAny := rn.text.clipAny
+	prevKO := rn.knockoutBase
+	prevTKO := rn.textKnockoutActive
+	defer func() {
+		delete(rn.activeType3, stm)
+		rn.opts = prevOpts
+		rn.inType3 = prevType3
+		rn.ignoreColor = prevIgnore
+		rn.text.clip = prevClip
+		rn.text.clipAny = prevClipAny
+		rn.knockoutBase = prevKO
+		rn.textKnockoutActive = prevTKO
+	}()
 
 	rn.opts.IncludeVector = true
 	rn.opts.IncludeRasterImages = true
@@ -423,14 +489,12 @@ func (rn *renderer) drawType3Glyph(code uint32, gs *renderState, ts *glyphState,
 	rn.ignoreColor = false
 	rn.text.clip = nil
 	rn.text.clipAny = false
+	// Keep an enclosing text object's knockoutBase active for the glyph's
+	// artwork, but clear textKnockoutActive so an ET inside the CharProc
+	// cannot tear down the enclosing text object's knockout backdrop.
+	rn.textKnockoutActive = false
 
 	rn.run(data, glyphRes, m, *gs, depth+1)
-
-	rn.opts = prevOpts
-	rn.inType3 = prevType3
-	rn.ignoreColor = prevIgnore
-	rn.text.clip = prevClip
-	rn.text.clipAny = prevClipAny
 }
 
 // loadType3Font reads the /FontMatrix, /CharProcs, /Encoding and /Resources
@@ -571,9 +635,9 @@ func (rn *renderer) paintColrV1(f *glyphFont, cmds []colrV1Command, m matrix, gs
 		switch cmd.kind {
 		case colrPaintSolid:
 			if cmd.useFG {
-				rn.paint(&lp, false, gs.fill, cmd.alpha, gs.clip, mode)
+				rn.paintState(&lp, false, gs.fill, cmd.alpha, gs, mode)
 			} else {
-				rn.paint(&lp, false, cmd.rgb, cmd.alpha*gs.fillAlpha, gs.clip, mode)
+				rn.paintState(&lp, false, cmd.rgb, cmd.alpha*gs.fillAlpha, gs, mode)
 			}
 		case colrPaintLinearGrad, colrPaintRadialGrad:
 			inv, ok := invert(cmd.paintMat.mul(m))
@@ -586,15 +650,14 @@ func (rn *renderer) paintColrV1(f *glyphFont, cmds []colrV1Command, m matrix, gs
 			}
 			fillPathIn(&lp, rn.w, rn.h, limit, false, func(y, x0, x1 int, cov []float64) {
 				for x := x0; x < x1; x++ {
-					a := cov[x]
-					if a <= 0 {
+					cv := cov[x]
+					if cv <= 0 {
 						continue
 					}
-					if a > 1 {
-						a = 1
+					if cv > 1 {
+						cv = 1
 					}
-					a *= gs.fillAlpha * gs.clip.at(x, y)
-					if a <= 0 {
+					if gs.clip.at(x, y) <= 0 {
 						continue
 					}
 					gx, gy := inv.apply(float64(x)+0.5, float64(y)+0.5)
@@ -612,10 +675,14 @@ func (rn *renderer) paintColrV1(f *glyphFont, cmds []colrV1Command, m matrix, gs
 					if sa <= 0 {
 						continue
 					}
+					f, q := rn.shapeOpacity(cv, gs.fillAlpha*sa, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+					if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
+						continue
+					}
 					cr := uint8(clamp01(rgb[0])*255 + 0.5)
 					cg := uint8(clamp01(rgb[1])*255 + 0.5)
 					cb := uint8(clamp01(rgb[2])*255 + 0.5)
-					rn.blended(x, y, cr, cg, cb, a*sa, mode)
+					rn.blended(x, y, cr, cg, cb, f, q, mode)
 				}
 			})
 		}
@@ -778,10 +845,13 @@ func (rn *renderer) paintColorBitmapGlyph(img image.Image, f *ttfFont, gid uint1
 			maxY = ys[i]
 		}
 	}
-	x0 := clampInt(int(math.Floor(minX)), 0, rn.w)
-	x1 := clampInt(int(math.Ceil(maxX)), 0, rn.w)
-	y0 := clampInt(int(math.Floor(minY)), 0, rn.h)
-	y1 := clampInt(int(math.Ceil(maxY)), 0, rn.h)
+	if !isFinite(minX) || !isFinite(minY) || !isFinite(maxX) || !isFinite(maxY) {
+		return false
+	}
+	x0 := clampFloor(minX, 0, rn.w)
+	x1 := clampCeilPlusOne(maxX-1, 0, rn.w)
+	y0 := clampFloor(minY, 0, rn.h)
+	y1 := clampCeilPlusOne(maxY-1, 0, rn.h)
 	if x0 >= x1 || y0 >= y1 {
 		return false
 	}
@@ -794,11 +864,20 @@ func (rn *renderer) paintColorBitmapGlyph(img image.Image, f *ttfFont, gid uint1
 			// Bitmap y=0 is top, while v=1 is top (yMax) in font space.
 			// sampleBilinearNRGBA takes normalized [0,1] coordinates.
 			c := sampleBilinearNRGBA(img, b, u, 1-v)
-			a := (float64(c.A) / 255) * gs.fillAlpha * gs.clip.at(px, py)
-			if a <= 0 {
+			if c.A == 0 {
 				continue
 			}
-			rn.blended(px, py, c.R, c.G, c.B, a, gs.mode)
+			imgA := float64(c.A) / 255
+			var f, q float64
+			if gs.alphaIsShape {
+				f, q = rn.shapeOpacity(imgA, gs.fillAlpha, gs.clip, gs.softMask, true, px, py)
+			} else {
+				f, q = rn.shapeOpacity(1, gs.fillAlpha*imgA, gs.clip, gs.softMask, false, px, py)
+			}
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
+				continue
+			}
+			rn.blended(px, py, c.R, c.G, c.B, f, q, gs.mode)
 		}
 	}
 	return true

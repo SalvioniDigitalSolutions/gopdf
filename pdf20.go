@@ -105,12 +105,17 @@ func (d *Document) buildAFSpecs(list []pendingAssociated) []rawRef {
 		stmRef := rawRef(len(d.raw))
 		d.raw = append(d.raw, &rawStream{dict: stmDict, data: af.data})
 
+		rel := af.relationship
+		if rel == "" {
+			rel = AFUnspecified
+		}
+		nameBytes := String(textStringBytes(af.name))
 		spec := Dict{
 			"Type":           Name("Filespec"),
-			"F":              String(textStringBytes(af.name)),
-			"UF":             String(textStringBytes(af.name)),
+			"F":              nameBytes,
+			"UF":             nameBytes,
 			"EF":             Dict{"F": stmRef, "UF": stmRef},
-			"AFRelationship": Name(string(af.relationship)),
+			"AFRelationship": Name(string(rel)),
 		}
 		if af.description != "" {
 			spec["Desc"] = String(textStringBytes(af.description))
@@ -150,26 +155,36 @@ func (r *Reader) PageAssociatedFiles(page int) ([]AssociatedFile, error) {
 	return r.readAFArray(r.pages[page].dict["AF"], page), nil
 }
 
-func (r *Reader) readAFArray(v any, page int) []AssociatedFile {
-	arr, ok := r.resolve(v).(Array)
+func (r *Reader) readAFOne(v any, page int) (AssociatedFile, bool) {
+	att, ok := r.attachment(v, page)
 	if !ok {
-		return nil
+		return AssociatedFile{}, false
 	}
-	var out []AssociatedFile
-	for _, item := range arr {
-		att, ok := r.attachment(item, page)
-		if !ok {
-			continue
+	rel := AFUnspecified
+	if spec, ok := r.resolve(v).(Dict); ok {
+		if n, ok := r.resolve(spec["AFRelationship"]).(Name); ok {
+			rel = AFRelationship(n)
 		}
-		rel := AFUnspecified
-		if spec, ok := r.resolve(item).(Dict); ok {
-			if n, ok := r.resolve(spec["AFRelationship"]).(Name); ok {
-				rel = AFRelationship(n)
+	}
+	return AssociatedFile{Attachment: att, Relationship: rel}, true
+}
+
+func (r *Reader) readAFArray(v any, page int) []AssociatedFile {
+	switch resolved := r.resolve(v).(type) {
+	case Array:
+		var out []AssociatedFile
+		for _, item := range resolved {
+			if af, ok := r.readAFOne(item, page); ok {
+				out = append(out, af)
 			}
 		}
-		out = append(out, AssociatedFile{Attachment: att, Relationship: rel})
+		return out
+	case Dict:
+		if af, ok := r.readAFOne(v, page); ok {
+			return []AssociatedFile{af}
+		}
 	}
-	return out
+	return nil
 }
 
 // --- Page-Level OutputIntents (ISO 32000-2 §14.11.5) ---
@@ -460,10 +475,22 @@ func (r *Reader) DParts() []DPart {
 	if !ok {
 		return nil
 	}
+	const maxDPartNodes = 65536
+	seen := make(map[int]bool)
+	if topRef, ok := root["DPartRootNode"].(Ref); ok {
+		seen[topRef.Num] = true
+	}
+	totalNodes := 0
 	var readList func(v any, depth int) []DPart
 	readList = func(v any, depth int) []DPart {
-		if depth > 32 {
+		if depth > 32 || totalNodes >= maxDPartNodes {
 			return nil
+		}
+		if ref, ok := v.(Ref); ok {
+			if seen[ref.Num] {
+				return nil
+			}
+			seen[ref.Num] = true
 		}
 		arr, ok := r.resolve(v).(Array)
 		if !ok {
@@ -471,10 +498,20 @@ func (r *Reader) DParts() []DPart {
 		}
 		var out []DPart
 		for _, item := range arr {
+			if totalNodes >= maxDPartNodes {
+				break
+			}
+			if ref, ok := item.(Ref); ok {
+				if seen[ref.Num] {
+					continue
+				}
+				seen[ref.Num] = true
+			}
 			d, ok := r.resolve(item).(Dict)
 			if !ok {
 				continue
 			}
+			totalNodes++
 			dp := DPart{StartPage: -1, EndPage: -1}
 			if sr, ok := d["Start"].(Ref); ok {
 				dp.StartPage = r.pageIndexByObjNum(sr.Num)

@@ -42,6 +42,11 @@ type Updater struct {
 	res *Document
 	rs  *resourceSet
 
+	// adoptedByNum and adoptedNum track scanned form XObjects lazily so
+	// untouched forms are not recorded into u.changed unless a splice edits them.
+	adoptedByNum map[int]*rawStream
+	adoptedNum   map[*rawStream]int
+
 	// pageOrder, when set, is the document's new page order.
 	pageOrder []int
 	// appendedPages holds continuation pages added by cross-page reflow.
@@ -248,7 +253,8 @@ func (u *Updater) Page(index int) (*UpdatablePage, error) {
 		targets:  []*editTarget{p.contentTarget},
 		seen:     make(map[Ref]bool),
 		infos:    make(map[any]*fontInfo),
-		// Editing a form XObject rewrites that object in place.
+		// Editing a form XObject rewrites that object in place, recorded
+		// lazily into u.changed only if materialize actually edits it.
 		adoptForm: func(entry any) *rawStream {
 			ref, ok := entry.(Ref)
 			if !ok {
@@ -258,12 +264,20 @@ func (u *Updater) Page(index int) (*UpdatablePage, error) {
 				stm, _ := v.(*rawStream)
 				return stm
 			}
+			if stm, seen := u.adoptedByNum[ref.Num]; seen {
+				return stm
+			}
 			src, ok := u.r.resolve(entry).(*rawStream)
 			if !ok {
 				return nil
 			}
 			clone := &rawStream{dict: cloneDict(src.dict), data: src.data}
-			u.set(ref.Num, clone)
+			if u.adoptedByNum == nil {
+				u.adoptedByNum = make(map[int]*rawStream)
+				u.adoptedNum = make(map[*rawStream]int)
+			}
+			u.adoptedByNum[ref.Num] = clone
+			u.adoptedNum[clone] = ref.Num
 			return clone
 		},
 	}
@@ -558,12 +572,32 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 	return u.writeAll(w)
 }
 
+func (u *Updater) hasScratchResources() bool {
+	d := u.res
+	if d == nil {
+		return false
+	}
+	return u.needsResources() || len(d.patterns)+len(d.shadingPatterns)+
+		len(d.spotColors)+len(d.iccSpaces)+len(d.customCS)+len(d.raw) > 0
+}
+
 // writeAll emits the original bytes followed by the update.
 func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	// Drawing resources need object numbers before the pages that name
 	// them are rebuilt.
-	if u.needsResources() || len(u.appendedPages) > 0 {
-		u.rs = u.scratch().allocResources(func() int {
+	if u.hasScratchResources() || len(u.appendedPages) > 0 {
+		d := u.scratch()
+		for _, xo := range d.xobjects {
+			if len(xo.mcAFProps) > 0 && len(xo.mcAFRefs) == 0 {
+				xo.mcAFRefs = d.buildMarkedContentAFProps(xo.mcAFProps)
+			}
+		}
+		for _, pat := range d.patterns {
+			if len(pat.mcAFProps) > 0 && len(pat.mcAFRefs) == 0 {
+				pat.mcAFRefs = d.buildMarkedContentAFProps(pat.mcAFProps)
+			}
+		}
+		u.rs = d.allocResources(func() int {
 			n := u.nextID
 			u.nextID++
 			return n
@@ -613,7 +647,29 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		u.nextID++
 	}
 
+	var rawNums []int
+	if u.res != nil && len(u.res.raw) > 0 {
+		rawNums = make([]int, len(u.res.raw))
+		for i := range u.res.raw {
+			rawNums[i] = u.nextID
+			u.nextID++
+		}
+	}
+
 	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
+	if len(rawNums) > 0 {
+		ctx.num = func(rr rawRef) int {
+			if int(rr) >= 0 && int(rr) < len(rawNums) {
+				return rawNums[rr]
+			}
+			return 0
+		}
+	}
+	if u.rs != nil {
+		ctx.fontNum = func(fr docFontRef) int {
+			return u.rs.fontObjNum(int(fr))
+		}
+	}
 	if u.r.crypt != nil {
 		ctx.encrypt = func(b []byte) []byte {
 			return ow.encryptBytes(b, ow.strMethod())
@@ -622,9 +678,35 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 
 	nums := append([]int(nil), u.order...)
 	sort.Ints(nums)
-	offsets := make(map[int]int64, len(nums)+1)
+	offsets := make(map[int]int64, len(nums)+len(rawNums)+1)
 	u.sigByteRangeOff = -1
 	u.sigContentsOff = -1
+
+	writeRawStream := func(v *rawStream) error {
+		data := v.data
+		dict := cloneDict(v.dict)
+		delete(dict, "Length")
+		method := ow.stmMethod()
+		if ow.crypt != nil {
+			var err error
+			method, err = u.r.streamCryptMethodWith(dict, u.resolveForEdit)
+			if err != nil {
+				return err
+			}
+		}
+		data = ow.encryptBytes(data, method)
+		ow.str("<<")
+		for _, k := range sortedKeys(dict) {
+			ow.str(" ")
+			writeName(ow, k)
+			ow.str(" ")
+			writeValue(ow, dict[k], ctx)
+		}
+		ow.printf(" /Length %d >>\nstream\n", len(data))
+		ow.Write(data)
+		ow.str("\nendstream\n")
+		return nil
+	}
 
 	for _, num := range nums {
 		offsets[num] = ow.n
@@ -639,31 +721,9 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		}
 		switch v := u.changed[num].(type) {
 		case *rawStream:
-			data := v.data
-			dict := cloneDict(v.dict)
-			delete(dict, "Length")
-			method := ow.stmMethod()
-			if ow.crypt != nil {
-				switch dict["Type"] {
-				case Name("EmbeddedFile"):
-					method = ow.crypt.eff
-				case Name("Metadata"):
-					if !ow.crypt.encryptMetadata {
-						method = cryptNone
-					}
-				}
+			if err := writeRawStream(v); err != nil {
+				return ow.n, err
 			}
-			data = ow.encryptBytes(data, method)
-			ow.str("<<")
-			for _, k := range sortedKeys(dict) {
-				ow.str(" ")
-				writeName(ow, k)
-				ow.str(" ")
-				writeValue(ow, dict[k], ctx)
-			}
-			ow.printf(" /Length %d >>\nstream\n", len(data))
-			ow.Write(data)
-			ow.str("\nendstream\n")
 		default:
 			writeValue(ow, v, ctx)
 			ow.str("\n")
@@ -682,6 +742,27 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		end := func() { ow.str("endobj\n") }
 		if err := u.rs.write(ow, ctx, begin, end); err != nil {
 			return ow.n, err
+		}
+	}
+
+	if u.res != nil {
+		for i, rv := range u.res.raw {
+			num := rawNums[i]
+			offsets[num] = ow.n
+			ow.obj = num
+			ow.gen = 0
+			nums = append(nums, num)
+			ow.printf("%d 0 obj\n", num)
+			switch v := rv.(type) {
+			case *rawStream:
+				if err := writeRawStream(v); err != nil {
+					return ow.n, err
+				}
+			default:
+				writeValue(ow, v, ctx)
+				ow.str("\n")
+			}
+			ow.str("endobj\n")
 		}
 	}
 
@@ -873,6 +954,14 @@ func (u *Updater) materialize() error {
 						t.stream.data = compressed
 						t.stream.dict["Filter"] = Name("FlateDecode")
 					}
+				}
+				if num, ok := u.adoptedNum[t.stream]; ok {
+					if prev, ok := u.changed[num].(*rawStream); ok && prev != t.stream {
+						if af, hasAF := prev.dict["AF"]; hasAF && t.stream.dict["AF"] == nil {
+							t.stream.dict["AF"] = af
+						}
+					}
+					u.set(num, t.stream)
 				}
 			}
 		}

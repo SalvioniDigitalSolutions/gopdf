@@ -34,9 +34,26 @@ func (d *Document) addCustomColorSpace(n int, def any) *CustomColorSpace {
 	return cs
 }
 
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func meshClamp01(v float64) float64 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
 // DefineCalGrayColorSpace defines a [/CalGray ...] calibrated grayscale space
 // (ISO 32000-1 §8.6.5.2). whitePoint defaults to D65 if zero; gamma defaults to 1.
 func (d *Document) DefineCalGrayColorSpace(whitePoint, blackPoint [3]float64, gamma float64) (*CustomColorSpace, error) {
+	if !allFinite(whitePoint[:]) || !allFinite(blackPoint[:]) || !isFiniteFloat(gamma) {
+		return nil, errors.New("gopdf: CalGray parameters must be finite")
+	}
 	if whitePoint[0] <= 0 || whitePoint[1] <= 0 || whitePoint[2] <= 0 {
 		whitePoint = [3]float64{0.9505, 1.0, 1.0890}
 	}
@@ -56,24 +73,34 @@ func (d *Document) DefineCalGrayColorSpace(whitePoint, blackPoint [3]float64, ga
 // DefineCalRGBColorSpace defines a [/CalRGB ...] calibrated RGB space
 // (ISO 32000-1 §8.6.5.3). Zero whitePoint/gamma/matrix default to sRGB/D65.
 func (d *Document) DefineCalRGBColorSpace(whitePoint, blackPoint [3]float64, gamma [3]float64, matrix [9]float64) (*CustomColorSpace, error) {
+	if !allFinite(whitePoint[:]) || !allFinite(blackPoint[:]) || !allFinite(gamma[:]) || !allFinite(matrix[:]) {
+		return nil, errors.New("gopdf: CalRGB parameters must be finite")
+	}
 	if whitePoint[0] <= 0 || whitePoint[1] <= 0 || whitePoint[2] <= 0 {
 		whitePoint = [3]float64{0.9505, 1.0, 1.0890}
 	}
+	if gamma[0] <= 0 || gamma[1] <= 0 || gamma[2] <= 0 {
+		gamma = [3]float64{2.2, 2.2, 2.2}
+	}
+	if matrix == [9]float64{} {
+		// D65 sRGB XYZ column matrix [XA YA ZA XB YB ZB XC YC ZC].
+		matrix = [9]float64{
+			0.4124, 0.2126, 0.0193,
+			0.3576, 0.7152, 0.1192,
+			0.1805, 0.0722, 0.9505,
+		}
+	}
+	m := make(Array, 9)
+	for i, v := range matrix {
+		m[i] = v
+	}
 	dict := Dict{
 		"WhitePoint": Array{whitePoint[0], whitePoint[1], whitePoint[2]},
+		"Gamma":      Array{gamma[0], gamma[1], gamma[2]},
+		"Matrix":     m,
 	}
 	if blackPoint != [3]float64{} {
 		dict["BlackPoint"] = Array{blackPoint[0], blackPoint[1], blackPoint[2]}
-	}
-	if gamma[0] > 0 && gamma[1] > 0 && gamma[2] > 0 {
-		dict["Gamma"] = Array{gamma[0], gamma[1], gamma[2]}
-	}
-	if matrix != [9]float64{} {
-		m := make(Array, 9)
-		for i, v := range matrix {
-			m[i] = v
-		}
-		dict["Matrix"] = m
 	}
 	return d.addCustomColorSpace(3, Array{Name("CalRGB"), dict}), nil
 }
@@ -82,6 +109,9 @@ func (d *Document) DefineCalRGBColorSpace(whitePoint, blackPoint [3]float64, gam
 // (ISO 32000-1 §8.6.5.4). Zero whitePoint defaults to D65; zero ranges default
 // to [-100, 100].
 func (d *Document) DefineLabColorSpace(whitePoint, blackPoint [3]float64, aRange, bRange [2]float64) (*CustomColorSpace, error) {
+	if !allFinite(whitePoint[:]) || !allFinite(blackPoint[:]) || !allFinite(aRange[:]) || !allFinite(bRange[:]) {
+		return nil, errors.New("gopdf: Lab parameters must be finite")
+	}
 	if whitePoint[0] <= 0 || whitePoint[1] <= 0 || whitePoint[2] <= 0 {
 		whitePoint = [3]float64{0.9505, 1.0, 1.0890}
 	}
@@ -145,6 +175,9 @@ func (d *Document) DefineDeviceNColorSpace(colorants []string, cmykFallbacks [][
 		names[i] = Name(name)
 		dom = append(dom, 0.0, 1.0)
 		fb := cmykFallbacks[i]
+		if !allFinite(fb[:]) {
+			return nil, errors.New("gopdf: DeviceN CMYK fallbacks must be finite")
+		}
 		// Add individual Separation definition in /Attributes /Colorants (Table 71).
 		attrColorants[Name(name)] = Array{
 			Name("Separation"),
@@ -154,7 +187,7 @@ func (d *Document) DefineDeviceNColorSpace(colorants []string, cmykFallbacks [][
 				"FunctionType": int64(2),
 				"Domain":       Array{0.0, 1.0},
 				"C0":           Array{0.0, 0.0, 0.0, 0.0},
-				"C1":           Array{clamp01(fb[0]), clamp01(fb[1]), clamp01(fb[2]), clamp01(fb[3])},
+				"C1":           Array{meshClamp01(fb[0]), meshClamp01(fb[1]), meshClamp01(fb[2]), meshClamp01(fb[3])},
 				"N":            1.0,
 			},
 		}
@@ -177,7 +210,7 @@ func (d *Document) DefineDeviceNColorSpace(colorants []string, cmykFallbacks [][
 				if i > 0 {
 					idx++
 				}
-				fmt.Fprintf(&sb, "%d index %s mul ", idx, fl(clamp01(cmykFallbacks[i][ch])))
+				fmt.Fprintf(&sb, "%d index %s mul ", idx, fl(meshClamp01(cmykFallbacks[i][ch])))
 				if i > 0 {
 					sb.WriteString("add ")
 				}
@@ -221,28 +254,38 @@ func (d *Document) DefineDeviceNColorSpace(colorants []string, cmykFallbacks [][
 // SetFillColorSpace selects a CustomColorSpace (CalGray, CalRGB, Lab, Indexed,
 // or DeviceN) for non-stroking operations and sets its component values.
 func (p *Page) SetFillColorSpace(cs *CustomColorSpace, components ...float64) {
-	if cs == nil || len(components) < cs.nComponents {
+	if cs == nil || p == nil || p.doc == nil || cs.doc != p.doc ||
+		cs.index < 0 || cs.index >= len(p.doc.customCS) || p.doc.customCS[cs.index] != cs ||
+		len(components) < cs.nComponents {
 		return
 	}
-	p.state.fill = nil
 	vals := make([]string, cs.nComponents)
 	for i := 0; i < cs.nComponents; i++ {
+		if !isFiniteFloat(components[i]) {
+			return
+		}
 		vals[i] = fl(components[i])
 	}
+	p.state.fill = nil
 	p.op("/%s cs %s scn", p.resName("CCS", cs.index+1), strings.Join(vals, " "))
 }
 
 // SetStrokeColorSpace selects a CustomColorSpace (CalGray, CalRGB, Lab,
 // Indexed, or DeviceN) for stroking operations and sets its component values.
 func (p *Page) SetStrokeColorSpace(cs *CustomColorSpace, components ...float64) {
-	if cs == nil || len(components) < cs.nComponents {
+	if cs == nil || p == nil || p.doc == nil || cs.doc != p.doc ||
+		cs.index < 0 || cs.index >= len(p.doc.customCS) || p.doc.customCS[cs.index] != cs ||
+		len(components) < cs.nComponents {
 		return
 	}
-	p.state.stroke = nil
 	vals := make([]string, cs.nComponents)
 	for i := 0; i < cs.nComponents; i++ {
+		if !isFiniteFloat(components[i]) {
+			return
+		}
 		vals[i] = fl(components[i])
 	}
+	p.state.stroke = nil
 	p.op("/%s CS %s SCN", p.resName("CCS", cs.index+1), strings.Join(vals, " "))
 }
 
@@ -265,12 +308,18 @@ func NewSampledFunctionStream(spec SampledFunctionSpec) (*Stream, error) {
 	if m == 0 || len(spec.Domain) < 2*m || len(spec.Range) < 2 || len(spec.Range)%2 != 0 {
 		return nil, errors.New("gopdf: invalid SampledFunctionSpec dimensions")
 	}
+	if !allFinite(spec.Domain[:2*m]) || !allFinite(spec.Range) {
+		return nil, errors.New("gopdf: SampledFunctionSpec Domain and Range must be finite")
+	}
 	nOut := len(spec.Range) / 2
 	total := nOut
 	sizeArr := make(Array, m)
 	for i, s := range spec.Size {
 		if s <= 0 {
 			return nil, errors.New("gopdf: SampledFunctionSpec Size entries must be positive")
+		}
+		if s > math.MaxInt/total {
+			return nil, errors.New("gopdf: SampledFunctionSpec Size product overflows")
 		}
 		total *= s
 		sizeArr[i] = int64(s)
@@ -289,15 +338,20 @@ func NewSampledFunctionStream(spec SampledFunctionSpec) (*Stream, error) {
 	if order != 3 {
 		order = 1
 	}
+	for i := 0; i < total; i++ {
+		if !isFiniteFloat(spec.Samples[i]) {
+			return nil, fmt.Errorf("gopdf: SampledFunctionSpec sample %d is not finite", i)
+		}
+	}
 	var raw bytes.Buffer
 	if bps == 8 {
 		for i := 0; i < total; i++ {
-			raw.WriteByte(byte(math.Round(clamp01(spec.Samples[i]) * 255)))
+			raw.WriteByte(byte(math.Round(meshClamp01(spec.Samples[i]) * 255)))
 		}
 	} else {
 		var tmp [2]byte
 		for i := 0; i < total; i++ {
-			binary.BigEndian.PutUint16(tmp[:], uint16(math.Round(clamp01(spec.Samples[i])*65535)))
+			binary.BigEndian.PutUint16(tmp[:], uint16(math.Round(meshClamp01(spec.Samples[i])*65535)))
 			raw.Write(tmp[:])
 		}
 	}
@@ -318,6 +372,9 @@ func NewSampledFunctionStream(spec SampledFunctionSpec) (*Stream, error) {
 func (p *Page) PaintSampledGradient(x0, y0, x1, y1 float64, order int, colors []Color) error {
 	if len(colors) < 2 {
 		return errors.New("gopdf: PaintSampledGradient requires at least 2 colour samples")
+	}
+	if !isFiniteFloat(x0) || !isFiniteFloat(y0) || !isFiniteFloat(x1) || !isFiniteFloat(y1) {
+		return errors.New("gopdf: PaintSampledGradient coordinates must be finite")
 	}
 	if order != 3 {
 		order = 1
@@ -346,7 +403,7 @@ func (p *Page) PaintSampledGradient(x0, y0, x1, y1 float64, order int, colors []
 // verticesPerRow must be >= 2 and len(vertices) must be a multiple of
 // verticesPerRow with at least 2 rows.
 func (p *Page) PaintLatticeMesh(verticesPerRow int, vertices []MeshVertex) error {
-	if verticesPerRow < 2 || len(vertices) < verticesPerRow*2 || len(vertices)%verticesPerRow != 0 {
+	if verticesPerRow < 2 || len(vertices) == 0 || len(vertices)/verticesPerRow < 2 || len(vertices)%verticesPerRow != 0 {
 		return fmt.Errorf("gopdf: lattice mesh requires verticesPerRow>=2 and at least 2 full rows (got vpr=%d, n=%d)",
 			verticesPerRow, len(vertices))
 	}
@@ -354,7 +411,13 @@ func (p *Page) PaintLatticeMesh(verticesPerRow int, vertices []MeshVertex) error
 	minY, maxY := math.Inf(1), math.Inf(-1)
 	pdfPts := make([][2]float64, len(vertices))
 	for i, v := range vertices {
+		if !isFiniteFloat(v.X) || !isFiniteFloat(v.Y) {
+			return fmt.Errorf("gopdf: lattice mesh vertex %d has non-finite coordinate (%v, %v)", i, v.X, v.Y)
+		}
 		py := p.flip(v.Y)
+		if !isFiniteFloat(py) {
+			return fmt.Errorf("gopdf: lattice mesh vertex %d has non-finite flipped coordinate (%v, %v)", i, v.X, v.Y)
+		}
 		pdfPts[i] = [2]float64{v.X, py}
 		if v.X < minX {
 			minX = v.X
@@ -369,6 +432,10 @@ func (p *Page) PaintLatticeMesh(verticesPerRow int, vertices []MeshVertex) error
 			maxY = py
 		}
 	}
+	if !isFiniteFloat(minX) || !isFiniteFloat(maxX) || !isFiniteFloat(minY) || !isFiniteFloat(maxY) ||
+		!isFiniteFloat(maxX-minX) || !isFiniteFloat(maxY-minY) {
+		return errors.New("gopdf: lattice mesh coordinate bounds overflow")
+	}
 	if maxX == minX {
 		maxX = minX + 1
 	}
@@ -378,8 +445,8 @@ func (p *Page) PaintLatticeMesh(verticesPerRow int, vertices []MeshVertex) error
 	var buf bytes.Buffer
 	var tmp [2]byte
 	for i, v := range vertices {
-		ux := uint16(math.Round(clamp01((pdfPts[i][0]-minX)/(maxX-minX)) * 65535))
-		uy := uint16(math.Round(clamp01((pdfPts[i][1]-minY)/(maxY-minY)) * 65535))
+		ux := uint16(math.Round(meshClamp01((pdfPts[i][0]-minX)/(maxX-minX)) * 65535))
+		uy := uint16(math.Round(meshClamp01((pdfPts[i][1]-minY)/(maxY-minY)) * 65535))
 		binary.BigEndian.PutUint16(tmp[:], ux)
 		buf.Write(tmp[:])
 		binary.BigEndian.PutUint16(tmp[:], uy)
@@ -414,9 +481,15 @@ func (p *Page) PaintCoonsPatchMesh(patches []CoonsPatch) error {
 	}
 	minX, maxX := math.Inf(1), math.Inf(-1)
 	minY, maxY := math.Inf(1), math.Inf(-1)
-	for _, pt := range patches {
-		for _, xy := range pt.Points {
+	for pi, pt := range patches {
+		for qi, xy := range pt.Points {
+			if !isFiniteFloat(xy[0]) || !isFiniteFloat(xy[1]) {
+				return fmt.Errorf("gopdf: Coons patch %d point %d has non-finite coordinate (%v, %v)", pi, qi, xy[0], xy[1])
+			}
 			py := p.flip(xy[1])
+			if !isFiniteFloat(py) {
+				return fmt.Errorf("gopdf: Coons patch %d point %d has non-finite flipped coordinate (%v, %v)", pi, qi, xy[0], xy[1])
+			}
 			if xy[0] < minX {
 				minX = xy[0]
 			}
@@ -431,6 +504,10 @@ func (p *Page) PaintCoonsPatchMesh(patches []CoonsPatch) error {
 			}
 		}
 	}
+	if !isFiniteFloat(minX) || !isFiniteFloat(maxX) || !isFiniteFloat(minY) || !isFiniteFloat(maxY) ||
+		!isFiniteFloat(maxX-minX) || !isFiniteFloat(maxY-minY) {
+		return errors.New("gopdf: Coons patch coordinate bounds overflow")
+	}
 	if maxX == minX {
 		maxX = minX + 1
 	}
@@ -442,8 +519,8 @@ func (p *Page) PaintCoonsPatchMesh(patches []CoonsPatch) error {
 	for _, pt := range patches {
 		buf.WriteByte(0) // flag 0: standalone patch (12 points + 4 colors)
 		for _, xy := range pt.Points {
-			ux := uint16(math.Round(clamp01((xy[0]-minX)/(maxX-minX)) * 65535))
-			uy := uint16(math.Round(clamp01((p.flip(xy[1])-minY)/(maxY-minY)) * 65535))
+			ux := uint16(math.Round(meshClamp01((xy[0]-minX)/(maxX-minX)) * 65535))
+			uy := uint16(math.Round(meshClamp01((p.flip(xy[1])-minY)/(maxY-minY)) * 65535))
 			binary.BigEndian.PutUint16(tmp[:], ux)
 			buf.Write(tmp[:])
 			binary.BigEndian.PutUint16(tmp[:], uy)
@@ -480,9 +557,15 @@ func (p *Page) PaintTensorPatchMesh(patches []TensorPatch) error {
 	}
 	minX, maxX := math.Inf(1), math.Inf(-1)
 	minY, maxY := math.Inf(1), math.Inf(-1)
-	for _, pt := range patches {
-		for _, xy := range pt.Points {
+	for pi, pt := range patches {
+		for qi, xy := range pt.Points {
+			if !isFiniteFloat(xy[0]) || !isFiniteFloat(xy[1]) {
+				return fmt.Errorf("gopdf: Tensor patch %d point %d has non-finite coordinate (%v, %v)", pi, qi, xy[0], xy[1])
+			}
 			py := p.flip(xy[1])
+			if !isFiniteFloat(py) {
+				return fmt.Errorf("gopdf: Tensor patch %d point %d has non-finite flipped coordinate (%v, %v)", pi, qi, xy[0], xy[1])
+			}
 			if xy[0] < minX {
 				minX = xy[0]
 			}
@@ -497,6 +580,10 @@ func (p *Page) PaintTensorPatchMesh(patches []TensorPatch) error {
 			}
 		}
 	}
+	if !isFiniteFloat(minX) || !isFiniteFloat(maxX) || !isFiniteFloat(minY) || !isFiniteFloat(maxY) ||
+		!isFiniteFloat(maxX-minX) || !isFiniteFloat(maxY-minY) {
+		return errors.New("gopdf: Tensor patch coordinate bounds overflow")
+	}
 	if maxX == minX {
 		maxX = minX + 1
 	}
@@ -508,8 +595,8 @@ func (p *Page) PaintTensorPatchMesh(patches []TensorPatch) error {
 	for _, pt := range patches {
 		buf.WriteByte(0) // flag 0: standalone patch (16 points + 4 colors)
 		for _, xy := range pt.Points {
-			ux := uint16(math.Round(clamp01((xy[0]-minX)/(maxX-minX)) * 65535))
-			uy := uint16(math.Round(clamp01((p.flip(xy[1])-minY)/(maxY-minY)) * 65535))
+			ux := uint16(math.Round(meshClamp01((xy[0]-minX)/(maxX-minX)) * 65535))
+			uy := uint16(math.Round(meshClamp01((p.flip(xy[1])-minY)/(maxY-minY)) * 65535))
 			binary.BigEndian.PutUint16(tmp[:], ux)
 			buf.Write(tmp[:])
 			binary.BigEndian.PutUint16(tmp[:], uy)

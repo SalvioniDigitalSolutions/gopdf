@@ -435,7 +435,13 @@ func (p *Page) SetAlpha(fill, stroke float64) {
 }
 
 func clamp01(v float64) float64 {
-	return math.Max(0, math.Min(1, v))
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
 }
 
 // Push saves the graphics state (colors, line settings, transform).

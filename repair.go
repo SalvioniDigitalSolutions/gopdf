@@ -76,6 +76,10 @@ func (r *Reader) objectHeaderAt(off int64, num int) bool {
 // update means. Objects held in object streams are recovered by expanding
 // every /ObjStm the scan turns up.
 func (r *Reader) reconstructXref() error {
+	return r.reconstructXrefWithPassword("")
+}
+
+func (r *Reader) reconstructXrefWithPassword(password string) error {
 	found := r.scanObjects()
 	if len(found) == 0 {
 		return errors.New("gopdf: no objects found while repairing the file")
@@ -85,33 +89,71 @@ func (r *Reader) reconstructXref() error {
 	for num, s := range found {
 		r.xref[num] = xrefEntry{offset: s.offset, gen: s.gen}
 	}
-	var objStmNums []int
 	r.cache = make(map[int]any)
 	r.objStms = make(map[int]*objStm)
 
-	// Object streams hide their contents from the scan, so expand them.
+	// Recover the trailer (including /Encrypt, /ID, and /Root from classic
+	// trailers or /XRef streams) and initialize decryption BEFORE expanding
+	// /ObjStm containers so encrypted /ObjStm streams can be decrypted.
+	r.recoverTrailer()
+	if r.trailer["Encrypt"] != nil {
+		if err := r.initCrypt(password); err != nil {
+			return err
+		}
+	}
+
+	// Object streams hide their contents from the scan, so expand them in
+	// deterministic ascending offset order so newer /ObjStm definitions
+	// overwrite older ones (matching incremental updates).
+	var objStmNums []int
 	for num := range found {
 		if r.objectIsType(num, "ObjStm") {
 			objStmNums = append(objStmNums, num)
 		}
 	}
+	sort.Slice(objStmNums, func(i, j int) bool {
+		oi, oj := r.xref[objStmNums[i]].offset, r.xref[objStmNums[j]].offset
+		if oi != oj {
+			return oi < oj
+		}
+		return objStmNums[i] < objStmNums[j]
+	})
 	for _, num := range objStmNums {
 		stm, err := r.loadObjStm(num)
 		if err != nil {
 			continue // a broken container costs only the objects inside it
 		}
-		idx := 0
-		for inner := range stm.offsets {
+		for idx, inner := range stm.byIndexNum {
+			if inner <= 0 || idx >= len(stm.byIndexOff) || stm.byIndexOff[idx] < 0 {
+				continue
+			}
 			// A directly-defined object outranks one in a stream, since
 			// the scan only finds definitions the file really contains.
 			if _, ok := found[inner]; !ok {
 				r.xref[inner] = xrefEntry{inObjStm: true, stmNum: num, stmIdx: idx}
 			}
-			idx++
 		}
 	}
 
-	r.recoverTrailer()
+	// If no trailer or direct catalog was found, search recovered /ObjStm
+	// entries from newest to oldest for the document catalog.
+	if r.trailer["Root"] == nil {
+		for i := len(objStmNums) - 1; i >= 0 && r.trailer["Root"] == nil; i-- {
+			stm := r.objStms[objStmNums[i]]
+			if stm == nil {
+				continue
+			}
+			for _, inner := range stm.byIndexNum {
+				if inner <= 0 {
+					continue
+				}
+				if d, ok := r.resolve(Ref{Num: inner}).(Dict); ok && d["Type"] == Name("Catalog") {
+					r.trailer["Root"] = Ref{Num: inner}
+					break
+				}
+			}
+		}
+	}
 	if r.trailer["Root"] == nil {
 		return errors.New("gopdf: no document catalog found while repairing the file")
 	}
@@ -252,7 +294,7 @@ func (r *Reader) recoverTrailer() {
 	}
 	// A cross-reference stream carries the same entries in its own
 	// dictionary, and a repaired file may have no trailer keyword at all.
-	if r.trailer["Root"] == nil {
+	if r.trailer["Root"] == nil || r.trailer["Encrypt"] == nil {
 		for _, num := range r.newestFirst() {
 			if !r.objectIsType(num, "XRef") {
 				continue

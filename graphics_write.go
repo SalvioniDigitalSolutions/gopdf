@@ -3,6 +3,7 @@ package gopdf
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"unicode/utf16"
@@ -82,11 +83,13 @@ func (g gstate) strokeAlphaVal() float64 {
 // --- Transparency Groups (§11.4) ---
 
 type pendingGroup struct {
-	buf      bytes.Buffer
-	state    gstate
-	stack    []gstate
-	isolated bool
-	knockout bool
+	buf       bytes.Buffer
+	state     gstate
+	stack     []gstate
+	resPrefix string
+	mcAFStart int
+	isolated  bool
+	knockout  bool
 }
 
 // BeginGroup begins capturing drawing commands into a PDF transparency group
@@ -94,15 +97,21 @@ type pendingGroup struct {
 // Call EndGroup to finalize and paint the group onto the page.
 func (p *Page) BeginGroup(isolated, knockout bool) {
 	p.groupStack = append(p.groupStack, pendingGroup{
-		buf:      p.buf,
-		state:    p.state,
-		stack:    p.stack,
-		isolated: isolated,
-		knockout: knockout,
+		buf:       p.buf,
+		state:     p.state,
+		stack:     p.stack,
+		resPrefix: p.resPrefix,
+		mcAFStart: len(p.mcAFProps),
+		isolated:  isolated,
+		knockout:  knockout,
 	})
 	p.buf = bytes.Buffer{}
 	p.state = newGstate()
 	p.stack = nil
+	// The transparency group Form XObject has its own isolated /Resources
+	// namespace, so operators inside it use unprefixed names matching
+	// subResourceDictObj.
+	p.resPrefix = ""
 }
 
 // EndGroup closes the innermost BeginGroup, registers the Form XObject with
@@ -118,6 +127,12 @@ func (p *Page) EndGroup() {
 	p.buf = saved.buf
 	p.state = saved.state
 	p.stack = saved.stack
+	p.resPrefix = saved.resPrefix
+
+	var groupAF []mcAFProp
+	if len(p.mcAFProps) > saved.mcAFStart {
+		groupAF = append([]mcAFProp(nil), p.mcAFProps[saved.mcAFStart:]...)
+	}
 
 	xo := &formXObject{
 		bbox: [4]float64{0, 0, p.w, p.h},
@@ -130,6 +145,8 @@ func (p *Page) EndGroup() {
 		},
 		content:         content,
 		useDocResources: true,
+		maxPattern:      len(p.doc.patterns),
+		mcAFProps:       groupAF,
 	}
 	idx := len(p.doc.xobjects)
 	p.doc.xobjects = append(p.doc.xobjects, xo)
@@ -145,8 +162,11 @@ type TilingPattern struct {
 	index     int
 	w, h      float64
 	content   []byte
-	uncolored bool // PaintType 2 (ISO 32000-1 §8.7.3.3)
-	csIdx     int  // index into d.customCS for [/Pattern /DeviceRGB]
+	uncolored bool       // PaintType 2 (ISO 32000-1 §8.7.3.3)
+	csIdx     int        // index into d.customCS for [/Pattern /DeviceRGB]
+	maxXObj   int        // XObjects created before/during draw (enables groups inside patterns)
+	mcAFProps []mcAFProp // marked-content /AF properties created inside draw
+	mcAFRefs  []rawRef   // resolved rawRefs built during serialization
 }
 
 // NewTilingPattern defines a colored repeating tiling pattern of size (w, h)
@@ -183,6 +203,8 @@ func (d *Document) newTilingPattern(w, h float64, uncolored bool, draw func(*Pag
 		content:   append([]byte(nil), cell.buf.Bytes()...),
 		uncolored: uncolored,
 		csIdx:     -1,
+		maxXObj:   len(d.xobjects),
+		mcAFProps: append([]mcAFProp(nil), cell.mcAFProps...),
 	}
 	if uncolored {
 		cs := d.addCustomColorSpace(3, Array{Name("Pattern"), Name("DeviceRGB")})
@@ -319,7 +341,7 @@ func (d *Document) NewType3Font(name string, unitsPerEm float64) *Type3Font {
 	if name == "" {
 		name = "CustomType3"
 	}
-	if unitsPerEm <= 0 {
+	if math.IsNaN(unitsPerEm) || math.IsInf(unitsPerEm, 0) || unitsPerEm <= 0 {
 		unitsPerEm = 1000
 	}
 	t3 := &Type3Font{

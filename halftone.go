@@ -35,6 +35,28 @@ type Halftone struct {
 	spotFunc pdfFunction
 }
 
+const (
+	maxHalftoneColorants      = 64
+	maxHalftoneColorantKeys   = 256
+	maxHalftoneThresholdBytes = 4 << 20 // 4 MiB cumulative decoded threshold budget
+	maxHalftoneDim            = 16384
+)
+
+type halftoneParseState struct {
+	memo        map[Ref]*Halftone
+	stmMemo     map[*rawStream]*Halftone
+	active      map[Ref]bool
+	threshBytes int
+}
+
+func newHalftoneParseState() *halftoneParseState {
+	return &halftoneParseState{
+		memo:    make(map[Ref]*Halftone),
+		stmMemo: make(map[*rawStream]*Halftone),
+		active:  make(map[Ref]bool),
+	}
+}
+
 // PageHalftones returns any halftone dictionaries declared in the ExtGState
 // resources of the given 0-based page, keyed by ExtGState resource name.
 func (r *Reader) PageHalftones(page int) (map[string]*Halftone, error) {
@@ -44,13 +66,14 @@ func (r *Reader) PageHalftones(page int) (map[string]*Halftone, error) {
 	res, _ := r.resolve(r.pages[page].resources).(Dict)
 	egs, _ := r.resolve(res["ExtGState"]).(Dict)
 	out := make(map[string]*Halftone)
-	for name, val := range egs {
-		d, ok := r.resolve(val).(Dict)
+	st := newHalftoneParseState()
+	for _, name := range sortedKeys(egs) {
+		d, ok := r.resolve(egs[name]).(Dict)
 		if !ok {
 			continue
 		}
 		if ht, ok := d["HT"]; ok {
-			if parsed := parseHalftone(r, ht, 0); parsed != nil {
+			if parsed := parseHalftoneWithState(r, ht, 0, st); parsed != nil {
 				out[string(name)] = parsed
 			}
 		}
@@ -81,27 +104,63 @@ func (r *Reader) PageHalftoneOrigins(page int) (map[string][2]float64, error) {
 }
 
 func parseHalftone(r *Reader, v any, depth int) *Halftone {
-	if depth > 4 || r == nil {
+	return parseHalftoneWithState(r, v, depth, newHalftoneParseState())
+}
+
+func parseHalftoneWithState(r *Reader, v any, depth int, st *halftoneParseState) *Halftone {
+	// ISO 32000-1 §10.5.5.6 Table 132 forbids nesting Type 5 halftones inside
+	// another Type 5 halftone, so valid halftone trees have depth <= 1.
+	if depth > 1 || r == nil {
 		return nil
+	}
+	ref, isRef := v.(Ref)
+	if isRef {
+		if st.active[ref] {
+			return nil
+		}
+		if cached, ok := st.memo[ref]; ok {
+			if cached != nil && cached.Type == 5 && depth > 0 {
+				return nil
+			}
+			return cached
+		}
+		st.active[ref] = true
+		defer delete(st.active, ref)
 	}
 	var d Dict
 	var stm *rawStream
 	switch t := r.resolve(v).(type) {
 	case Name:
-		if t == "Default" {
-			return nil
+		if isRef {
+			st.memo[ref] = nil
 		}
 		return nil
 	case Dict:
 		d = t
 	case *rawStream:
+		if cached, ok := st.stmMemo[t]; ok {
+			if isRef {
+				st.memo[ref] = cached
+			}
+			return cached
+		}
 		d = t.dict
 		stm = t
 	default:
+		if isRef {
+			st.memo[ref] = nil
+		}
 		return nil
 	}
 	htType, ok := toInt(r.resolve(d["HalftoneType"]))
 	if !ok {
+		if isRef {
+			st.memo[ref] = nil
+		}
+		return nil
+	}
+	if htType == 5 && depth > 0 {
+		// Reject nested Type 5 halftones without poisoning memo[ref] for depth 0.
 		return nil
 	}
 	ht := &Halftone{Type: htType}
@@ -125,25 +184,56 @@ func parseHalftone(r *Reader, v any, depth int) *Halftone {
 		}
 	case 5:
 		ht.Colorants = make(map[string]*Halftone)
-		for k, val := range d {
+		count := 0
+		inspected := 0
+		addColorant := func(k Name) {
 			if k == "Type" || k == "HalftoneType" || k == "HalftoneName" {
+				return
+			}
+			if count >= maxHalftoneColorants || inspected >= maxHalftoneColorantKeys {
+				return
+			}
+			val, exists := d[k]
+			if !exists {
+				return
+			}
+			inspected++
+			if sub := parseHalftoneWithState(r, val, depth+1, st); sub != nil {
+				ht.Colorants[string(k)] = sub
+				count++
+			}
+		}
+		if _, hasDef := d["Default"]; hasDef {
+			addColorant("Default")
+		}
+		for _, k := range sortedKeys(d) {
+			if k == "Default" {
 				continue
 			}
-			if sub := parseHalftone(r, val, depth+1); sub != nil {
-				ht.Colorants[string(k)] = sub
+			if count >= maxHalftoneColorants || inspected >= maxHalftoneColorantKeys {
+				break
 			}
+			addColorant(k)
 		}
 	case 6:
 		ht.Width, _ = toInt(r.resolve(d["Width"]))
 		ht.Height, _ = toInt(r.resolve(d["Height"]))
 		if stm != nil {
-			ht.Thresholds, _ = r.decodeStream(stm.dict, stm.data)
+			expected := int64(-1)
+			if ht.Width > 0 && ht.Height > 0 && ht.Width <= maxHalftoneDim && ht.Height <= maxHalftoneDim {
+				expected = int64(ht.Width) * int64(ht.Height)
+			}
+			ht.Thresholds = decodeHalftoneThresholds(r, stm, expected, st)
 		}
 	case 10:
 		ht.XSquare, _ = toInt(r.resolve(d["Xsquare"]))
 		ht.YSquare, _ = toInt(r.resolve(d["Ysquare"]))
 		if stm != nil {
-			ht.Thresholds, _ = r.decodeStream(stm.dict, stm.data)
+			expected := int64(-1)
+			if ht.XSquare > 0 && ht.YSquare > 0 && ht.XSquare <= maxHalftoneDim && ht.YSquare <= maxHalftoneDim {
+				expected = int64(ht.XSquare)*int64(ht.XSquare) + int64(ht.YSquare)*int64(ht.YSquare)
+			}
+			ht.Thresholds = decodeHalftoneThresholds(r, stm, expected, st)
 		}
 	case 16:
 		ht.Width, _ = toInt(r.resolve(d["Width"]))
@@ -151,10 +241,45 @@ func parseHalftone(r *Reader, v any, depth int) *Halftone {
 		ht.Width2, _ = toInt(r.resolve(d["Width2"]))
 		ht.Height2, _ = toInt(r.resolve(d["Height2"]))
 		if stm != nil {
-			ht.Thresholds, _ = r.decodeStream(stm.dict, stm.data)
+			expected := int64(-1)
+			valid1 := ht.Width > 0 && ht.Height > 0 && ht.Width <= maxHalftoneDim && ht.Height <= maxHalftoneDim
+			valid2 := (ht.Width2 == 0 && ht.Height2 == 0) ||
+				(ht.Width2 > 0 && ht.Height2 > 0 && ht.Width2 <= maxHalftoneDim && ht.Height2 <= maxHalftoneDim)
+			if valid1 && valid2 {
+				expected = (int64(ht.Width)*int64(ht.Height) + int64(ht.Width2)*int64(ht.Height2)) * 2
+			}
+			ht.Thresholds = decodeHalftoneThresholds(r, stm, expected, st)
 		}
 	default:
+		if isRef {
+			st.memo[ref] = nil
+		}
 		return nil
 	}
+	if isRef {
+		st.memo[ref] = ht
+	}
+	if stm != nil {
+		st.stmMemo[stm] = ht
+	}
 	return ht
+}
+
+func decodeHalftoneThresholds(r *Reader, stm *rawStream, expectedBytes int64, st *halftoneParseState) []byte {
+	if stm == nil || expectedBytes < 0 {
+		return nil
+	}
+	remaining := int64(maxHalftoneThresholdBytes - st.threshBytes)
+	if remaining <= 0 || expectedBytes > remaining {
+		return nil
+	}
+	data, err := r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		return nil
+	}
+	st.threshBytes += len(data)
+	if int64(len(data)) > remaining {
+		return nil
+	}
+	return data
 }

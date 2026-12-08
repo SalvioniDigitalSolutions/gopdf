@@ -58,7 +58,7 @@ func (rn *renderer) transparencyGroup(d Dict) (groupKind, bool) {
 				g.blendCS = "DeviceRGB"
 			}
 		case Array:
-			if parsed := readColorSpace(rn.r, t, 0); parsed != nil {
+			if parsed := rn.readSpace(t, 0); parsed != nil {
 				switch parsed.components() {
 				case 1:
 					g.blendCS = "DeviceGray"
@@ -82,12 +82,22 @@ func (rn *renderer) transparencyGroup(d Dict) (groupKind, bool) {
 // the pair of them, not through each in turn with a darker seam where
 // they cross.
 func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
-	gs renderState, depth int, kind groupKind) {
+	gs renderState, depth int, kind groupKind, bboxPath *rasterPath) {
 
 	if rn.groupDepth >= 6 {
 		// A group inside a group inside a group is real; a hundred of
 		// them is a file trying to make a renderer allocate for ever.
-		rn.run(content, resources, inner, gs, depth+1)
+		st := gs
+		if st.softMask != nil {
+			st.baseClip = combineMasks(st.baseClip, st.softMask)
+			st.softMask = nil
+			st.clip = st.baseClip
+		}
+		if bboxPath != nil {
+			st.baseClip = rn.intersectClip(st.baseClip, bboxPath, false)
+			st.clip = st.baseClip
+		}
+		rn.run(content, resources, inner, st, depth+1)
 		return
 	}
 	// A group draws on a page-sized surface of its own and composites
@@ -100,27 +110,51 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		// An isolated group starts from nothing. A knockout group that
 		// is not isolated starts from the page, which is what it knocks
 		// out of; the copy is what lets each operation cover the last.
-		dst:            rn.groupCanvas(kind),
-		baseCTM:        rn.baseCTM,
-		maskDepth:      rn.maskDepth,
-		patternDepth:   rn.patternDepth,
-		activePatterns: rn.activePatterns,
-		patternBudget:  rn.patternBudget,
-		groupDepth:     rn.groupDepth + 1,
-		blendSpace:     kind.blendCS,
-		oiGray:         rn.oiGray,
-		oiRGB:          rn.oiRGB,
-		oiCMYK:         rn.oiCMYK,
-		hidden:         rn.hidden,
-		text:           textRenderer{fonts: rn.text.fonts, info: rn.text.info},
+		dst:             rn.groupCanvas(kind),
+		baseCTM:         rn.baseCTM,
+		maskDepth:       rn.maskDepth,
+		patternDepth:    rn.patternDepth,
+		activePatterns:  rn.activePatterns,
+		activeForms:     rn.activeForms,
+		activeType3:     rn.activeType3,
+		patternBudget:   rn.patternBudget,
+		subRunBudget:    rn.subRunBudget,
+		nestedRunBudget: rn.nestedRunBudget,
+		iccCache:        rn.iccCache,
+		csCache:         rn.csCache,
+		ocHiddenMemo:    rn.ocHiddenMemo,
+		ocVEMemo:        rn.ocVEMemo,
+		groupDepth:      rn.groupDepth + 1,
+		blendSpace:      kind.blendCS,
+		oiGray:          rn.oiGray,
+		oiRGB:           rn.oiRGB,
+		oiCMYK:          rn.oiCMYK,
+		hidden:          rn.hidden,
+		text:            textRenderer{fonts: rn.text.fonts, type3: rn.text.type3, info: rn.text.info},
 	}
 	if !kind.isolated {
 		sub.groupShape = make([]float32, rn.w*rn.h)
 	}
-	// Inside the group the alpha is spent once on the way out, so the
-	// contents are drawn at full strength.
+	// ISO 32000-1 §11.6.6: inside a transparency group, the blend mode starts
+	// at Normal, stroking/nonstroking alpha constants start at 1.0, and the
+	// soft mask starts at None. Caller blend mode, alpha, geometric clip, and
+	// soft mask apply once when compositing the finished group onto the backdrop.
 	st := gs
 	st.fillAlpha, st.strokeAlpha = 1, 1
+	st.mode = blendNormal
+	st.softMask = nil
+	st.baseClip = nil
+	if gs.clip != nil {
+		// Restrict interior rasterization to the integer bounding box of the
+		// caller's clip without double-applying anti-aliased clip edges or
+		// soft masks.
+		lim := rn.paintLimit(gs.clip)
+		st.baseClip = &clipMask{w: rn.w, h: rn.h, box: lim, one: true}
+	}
+	if bboxPath != nil {
+		st.baseClip = sub.intersectClip(st.baseClip, bboxPath, false)
+	}
+	st.clip = st.baseClip
 	if kind.knockout {
 		// The backdrop is frozen: everything the group draws composites
 		// against this copy, so the last shape covers the first instead
@@ -152,22 +186,26 @@ func (rn *renderer) groupCanvas(kind groupKind) *image.NRGBA {
 // §11.4.4 backdrop removal for non-isolated groups.
 func (rn *renderer) compositeGroup(src *image.NRGBA, groupShape []float32, gs renderState, kind groupKind) {
 	alpha := gs.fillAlpha
-	if alpha <= 0 {
+	if alpha <= 0 && (rn.knockoutBase == nil || gs.alphaIsShape) {
 		return
 	}
-	for y := 0; y < rn.h; y++ {
-		for x := 0; x < rn.w; x++ {
+	lim := rn.paintLimit(gs.clip)
+	if lim.Empty() {
+		return
+	}
+	for y := lim.Min.Y; y < lim.Max.Y; y++ {
+		for x := lim.Min.X; x < lim.Max.X; x++ {
 			i := src.PixOffset(x, y)
 			if kind.isolated {
 				sa := float64(src.Pix[i+3]) / 255
 				if sa <= 0 {
 					continue
 				}
-				a := sa * alpha * gs.clip.at(x, y)
-				if a <= 0 {
+				f, q := rn.shapeOpacity(sa, alpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+				if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 					continue
 				}
-				rn.blended(x, y, src.Pix[i], src.Pix[i+1], src.Pix[i+2], a, gs.mode)
+				rn.blended(x, y, src.Pix[i], src.Pix[i+1], src.Pix[i+2], f, q, gs.mode)
 				continue
 			}
 			// Non-isolated group (ISO 32000-1 §11.4.4): remove initial backdrop C_0
@@ -191,11 +229,11 @@ func (rn *renderer) compositeGroup(src *image.NRGBA, groupShape []float32, gs re
 			r := unback(src.Pix[i], rn.dst.Pix[j])
 			g := unback(src.Pix[i+1], rn.dst.Pix[j+1])
 			b := unback(src.Pix[i+2], rn.dst.Pix[j+2])
-			a := ag * alpha * gs.clip.at(x, y)
-			if a <= 0 {
+			f, q := rn.shapeOpacity(ag, alpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
-			rn.blended(x, y, r, g, b, a, gs.mode)
+			rn.blended(x, y, r, g, b, f, q, gs.mode)
 		}
 	}
 }

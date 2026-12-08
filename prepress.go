@@ -172,40 +172,95 @@ type WebCaptureContentSet struct {
 	URLs         []string
 }
 
-// WebCaptureInfo describes the document catalog's /SpiderInfo dictionary
-// (ISO 32000-1 §14.10.2, Table 355). Strictly passive metadata: gopdf never
-// performs network fetches.
+// WebCaptureCommand describes a Web Capture command dictionary
+// (ISO 32000-1 §14.10.5.2, Table 357) referenced from /SpiderInfo /C.
+type WebCaptureCommand struct {
+	URL         string
+	ContentType string
+	Levels      int
+	Flags       int
+}
+
+// WebCaptureInfo describes the document catalog's /SpiderInfo dictionary and
+// associated /Names /IDS & /URLS content sets (ISO 32000-1 §14.10, Tables
+// 355–361). Strictly passive metadata: gopdf never performs network fetches.
 type WebCaptureInfo struct {
 	Version     float64 // /V (default 1.0)
+	Commands    []WebCaptureCommand
 	ContentSets []WebCaptureContentSet
 }
 
 // SetWebCapture sets the catalog's /SpiderInfo Web Capture metadata
 // dictionary (ISO 32000-1 §14.10).
 func (d *Document) SetWebCapture(wc WebCaptureInfo) {
-	d.webCapture = &wc
+	cp := wc
+	d.webCapture = &cp
 }
 
-func (d *Document) buildWebCapture() any {
+func (d *Document) buildWebCapture() (any, any, any) {
 	if d.webCapture == nil {
-		return nil
+		return nil, nil, nil
 	}
 	v := d.webCapture.Version
 	if v == 0 {
 		v = 1.0
 	}
-	var cArr Array
-	for _, cs := range d.webCapture.ContentSets {
+	var cmdRefs Array
+	cmdByURL := make(map[string]rawRef)
+	addCmd := func(cmd WebCaptureCommand) rawRef {
+		if existing, ok := cmdByURL[cmd.URL]; ok && cmd.URL != "" {
+			return existing
+		}
+		cd := Dict{"URL": String(cmd.URL)}
+		if cmd.ContentType != "" {
+			cd["CT"] = String(cmd.ContentType)
+		}
+		if cmd.Levels > 0 {
+			cd["L"] = int64(cmd.Levels)
+		}
+		if cmd.Flags != 0 {
+			cd["F"] = int64(cmd.Flags)
+		}
+		ref := rawRef(len(d.raw))
+		d.raw = append(d.raw, cd)
+		cmdRefs = append(cmdRefs, ref)
+		if cmd.URL != "" {
+			cmdByURL[cmd.URL] = ref
+		}
+		return ref
+	}
+	for _, cmd := range d.webCapture.Commands {
+		if cmd.URL != "" {
+			addCmd(cmd)
+		}
+	}
+
+	type treePair struct {
+		key string
+		ref rawRef
+	}
+	var idsPairs, urlsPairs []treePair
+
+	for idx, cs := range d.webCapture.ContentSets {
 		sub := cs.Subtype
 		if sub == "" {
 			sub = "SPS"
 		}
+		// ISO 32000-1 Table 356: /Type /SpiderContentSet, /S, /ID, /O (indirect
+		// object refs, never URL strings), /SI (Source Information dict/array, Table 360).
 		cd := Dict{
 			"Type": Name("SpiderContentSet"),
 			"S":    Name(sub),
+			"O":    Array{},
 		}
+		if sub == "SIS" {
+			cd["R"] = int64(1)
+		}
+		idKey := cs.ID
 		if cs.ID != "" {
 			cd["ID"] = String(cs.ID)
+		} else {
+			idKey = fmt.Sprintf("cs-%d", idx)
 		}
 		if cs.Title != "" {
 			cd["T"] = String(textStringBytes(cs.Title))
@@ -213,65 +268,382 @@ func (d *Document) buildWebCapture() any {
 		if cs.ContentType != "" {
 			cd["CT"] = String(cs.ContentType)
 		}
+		var tsStr String
 		if !cs.CreationTime.IsZero() {
-			cd["TS"] = String(cs.CreationTime.UTC().Format("D:20060102150405+00'00'"))
+			tsStr = String(cs.CreationTime.UTC().Format("D:20060102150405+00'00'"))
+			cd["TS"] = tsStr
 		}
-		if len(cs.URLs) > 0 {
-			uArr := make(Array, len(cs.URLs))
-			for i, u := range cs.URLs {
-				uArr[i] = String(u)
+		switch len(cs.URLs) {
+		case 0:
+			si := Dict{"AU": String("")}
+			if len(tsStr) > 0 {
+				si["TS"] = tsStr
 			}
-			cd["O"] = uArr
+			cd["SI"] = si
+		case 1:
+			u := cs.URLs[0]
+			cRef := addCmd(WebCaptureCommand{URL: u, ContentType: cs.ContentType})
+			si := Dict{"AU": String(u), "C": cRef}
+			if len(tsStr) > 0 {
+				si["TS"] = tsStr
+			}
+			cd["SI"] = si
+		default:
+			siArr := make(Array, len(cs.URLs))
+			for i, u := range cs.URLs {
+				cRef := addCmd(WebCaptureCommand{URL: u, ContentType: cs.ContentType})
+				si := Dict{"AU": String(u), "C": cRef}
+				if len(tsStr) > 0 {
+					si["TS"] = tsStr
+				}
+				siArr[i] = si
+			}
+			cd["SI"] = siArr
+		}
+		csRef := rawRef(len(d.raw))
+		d.raw = append(d.raw, cd)
+		idsPairs = append(idsPairs, treePair{key: idKey, ref: csRef})
+		for _, u := range cs.URLs {
+			if u != "" {
+				urlsPairs = append(urlsPairs, treePair{key: u, ref: csRef})
+			}
+		}
+	}
+
+	buildTree := func(pairs []treePair) any {
+		if len(pairs) == 0 {
+			return nil
+		}
+		sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].key < pairs[j].key })
+		flat := make(Array, 0, len(pairs)*2)
+		for _, p := range pairs {
+			flat = append(flat, String(p.key), p.ref)
 		}
 		ref := rawRef(len(d.raw))
-		d.raw = append(d.raw, cd)
-		cArr = append(cArr, ref)
+		d.raw = append(d.raw, Dict{"Names": flat})
+		return ref
 	}
+
 	info := Dict{"V": v}
-	if len(cArr) > 0 {
-		info["C"] = cArr
+	if len(cmdRefs) > 0 {
+		info["C"] = cmdRefs
 	}
+	idsTree := buildTree(idsPairs)
+	urlsTree := buildTree(urlsPairs)
 	ref := rawRef(len(d.raw))
 	d.raw = append(d.raw, info)
-	return ref
+	return ref, idsTree, urlsTree
 }
 
-// WebCapture reads the catalog's /SpiderInfo dictionary (ISO 32000-1 §14.10),
-// or returns nil if absent.
+// SetWebCapture writes ISO 32000-1 §14.10 Web Capture metadata incrementally:
+// /SpiderInfo (Table 355) with command dictionaries in /C (Table 357), and
+// /SpiderContentSet objects (Table 356, with /SI /AU per Table 360) indexed
+// under Catalog /Names /IDS and /Names /URLS (§14.10.3).
+func (u *Updater) SetWebCapture(wc WebCaptureInfo) error {
+	v := wc.Version
+	if v == 0 {
+		v = 1.0
+	}
+	var cmdRefs Array
+	cmdByURL := make(map[string]Ref)
+	addCmd := func(cmd WebCaptureCommand) Ref {
+		if existing, ok := cmdByURL[cmd.URL]; ok && cmd.URL != "" {
+			return existing
+		}
+		cd := Dict{"URL": String(cmd.URL)}
+		if cmd.ContentType != "" {
+			cd["CT"] = String(cmd.ContentType)
+		}
+		if cmd.Levels > 0 {
+			cd["L"] = int64(cmd.Levels)
+		}
+		if cmd.Flags != 0 {
+			cd["F"] = int64(cmd.Flags)
+		}
+		ref := Ref{Num: u.add(cd)}
+		cmdRefs = append(cmdRefs, ref)
+		if cmd.URL != "" {
+			cmdByURL[cmd.URL] = ref
+		}
+		return ref
+	}
+	for _, cmd := range wc.Commands {
+		if cmd.URL != "" {
+			addCmd(cmd)
+		}
+	}
+
+	type treePair struct {
+		key string
+		ref Ref
+	}
+	var idsPairs, urlsPairs []treePair
+	for idx, cs := range wc.ContentSets {
+		sub := cs.Subtype
+		if sub == "" {
+			sub = "SPS"
+		}
+		cd := Dict{
+			"Type": Name("SpiderContentSet"),
+			"S":    Name(sub),
+			"O":    Array{},
+		}
+		if sub == "SIS" {
+			cd["R"] = int64(1)
+		}
+		idKey := cs.ID
+		if cs.ID != "" {
+			cd["ID"] = String(cs.ID)
+		} else {
+			idKey = fmt.Sprintf("cs-%d", idx)
+		}
+		if cs.Title != "" {
+			cd["T"] = String(textStringBytes(cs.Title))
+		}
+		if cs.ContentType != "" {
+			cd["CT"] = String(cs.ContentType)
+		}
+		var tsStr String
+		if !cs.CreationTime.IsZero() {
+			tsStr = String(cs.CreationTime.UTC().Format("D:20060102150405+00'00'"))
+			cd["TS"] = tsStr
+		}
+		switch len(cs.URLs) {
+		case 0:
+			si := Dict{"AU": String("")}
+			if len(tsStr) > 0 {
+				si["TS"] = tsStr
+			}
+			cd["SI"] = si
+		case 1:
+			uURL := cs.URLs[0]
+			cRef := addCmd(WebCaptureCommand{URL: uURL, ContentType: cs.ContentType})
+			si := Dict{"AU": String(uURL), "C": cRef}
+			if len(tsStr) > 0 {
+				si["TS"] = tsStr
+			}
+			cd["SI"] = si
+		default:
+			siArr := make(Array, len(cs.URLs))
+			for i, uURL := range cs.URLs {
+				cRef := addCmd(WebCaptureCommand{URL: uURL, ContentType: cs.ContentType})
+				si := Dict{"AU": String(uURL), "C": cRef}
+				if len(tsStr) > 0 {
+					si["TS"] = tsStr
+				}
+				siArr[i] = si
+			}
+			cd["SI"] = siArr
+		}
+		csRef := Ref{Num: u.add(cd)}
+		idsPairs = append(idsPairs, treePair{key: idKey, ref: csRef})
+		for _, uURL := range cs.URLs {
+			if uURL != "" {
+				urlsPairs = append(urlsPairs, treePair{key: uURL, ref: csRef})
+			}
+		}
+	}
+
+	info := Dict{"V": v}
+	if len(cmdRefs) > 0 {
+		info["C"] = cmdRefs
+	}
+	infoRef := Ref{Num: u.add(info)}
+	if err := u.SetCatalogEntry("SpiderInfo", infoRef); err != nil {
+		return err
+	}
+
+	addTree := func(nameKey Name, pairs []treePair) error {
+		if len(pairs) == 0 {
+			return nil
+		}
+		sort.SliceStable(pairs, func(i, j int) bool { return pairs[i].key < pairs[j].key })
+		flat := make(Array, 0, len(pairs)*2)
+		for _, p := range pairs {
+			flat = append(flat, String(p.key), p.ref)
+		}
+		treeRef := Ref{Num: u.add(Dict{"Names": flat})}
+		var names Dict
+		if existing, ok := u.r.resolve(u.pendingValue(u.catalogEntry("Names"))).(Dict); ok {
+			names = existing.Clone()
+		} else {
+			names = Dict{}
+		}
+		names[nameKey] = treeRef
+		return u.SetCatalogEntry("Names", names)
+	}
+	if err := addTree("IDS", idsPairs); err != nil {
+		return err
+	}
+	return addTree("URLS", urlsPairs)
+}
+
+func isSpiderContentSetDict(r *Reader, d Dict) bool {
+	if r.resolve(d["Type"]) == Name("SpiderContentSet") {
+		return true
+	}
+	if s, ok := r.resolve(d["S"]).(Name); ok && (s == "SPS" || s == "SIS") {
+		return true
+	}
+	return false
+}
+
+func parseSpiderContentSet(r *Reader, cd Dict) (WebCaptureContentSet, bool) {
+	if !isSpiderContentSetDict(r, cd) {
+		return WebCaptureContentSet{}, false
+	}
+	var cs WebCaptureContentSet
+	if s, ok := r.resolve(cd["S"]).(Name); ok {
+		cs.Subtype = string(s)
+	}
+	if id, ok := r.resolve(cd["ID"]).(String); ok {
+		cs.ID = string(id)
+	}
+	if t, ok := r.resolve(cd["T"]).(String); ok {
+		cs.Title = decodeTextString(t)
+	}
+	if ct, ok := r.resolve(cd["CT"]).(String); ok {
+		cs.ContentType = decodeTextString(ct)
+	}
+	if ts, ok := r.resolve(cd["TS"]).(String); ok {
+		cs.CreationTime = parsePDFDate(string(ts))
+	}
+	seenURL := make(map[string]bool)
+	addURL := func(u string) {
+		if u == "" || seenURL[u] {
+			return
+		}
+		seenURL[u] = true
+		cs.URLs = append(cs.URLs, u)
+	}
+	parseSI := func(si Dict) {
+		switch au := r.resolve(si["AU"]).(type) {
+		case String:
+			addURL(string(au))
+		case Dict:
+			// ISO 32000-1 Table 361: URL alias dictionary (/U and /C).
+			if u, ok := r.resolve(au["U"]).(String); ok {
+				addURL(string(u))
+			}
+			for _, ce := range arrayOf(r, au["C"]) {
+				if s, ok := r.resolve(ce).(String); ok {
+					addURL(string(s))
+				}
+			}
+		}
+	}
+	switch siVal := r.resolve(cd["SI"]).(type) {
+	case Dict:
+		parseSI(siVal)
+	case Array:
+		for _, elem := range siVal {
+			if si, ok := r.resolve(elem).(Dict); ok {
+				parseSI(si)
+			}
+		}
+	}
+	// Legacy fallback: only read URL strings from /O when /SI yielded none.
+	if len(cs.URLs) == 0 {
+		for _, ue := range arrayOf(r, cd["O"]) {
+			if s, ok := r.resolve(ue).(String); ok {
+				addURL(string(s))
+			}
+		}
+	}
+	return cs, true
+}
+
+// WebCapture reads Web Capture metadata from Catalog /SpiderInfo and Catalog
+// /Names /IDS & /URLS (ISO 32000-1 §14.10), or returns nil if absent.
 func (r *Reader) WebCapture() *WebCaptureInfo {
-	d, ok := r.resolve(r.Catalog()["SpiderInfo"]).(Dict)
-	if !ok {
+	cat := r.Catalog()
+	d, hasSpider := r.resolve(cat["SpiderInfo"]).(Dict)
+	names, _ := r.resolve(cat["Names"]).(Dict)
+	hasIDS := names != nil && names["IDS"] != nil
+	hasURLS := names != nil && names["URLS"] != nil
+	if !hasSpider && !hasIDS && !hasURLS {
 		return nil
 	}
 	wc := &WebCaptureInfo{}
-	wc.Version, _ = toFloat(r.resolve(d["V"]))
-	for _, elem := range arrayOf(r, d["C"]) {
-		cd, ok := r.resolve(elem).(Dict)
-		if !ok {
-			continue
-		}
-		var cs WebCaptureContentSet
-		if s, ok := r.resolve(cd["S"]).(Name); ok {
-			cs.Subtype = string(s)
-		}
-		if id, ok := r.resolve(cd["ID"]).(String); ok {
-			cs.ID = string(id)
-		}
-		if t, ok := r.resolve(cd["T"]).(String); ok {
-			cs.Title = decodeTextString(t)
-		}
-		if ct, ok := r.resolve(cd["CT"]).(String); ok {
-			cs.ContentType = decodeTextString(ct)
-		}
-		if ts, ok := r.resolve(cd["TS"]).(String); ok {
-			cs.CreationTime = parsePDFDate(string(ts))
-		}
-		for _, ue := range arrayOf(r, cd["O"]) {
-			if s, ok := r.resolve(ue).(String); ok {
-				cs.URLs = append(cs.URLs, string(s))
+	if hasSpider {
+		wc.Version, _ = toFloat(r.resolve(d["V"]))
+		for _, elem := range arrayOf(r, d["C"]) {
+			cd, ok := r.resolve(elem).(Dict)
+			if !ok || isSpiderContentSetDict(r, cd) {
+				continue
+			}
+			// ISO 32000-1 Table 357: Web Capture command dictionary.
+			if u, ok := r.resolve(cd["URL"]).(String); ok {
+				cmd := WebCaptureCommand{URL: string(u)}
+				if ct, ok := r.resolve(cd["CT"]).(String); ok {
+					cmd.ContentType = decodeTextString(ct)
+				}
+				if l, ok := toInt(r.resolve(cd["L"])); ok {
+					cmd.Levels = l
+				}
+				if f, ok := toInt(r.resolve(cd["F"])); ok {
+					cmd.Flags = f
+				}
+				wc.Commands = append(wc.Commands, cmd)
 			}
 		}
+	}
+
+	seenRef := make(map[Ref]bool)
+	seenID := make(map[string]bool)
+	addContentSetVal := func(v any) {
+		if ref, isRef := v.(Ref); isRef {
+			if seenRef[ref] {
+				return
+			}
+			seenRef[ref] = true
+		}
+		cd, ok := r.resolve(v).(Dict)
+		if !ok {
+			return
+		}
+		cs, ok := parseSpiderContentSet(r, cd)
+		if !ok {
+			return
+		}
+		if cs.ID != "" {
+			if seenID[cs.ID] {
+				return
+			}
+			seenID[cs.ID] = true
+		}
 		wc.ContentSets = append(wc.ContentSets, cs)
+	}
+
+	// ISO 32000-1 §14.10.3: read content sets from Catalog /Names /IDS and /URLS.
+	if hasIDS {
+		for _, ent := range r.nameTree(names["IDS"], 0) {
+			addContentSetVal(ent.value)
+		}
+	}
+	if hasURLS {
+		for _, ent := range r.nameTree(names["URLS"], 0) {
+			addContentSetVal(ent.value)
+		}
+	}
+	// Fallback when Catalog /Names has no Web Capture trees: inspect /SpiderInfo
+	// /IDS, /URLS, or legacy /SpiderContentSet entries in /SpiderInfo /C.
+	if len(wc.ContentSets) == 0 && hasSpider {
+		if d["IDS"] != nil {
+			for _, ent := range r.nameTree(d["IDS"], 0) {
+				addContentSetVal(ent.value)
+			}
+		}
+		if d["URLS"] != nil {
+			for _, ent := range r.nameTree(d["URLS"], 0) {
+				addContentSetVal(ent.value)
+			}
+		}
+		if len(wc.ContentSets) == 0 {
+			for _, elem := range arrayOf(r, d["C"]) {
+				addContentSetVal(elem)
+			}
+		}
 	}
 	return wc
 }
@@ -294,6 +666,25 @@ type PrinterMark struct {
 	MarkName string
 }
 
+func mergeSubFontRunes(dst, src *Page) {
+	if dst == nil || src == nil || len(src.fontRunes) == 0 {
+		return
+	}
+	if dst.fontRunes == nil {
+		dst.fontRunes = make(map[int]map[rune]uint16, len(src.fontRunes))
+	}
+	for fontIdx, runes := range src.fontRunes {
+		m := dst.fontRunes[fontIdx]
+		if m == nil {
+			m = make(map[rune]uint16, len(runes))
+			dst.fontRunes[fontIdx] = m
+		}
+		for r, gid := range runes {
+			m[r] = gid
+		}
+	}
+}
+
 // AddPrinterMark adds a PrinterMark annotation (ISO 32000-1 §12.5.6.20, §14.11.3)
 // with an optional appearance stream.
 func (p *Page) AddPrinterMark(x, y, w, h float64, opts PrinterMarkOptions) {
@@ -309,9 +700,10 @@ func (p *Page) AddPrinterMark(x, y, w, h float64, opts PrinterMarkOptions) {
 	}
 	var ap []byte
 	if opts.Draw != nil {
-		sub := &Page{doc: p.doc, w: w, h: h, state: newGstate()}
+		sub := &Page{doc: p.doc, w: w, h: h, resPrefix: p.resPrefix, state: newGstate()}
 		opts.Draw(sub)
-		ap = append([]byte(nil), sub.buf.Bytes()...)
+		mergeSubFontRunes(p, sub)
+		ap = append([]byte{}, sub.buf.Bytes()...)
 	}
 	p.annots = append(p.annots, &pendingAnnot{
 		dict: d,
@@ -379,8 +771,40 @@ func (r *Reader) PageSeparationInfo(page int) (*SeparationInfo, error) {
 	case String:
 		si.DeviceColorant = decodeTextString(dc)
 	}
-	if cs, ok := r.resolve(d["ColorSpace"]).(Name); ok {
+	switch cs := r.resolve(d["ColorSpace"]).(type) {
+	case Name:
 		si.ColorSpace = string(cs)
+	case Array:
+		if len(cs) > 0 {
+			fam, _ := r.resolve(cs[0]).(Name)
+			switch fam {
+			case "Separation", "DeviceN":
+				// ISO 32000-1 Table 365: /ColorSpace is a Separation or DeviceN
+				// array; extract the alternate colour space name when present
+				// (or fall back to the family name).
+				if len(cs) >= 3 {
+					if alt, ok := r.resolve(cs[2]).(Name); ok {
+						si.ColorSpace = string(alt)
+					} else if altArr, ok := r.resolve(cs[2]).(Array); ok && len(altArr) > 0 {
+						if altFam, ok := r.resolve(altArr[0]).(Name); ok {
+							si.ColorSpace = string(altFam)
+						}
+					}
+				}
+				if si.ColorSpace == "" {
+					si.ColorSpace = string(fam)
+				}
+				if si.DeviceColorant == "" && fam == "Separation" && len(cs) >= 2 {
+					if cn, ok := r.resolve(cs[1]).(Name); ok {
+						si.DeviceColorant = string(cn)
+					}
+				}
+			default:
+				if fam != "" {
+					si.ColorSpace = string(fam)
+				}
+			}
+		}
 	}
 	pageByObj := make(map[int]int, len(r.pages))
 	for i := range r.pages {
@@ -405,43 +829,74 @@ func (r *Reader) PageSeparationInfo(page int) (*SeparationInfo, error) {
 type TrapNetwork struct {
 	Page         int
 	LastModified time.Time
-	AnnotStates  []string // /AnnotStates names (e.g. "On", "Off")
-	FontFauxing  []string // /FontFauxing names
+	Version      []Ref    // /Version object refs (mutually exclusive with /LastModified)
+	AnnotStates  []string // /AnnotStates names (paired with /Version; mutually exclusive with /LastModified)
+	FontFauxing  []string // /FontFauxing font names (serialized as Font dictionary refs)
 	Draw         func(*Page)
 }
 
 // AddTrapNetwork adds a TrapNet annotation covering the page (ISO 32000-1 §14.11.6).
 func (p *Page) AddTrapNetwork(tn TrapNetwork) {
-	t := tn.LastModified
-	if t.IsZero() {
-		t = time.Now().UTC()
-	}
 	d := Dict{
-		"Type":         Name("Annot"),
-		"Subtype":      Name(AnnotTrapNet),
-		"Rect":         Array{0.0, 0.0, p.w, p.h},
-		"F":            int64(68), // Print + ReadOnly
-		"LastModified": String(t.UTC().Format("D:20060102150405+00'00'")),
+		"Type":    Name("Annot"),
+		"Subtype": Name(AnnotTrapNet),
+		"Rect":    Array{0.0, 0.0, p.w, p.h},
+		"F":       int64(68), // Print + ReadOnly
 	}
-	if len(tn.AnnotStates) > 0 {
-		arr := make(Array, len(tn.AnnotStates))
-		for i, s := range tn.AnnotStates {
-			arr[i] = Name(s)
+	useRawRef := p.doc != nil && len(p.doc.pages) > 0
+	// ISO 32000-1 Table 366: /LastModified and (/Version + /AnnotStates) are
+	// mutually exclusive.
+	if len(tn.AnnotStates) > 0 || len(tn.Version) > 0 {
+		verArr := make(Array, 0, len(tn.Version))
+		if !useRawRef {
+			for _, ref := range tn.Version {
+				verArr = append(verArr, ref)
+			}
 		}
-		d["AnnotStates"] = arr
+		d["Version"] = verArr
+		stArr := make(Array, len(tn.AnnotStates))
+		for i, s := range tn.AnnotStates {
+			stArr[i] = Name(s)
+		}
+		d["AnnotStates"] = stArr
+		if !tn.LastModified.IsZero() {
+			// Standard Table 164 annotation modification date (/M) preserves the
+			// timestamp without violating Table 366's /LastModified exclusion.
+			d["M"] = String(tn.LastModified.UTC().Format("D:20060102150405+00'00'"))
+		}
+	} else {
+		t := tn.LastModified
+		if t.IsZero() {
+			t = time.Now().UTC()
+		}
+		d["LastModified"] = String(t.UTC().Format("D:20060102150405+00'00'"))
 	}
 	if len(tn.FontFauxing) > 0 {
 		arr := make(Array, len(tn.FontFauxing))
 		for i, s := range tn.FontFauxing {
-			arr[i] = Name(s)
+			fontDict := Dict{
+				"Type":     Name("Font"),
+				"Subtype":  Name("Type1"),
+				"BaseFont": Name(s),
+			}
+			if useRawRef {
+				ref := rawRef(len(p.doc.raw))
+				p.doc.raw = append(p.doc.raw, fontDict)
+				arr[i] = ref
+			} else {
+				arr[i] = fontDict
+			}
 		}
 		d["FontFauxing"] = arr
 	}
-	var ap []byte
+	// ISO 32000-1 Table 366 requires a normal /AP appearance stream on TrapNet
+	// annotations even when Draw is nil.
+	ap := []byte{}
 	if tn.Draw != nil {
-		sub := &Page{doc: p.doc, w: p.w, h: p.h, state: newGstate()}
+		sub := &Page{doc: p.doc, w: p.w, h: p.h, resPrefix: p.resPrefix, state: newGstate()}
 		tn.Draw(sub)
-		ap = append([]byte(nil), sub.buf.Bytes()...)
+		mergeSubFontRunes(p, sub)
+		ap = append(ap, sub.buf.Bytes()...)
 	}
 	p.annots = append(p.annots, &pendingAnnot{
 		dict: d,
@@ -465,6 +920,13 @@ func (r *Reader) PageTrapNetworks(page int) ([]TrapNetwork, error) {
 		tn := TrapNetwork{Page: page}
 		if lm, ok := r.resolve(d["LastModified"]).(String); ok {
 			tn.LastModified = parsePDFDate(string(lm))
+		} else if m, ok := r.resolve(d["M"]).(String); ok {
+			tn.LastModified = parsePDFDate(string(m))
+		}
+		for _, e := range arrayOf(r, d["Version"]) {
+			if ref, ok := e.(Ref); ok {
+				tn.Version = append(tn.Version, ref)
+			}
 		}
 		for _, e := range arrayOf(r, d["AnnotStates"]) {
 			if n, ok := r.resolve(e).(Name); ok {
@@ -472,8 +934,15 @@ func (r *Reader) PageTrapNetworks(page int) ([]TrapNetwork, error) {
 			}
 		}
 		for _, e := range arrayOf(r, d["FontFauxing"]) {
-			if n, ok := r.resolve(e).(Name); ok {
-				tn.FontFauxing = append(tn.FontFauxing, string(n))
+			switch fv := r.resolve(e).(type) {
+			case Dict:
+				if bf, ok := r.resolve(fv["BaseFont"]).(Name); ok && bf != "" {
+					tn.FontFauxing = append(tn.FontFauxing, string(bf))
+				} else if nm, ok := r.resolve(fv["Name"]).(Name); ok && nm != "" {
+					tn.FontFauxing = append(tn.FontFauxing, string(nm))
+				}
+			case Name:
+				tn.FontFauxing = append(tn.FontFauxing, string(fv))
 			}
 		}
 		out = append(out, tn)
@@ -546,14 +1015,18 @@ func (o OPIDict) toVersionDict() Dict {
 // SetImageOPI attaches an Open Prepress Interface (/OPI) version dictionary
 // (ISO 32000-1 §14.11.7) to an Image registered on this document.
 func (d *Document) SetImageOPI(img *Image, opi OPIDict) error {
-	if img == nil || img.index < 0 || img.index >= len(d.images) {
+	if d == nil || img == nil || img.doc != d || img.index < 0 || img.index >= len(d.images) {
+		return errors.New("gopdf: image does not belong to this document")
+	}
+	entry := d.images[img.index]
+	if entry == nil || entry.width != img.width || entry.height != img.height {
 		return errors.New("gopdf: image does not belong to this document")
 	}
 	if opi.File == "" {
 		return errors.New("gopdf: OPI dictionary requires a non-empty File")
 	}
 	cp := opi
-	d.images[img.index].opi = &cp
+	entry.opi = &cp
 	return nil
 }
 

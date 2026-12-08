@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -319,7 +320,21 @@ type pendingAnnot struct {
 	parent  *pendingAnnot
 	replyTo *pendingAnnot
 
+	// Deferred action and additional actions serialized with page/layer ref callbacks.
+	action *Action
+	aa     *AnnotActions
+	doc    *Document
+
 	num, apNum int // assigned at write time
+}
+
+// pdfPoint converts a top-left point on the page to PDF user-space coordinates,
+// accounting for a non-zero MediaBox origin on imported or updated pages.
+func (p *Page) pdfPoint(x, y float64) (float64, float64) {
+	if p.mediaBox != nil {
+		return p.mediaBox[0] + x, p.mediaBox[3] - y
+	}
+	return x, p.h - y
 }
 
 // annotBase builds the entries every annotation shares.
@@ -366,9 +381,6 @@ func annotBase(sub AnnotType, rect [4]float64, contents string, opts NoteOptions
 		}
 		d["StateModel"] = String(textStringBytes(sm))
 	}
-	if !opts.AdditionalActions.isEmpty() {
-		d["AA"] = opts.AdditionalActions.toDict(nil)
-	}
 	return d
 }
 
@@ -412,7 +424,7 @@ func markupResources(sub AnnotType, alpha float64) Dict {
 }
 
 // addAnnotation is the shared entry point for the page-level helpers.
-func addAnnotation(rect [4]float64, sub AnnotType, contents string,
+func (p *Page) addAnnotation(rect [4]float64, sub AnnotType, contents string,
 	opts NoteOptions, defColor Color, defAlpha float64) *pendingAnnot {
 
 	c := opts.Color
@@ -424,7 +436,11 @@ func addAnnotation(rect [4]float64, sub AnnotType, contents string,
 		alpha = defAlpha
 	}
 	d := annotBase(sub, rect, contents, opts, c)
-	pa := &pendingAnnot{dict: d}
+	pa := &pendingAnnot{
+		dict: d,
+		aa:   cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:  p.doc,
+	}
 
 	switch sub {
 	case AnnotHighlight, AnnotUnderline, AnnotStrikeOut:
@@ -471,19 +487,19 @@ var (
 // you want to mark — Reader.PageText and the editing API report where text
 // sits.
 func (p *Page) AddHighlight(x, y, w, h float64, contents string, opts NoteOptions) {
-	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, w, h),
+	p.annots = append(p.annots, p.addAnnotation(p.pdfRect(x, y, w, h),
 		AnnotHighlight, contents, opts, defaultHighlight, 0.4))
 }
 
 // AddUnderline draws an underline annotation across a rectangle.
 func (p *Page) AddUnderline(x, y, w, h float64, contents string, opts NoteOptions) {
-	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, w, h),
+	p.annots = append(p.annots, p.addAnnotation(p.pdfRect(x, y, w, h),
 		AnnotUnderline, contents, opts, defaultMarkup, 1))
 }
 
 // AddStrikeOut draws a strike-through annotation across a rectangle.
 func (p *Page) AddStrikeOut(x, y, w, h float64, contents string, opts NoteOptions) {
-	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, w, h),
+	p.annots = append(p.annots, p.addAnnotation(p.pdfRect(x, y, w, h),
 		AnnotStrikeOut, contents, opts, defaultMarkup, 1))
 }
 
@@ -491,7 +507,7 @@ func (p *Page) AddStrikeOut(x, y, w, h float64, contents string, opts NoteOption
 // and show the text when it is opened.
 func (p *Page) AddNote(x, y float64, contents string, opts NoteOptions) {
 	const icon = 20
-	pa := addAnnotation(p.pdfRect(x, y, icon, icon), AnnotText, contents, opts, defaultNote, 1)
+	pa := p.addAnnotation(p.pdfRect(x, y, icon, icon), AnnotText, contents, opts, defaultNote, 1)
 	p.annots = append(p.annots, pa)
 	p.attachPopup(pa, x, y, opts)
 }
@@ -499,13 +515,13 @@ func (p *Page) AddNote(x, y float64, contents string, opts NoteOptions) {
 // AddSquareAnnotation outlines a rectangle as an annotation, which stays
 // selectable and removable rather than becoming part of the page.
 func (p *Page) AddSquareAnnotation(x, y, w, h float64, contents string, opts NoteOptions) {
-	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, w, h),
+	p.annots = append(p.annots, p.addAnnotation(p.pdfRect(x, y, w, h),
 		AnnotSquare, contents, opts, defaultMarkup, 1))
 }
 
 // AddCircleAnnotation outlines an ellipse as an annotation.
 func (p *Page) AddCircleAnnotation(x, y, w, h float64, contents string, opts NoteOptions) {
-	p.annots = append(p.annots, addAnnotation(p.pdfRect(x, y, w, h),
+	p.annots = append(p.annots, p.addAnnotation(p.pdfRect(x, y, w, h),
 		AnnotCircle, contents, opts, defaultMarkup, 1))
 }
 
@@ -527,16 +543,22 @@ func (p *Page) AddSquiggly(x, y, w, h float64, contents string, opts NoteOptions
 	amp := 1.5
 	step := 3.0
 	fmt.Fprintf(&b, "0 %s m\n", fl(amp))
-	for px := step; px <= w+step; px += step {
-		py := amp
-		if int(px/step)%2 == 1 {
-			py = 0
+	if !math.IsNaN(w) && !math.IsInf(w, 0) && w > 0 {
+		for idx := 1; ; idx++ {
+			px := float64(idx) * step
+			py := amp
+			if idx%2 == 1 {
+				py = 0
+			}
+			cx := px
+			if cx > w {
+				cx = w
+			}
+			fmt.Fprintf(&b, "%s %s l\n", fl(cx), fl(py))
+			if px >= w {
+				break
+			}
 		}
-		cx := px
-		if cx > w {
-			cx = w
-		}
-		fmt.Fprintf(&b, "%s %s l\n", fl(cx), fl(py))
 	}
 	b.WriteString("S\n")
 	p.annots = append(p.annots, &pendingAnnot{
@@ -544,6 +566,8 @@ func (p *Page) AddSquiggly(x, y, w, h float64, contents string, opts NoteOptions
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, w, h},
 		apResources: markupResources(AnnotSquiggly, alpha),
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -603,6 +627,8 @@ func (p *Page) AddFreeText(x, y, w, h float64, text string, opts NoteOptions) {
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, w, h},
 		apResources: res,
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -616,7 +642,17 @@ func (p *Page) AddLineAnnotation(x1, y1, x2, y2 float64, contents string, opts N
 	if minY > maxY {
 		minY, maxY = maxY, minY
 	}
-	pad := 4.0
+	lw := 1.5
+	if opts.BorderStyle != nil && opts.BorderStyle.Width > 0 && !math.IsNaN(opts.BorderStyle.Width) && !math.IsInf(opts.BorderStyle.Width, 0) {
+		lw = opts.BorderStyle.Width
+	}
+	sz := lw * 4
+	hasEnding := (opts.LineEndings[0] != "" && opts.LineEndings[0] != "None") ||
+		(opts.LineEndings[1] != "" && opts.LineEndings[1] != "None")
+	pad := math.Max(4.0, lw*1.5)
+	if hasEnding {
+		pad = math.Max(pad, sz+lw)
+	}
 	rect := p.pdfRect(minX-pad, minY-pad, (maxX-minX)+2*pad, (maxY-minY)+2*pad)
 	c := opts.Color
 	if c == (Color{}) {
@@ -627,8 +663,8 @@ func (p *Page) AddLineAnnotation(x1, y1, x2, y2 float64, contents string, opts N
 		alpha = 1
 	}
 	d := annotBase(AnnotLine, rect, contents, opts, c)
-	px1, py1 := x1, p.flip(y1)
-	px2, py2 := x2, p.flip(y2)
+	px1, py1 := p.pdfPoint(x1, y1)
+	px2, py2 := p.pdfPoint(x2, y2)
 	d["L"] = Array{px1, py1, px2, py2}
 	if opts.LineEndings[0] != "" || opts.LineEndings[1] != "" {
 		le0, le1 := opts.LineEndings[0], opts.LineEndings[1]
@@ -639,10 +675,6 @@ func (p *Page) AddLineAnnotation(x1, y1, x2, y2 float64, contents string, opts N
 			le1 = "None"
 		}
 		d["LE"] = Array{Name(le0), Name(le1)}
-	}
-	lw := 1.5
-	if opts.BorderStyle != nil && opts.BorderStyle.Width > 0 {
-		lw = opts.BorderStyle.Width
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "/GS gs\n%s RG %s w\n", c.components(), fl(lw))
@@ -660,13 +692,15 @@ func (p *Page) AddLineAnnotation(x1, y1, x2, y2 float64, contents string, opts N
 	lx2, ly2 := px2-rect[0], py2-rect[1]
 	fmt.Fprintf(&b, "%s %s m %s %s l S\n", fl(lx1), fl(ly1), fl(lx2), fl(ly2))
 	b.WriteString("[] 0 d\n")
-	appendLineEndingAppearance(&b, opts.LineEndings[0], lx1, ly1, lx1-lx2, ly1-ly2, lw*4, c)
-	appendLineEndingAppearance(&b, opts.LineEndings[1], lx2, ly2, lx2-lx1, ly2-ly1, lw*4, c)
+	appendLineEndingAppearance(&b, opts.LineEndings[0], lx1, ly1, lx1-lx2, ly1-ly2, sz, c)
+	appendLineEndingAppearance(&b, opts.LineEndings[1], lx2, ly2, lx2-lx1, ly2-ly1, sz, c)
 	p.annots = append(p.annots, &pendingAnnot{
 		dict:        d,
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, rect[2] - rect[0], rect[3] - rect[1]},
 		apResources: markupResources(AnnotLine, alpha),
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -700,7 +734,18 @@ func (p *Page) addPolyAnnot(sub AnnotType, pts [][2]float64, contents string, op
 			maxY = pt[1]
 		}
 	}
-	pad := 2.0
+	lw := 1.2
+	if opts.BorderStyle != nil && opts.BorderStyle.Width > 0 && !math.IsNaN(opts.BorderStyle.Width) && !math.IsInf(opts.BorderStyle.Width, 0) {
+		lw = opts.BorderStyle.Width
+	}
+	sz := lw * 4
+	hasEnding := sub == AnnotPolyLine &&
+		((opts.LineEndings[0] != "" && opts.LineEndings[0] != "None") ||
+			(opts.LineEndings[1] != "" && opts.LineEndings[1] != "None"))
+	pad := math.Max(2.0, lw*1.5)
+	if hasEnding {
+		pad = math.Max(4.0, sz+lw)
+	}
 	rect := p.pdfRect(minX-pad, minY-pad, (maxX-minX)+2*pad, (maxY-minY)+2*pad)
 	c := opts.Color
 	if c == (Color{}) {
@@ -711,22 +756,65 @@ func (p *Page) addPolyAnnot(sub AnnotType, pts [][2]float64, contents string, op
 		alpha = 1
 	}
 	d := annotBase(sub, rect, contents, opts, c)
+	if sub == AnnotPolyLine && (opts.LineEndings[0] != "" || opts.LineEndings[1] != "") {
+		le0, le1 := opts.LineEndings[0], opts.LineEndings[1]
+		if le0 == "" {
+			le0 = "None"
+		}
+		if le1 == "" {
+			le1 = "None"
+		}
+		d["LE"] = Array{Name(le0), Name(le1)}
+	}
 	verts := make(Array, 0, len(pts)*2)
+	localPts := make([][2]float64, 0, len(pts))
 	var b strings.Builder
-	fmt.Fprintf(&b, "/GS gs\n%s RG 1.2 w\n", c.components())
+	fmt.Fprintf(&b, "/GS gs\n%s RG %s w\n", c.components(), fl(lw))
+	if opts.BorderStyle != nil && opts.BorderStyle.Style == "D" && len(opts.BorderStyle.Dash) > 0 {
+		b.WriteByte('[')
+		for i, dv := range opts.BorderStyle.Dash {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(fl(dv))
+		}
+		b.WriteString("] 0 d\n")
+	}
 	for i, pt := range pts {
-		px, py := pt[0], p.flip(pt[1])
+		px, py := p.pdfPoint(pt[0], pt[1])
 		verts = append(verts, px, py)
+		lx, ly := px-rect[0], py-rect[1]
+		localPts = append(localPts, [2]float64{lx, ly})
 		op := "l"
 		if i == 0 {
 			op = "m"
 		}
-		fmt.Fprintf(&b, "%s %s %s\n", fl(px-rect[0]), fl(py-rect[1]), op)
+		fmt.Fprintf(&b, "%s %s %s\n", fl(lx), fl(ly), op)
 	}
 	if sub == AnnotPolygon {
 		b.WriteString("s\n")
 	} else {
 		b.WriteString("S\n")
+	}
+	if hasEnding {
+		b.WriteString("[] 0 d\n")
+		// Start marker points away from the first distinct subsequent vertex.
+		for k := 1; k < len(localPts); k++ {
+			dx, dy := localPts[0][0]-localPts[k][0], localPts[0][1]-localPts[k][1]
+			if dx != 0 || dy != 0 {
+				appendLineEndingAppearance(&b, opts.LineEndings[0], localPts[0][0], localPts[0][1], dx, dy, sz, c)
+				break
+			}
+		}
+		// End marker points away from the last distinct preceding vertex.
+		last := len(localPts) - 1
+		for k := last - 1; k >= 0; k-- {
+			dx, dy := localPts[last][0]-localPts[k][0], localPts[last][1]-localPts[k][1]
+			if dx != 0 || dy != 0 {
+				appendLineEndingAppearance(&b, opts.LineEndings[1], localPts[last][0], localPts[last][1], dx, dy, sz, c)
+				break
+			}
+		}
 	}
 	d["Vertices"] = verts
 	p.annots = append(p.annots, &pendingAnnot{
@@ -734,6 +822,8 @@ func (p *Page) addPolyAnnot(sub AnnotType, pts [][2]float64, contents string, op
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, rect[2] - rect[0], rect[3] - rect[1]},
 		apResources: markupResources(sub, alpha),
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -797,6 +887,8 @@ func (p *Page) AddStamp(x, y, w, h float64, stampName, contents string, opts Not
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, w, h},
 		apResources: res,
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -814,6 +906,8 @@ func (p *Page) AddCaret(x, y, w, h float64, contents string, opts NoteOptions) {
 		dict: d,
 		ap:   []byte(b.String()),
 		bbox: [4]float64{0, 0, w, h},
+		aa:   cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:  p.doc,
 	})
 }
 
@@ -844,7 +938,11 @@ func (p *Page) AddInk(strokes [][][2]float64, contents string, opts NoteOptions)
 	if first {
 		return
 	}
-	pad := 2.0
+	lw := 1.5
+	if opts.BorderStyle != nil && opts.BorderStyle.Width > 0 && !math.IsNaN(opts.BorderStyle.Width) && !math.IsInf(opts.BorderStyle.Width, 0) {
+		lw = opts.BorderStyle.Width
+	}
+	pad := math.Max(2.0, lw*1.5)
 	rect := p.pdfRect(minX-pad, minY-pad, (maxX-minX)+2*pad, (maxY-minY)+2*pad)
 	c := opts.Color
 	if c == (Color{}) {
@@ -857,14 +955,14 @@ func (p *Page) AddInk(strokes [][][2]float64, contents string, opts NoteOptions)
 	d := annotBase(AnnotInk, rect, contents, opts, c)
 	inkList := make(Array, 0, len(strokes))
 	var b strings.Builder
-	fmt.Fprintf(&b, "/GS gs\n%s RG 1.5 w 1 J 1 j\n", c.components())
+	fmt.Fprintf(&b, "/GS gs\n%s RG %s w 1 J 1 j\n", c.components(), fl(lw))
 	for _, s := range strokes {
 		if len(s) < 2 {
 			continue
 		}
 		arr := make(Array, 0, len(s)*2)
 		for i, pt := range s {
-			px, py := pt[0], p.flip(pt[1])
+			px, py := p.pdfPoint(pt[0], pt[1])
 			arr = append(arr, px, py)
 			op := "l"
 			if i == 0 {
@@ -881,6 +979,8 @@ func (p *Page) AddInk(strokes [][][2]float64, contents string, opts NoteOptions)
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, rect[2] - rect[0], rect[3] - rect[1]},
 		apResources: markupResources(AnnotInk, alpha),
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -904,6 +1004,8 @@ func (p *Page) AddRedactAnnotation(x, y, w, h float64, overlayText string, opts 
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, w, h},
 		apResources: markupResources(AnnotRedact, 0.9),
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
@@ -926,26 +1028,74 @@ func (p *Page) AddWatermarkAnnotation(x, y, w, h float64, contents string, opts 
 		ap:          []byte(b.String()),
 		bbox:        [4]float64{0, 0, w, h},
 		apResources: markupResources(AnnotWatermark, alpha),
+		aa:          cloneAnnotActionsForDoc(opts.AdditionalActions, p.doc),
+		doc:         p.doc,
 	})
 }
 
 // AddActionLink adds a clickable Link annotation bound to any PDF Action.
 func (p *Page) AddActionLink(x, y, w, h float64, action Action) {
-	p.links = append(p.links, link{x: x, y: y, w: w, h: h, action: &action})
+	cp := action.withDoc(p.doc)
+	p.links = append(p.links, link{x: x, y: y, w: w, h: h, action: &cp})
 }
 
 // writeAnnotation emits an annotation and, when it has one, the
 // appearance stream that renders it.
 func writeAnnotation(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot,
 	beginObj func(int), endObj func(), compress bool) error {
+	return writeAnnotationWithPageRef(ow, ctx, a, beginObj, endObj, compress, nil)
+}
+
+// writeAnnotationWithPageRef emits an annotation and its optional appearance
+// stream, resolving local GoTo destinations in deferred /A and /AA actions via
+// pageRefFn (mapping 0-based page index to indirect page object number).
+func writeAnnotationWithPageRef(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot,
+	beginObj func(int), endObj func(), compress bool, pageRefFn func(int) int) error {
+
+	var litCtx, exactCtx writeCtx
+	if ctx != nil {
+		litCtx = *ctx
+		exactCtx = *ctx
+	}
+	litCtx.refsAreLiteral = true
+	exactCtx.exactReals = true
+
+	var resolvePage func(int) any
+	if pageRefFn != nil {
+		resolvePage = func(idx int) any {
+			if n := pageRefFn(idx); n > 0 {
+				return Ref{Num: n}
+			}
+			return nil
+		}
+	}
+	var layerRefFn func(string) any
+	if a.doc != nil {
+		layerRefFn = a.doc.layerRefLookup()
+	}
 
 	beginObj(a.num)
 	ow.str("<<")
 	for _, k := range sortedKeys(a.dict) {
+		if (k == "A" && a.action != nil) || (k == "AA" && !a.aa.isEmpty()) {
+			continue
+		}
 		ow.str(" ")
 		writeName(ow, k)
 		ow.str(" ")
-		writeValue(ow, a.dict[k], ctx)
+		if k == "Measure" {
+			writeValue(ow, a.dict[k], &exactCtx)
+		} else {
+			writeValue(ow, a.dict[k], ctx)
+		}
+	}
+	if a.action != nil {
+		ow.str(" /A ")
+		writeValue(ow, a.action.toDictWith(resolvePage, layerRefFn), &litCtx)
+	}
+	if !a.aa.isEmpty() {
+		ow.str(" /AA ")
+		writeValue(ow, a.aa.toDictWith(resolvePage, layerRefFn), &litCtx)
 	}
 	if a.ap != nil {
 		ow.printf(" /AP << /N %d 0 R >>", a.apNum)
@@ -984,6 +1134,10 @@ func writeAnnotation(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot,
 
 // linkAnnotDict builds the dictionary for a link the drawing API created.
 func linkAnnotDict(p *Page, l link) Dict {
+	return linkAnnotDictWith(p, l, nil, nil, nil)
+}
+
+func linkAnnotDictWith(p *Page, l link, pageRefFn func(int) any, layerRefFn func(string) any, targetRefFn func(*Page) any) Dict {
 	rect := p.pdfRect(l.x, l.y, l.w, l.h)
 	d := Dict{
 		"Type":    Name("Annot"),
@@ -991,8 +1145,15 @@ func linkAnnotDict(p *Page, l link) Dict {
 		"Rect":    Array{rect[0], rect[1], rect[2], rect[3]},
 		"Border":  Array{int64(0), int64(0), int64(0)},
 	}
-	if l.url != "" {
+	if l.action != nil {
+		d["A"] = l.action.toDictWith(pageRefFn, layerRefFn)
+	} else if l.url != "" {
 		d["A"] = Dict{"S": Name("URI"), "URI": String(l.url)}
+	} else if l.target != nil && targetRefFn != nil {
+		if ref := targetRefFn(l.target); ref != nil {
+			_, top := l.target.pdfPoint(0, l.targetY)
+			d["Dest"] = Array{ref, Name("XYZ"), nil, top, nil}
+		}
 	}
 	return d
 }

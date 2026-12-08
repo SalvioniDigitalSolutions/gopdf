@@ -1,6 +1,9 @@
 package gopdf
 
-import "math"
+import (
+	"image"
+	"math"
+)
 
 // Blend modes.
 //
@@ -235,11 +238,20 @@ func setSat(c [3]float64, s float64) [3]float64 {
 
 // blended is blend with a mode applied against what is already there.
 //
+// f is element shape coverage in [0, 1] and q is element opacity in [0, 1].
 // The source colour is replaced by its blend with the backdrop, weighted
 // by how much backdrop there is: over nothing at all a Multiply has
 // nothing to multiply with and paints its own colour, which is what
 // keeps a blended paint on a transparent page from disappearing.
-func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
+func (rn *renderer) blended(x, y int, r, g, b uint8, f, q float64, m blendMode) {
+	f = clamp01(f)
+	q = clamp01(q)
+	if f <= 0 {
+		return
+	}
+	if rn.knockoutBase == nil && q <= 0 {
+		return
+	}
 	if rn.blendSpace == "DeviceGray" {
 		// ISO 32000-1 §11.4.7: every colour painted into a DeviceGray
 		// transparency group is converted to luminance before compositing.
@@ -247,16 +259,19 @@ func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
 		r, g, b = yLum, yLum, yLum
 	}
 	if m == blendNormal {
-		rn.blend(x, y, r, g, b, a)
+		rn.blend(x, y, r, g, b, f, q)
 		return
 	}
-	i := rn.dst.PixOffset(x, y)
-	p := rn.dst.Pix
-	if rn.knockoutBase != nil {
-		p = rn.knockoutBase.Pix
+	// In a knockout group, every element blends against the group's initial
+	// backdrop (knockoutBase) rather than prior elements in dst (§11.4.6).
+	bp := rn.dst.Pix
+	bi := rn.dst.PixOffset(x, y)
+	if rn.knockoutBase != nil && image.Pt(x, y).In(rn.knockoutBase.Rect) {
+		bp = rn.knockoutBase.Pix
+		bi = rn.knockoutBase.PixOffset(x, y)
 	}
-	backA := float64(p[i+3]) / 255
-	cb := [3]float64{float64(p[i]) / 255, float64(p[i+1]) / 255, float64(p[i+2]) / 255}
+	backA := float64(bp[bi+3]) / 255
+	cb := [3]float64{float64(bp[bi]) / 255, float64(bp[bi+1]) / 255, float64(bp[bi+2]) / 255}
 	cs := [3]float64{float64(r) / 255, float64(g) / 255, float64(b) / 255}
 
 	var mixed [3]float64
@@ -272,18 +287,12 @@ func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
 			my = m.applyRGB([3]float64{by, by, by}, [3]float64{sy, sy, sy})[0]
 		}
 		mixed = [3]float64{my, my, my}
-	case "DeviceCMYK":
-		// ISO 32000-1 §11.3.5 / §11.4.7: subtractive CMYK blending space applies
-		// separable blend modes on complemented CMY ink components (1 - rgb),
-		// reversing light/dark polarity relative to additive RGB.
-		if m.separable() {
-			for k := range mixed {
-				mixed[k] = 1 - m.apply(1-cb[k], 1-cs[k])
-			}
-		} else {
-			mixed = m.applyRGB(cb, cs)
-		}
 	default:
+		// ISO 32000-1 §11.3.5: separable blend modes in subtractive CMYK
+		// compute 1 - B(1 - c_b, 1 - c_s) on subtractive ink components.
+		// Because cb and cs are already additive RGB (1 - CMY), applying
+		// B(cb, cs) directly gives the exact subtractive result without
+		// double-complementing.
 		if m.separable() {
 			for k := range mixed {
 				mixed[k] = m.apply(cb[k], cs[k])
@@ -300,5 +309,5 @@ func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
 		v := (1-backA)*cs[k] + backA*mixed[k]
 		out[k] = uint8(clamp01(v)*255 + 0.5)
 	}
-	rn.blend(x, y, out[0], out[1], out[2], a)
+	rn.blend(x, y, out[0], out[1], out[2], f, q)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -118,25 +119,87 @@ func (d *Document) pdfaCheck() error {
 				return fmt.Errorf("gopdf: a PDF/A-%s document forbids transparency groups", d.pdfa)
 			}
 		}
+		for _, img := range d.images {
+			if img != nil && img.smask != nil {
+				return fmt.Errorf("gopdf: a PDF/A-%s document forbids transparent images (/SMask)", d.pdfa)
+			}
+		}
+		if d.CompressObjects {
+			return fmt.Errorf("gopdf: a PDF/A-%s document forbids object streams and cross-reference streams (CompressObjects)", d.pdfa)
+		}
+		if pdfVersionExceeds14(d.pdfVersion) {
+			return fmt.Errorf("gopdf: a PDF/A-%s document requires PDF 1.4 or earlier (got %q)", d.pdfa, d.pdfVersion)
+		}
 	}
 	if pdfaRequiresTags(d.pdfa) && !d.tagged {
 		return fmt.Errorf("gopdf: a PDF/A-%s document must be tagged (call EnableTagging)", d.pdfa)
 	}
+	hasNonCatAF := d.hasNonCatalogEmbeddedOrAF()
 	if pdfaForbidsTransparency(d.pdfa) {
-		if len(d.attachments) > 0 || len(d.associatedFiles) > 0 {
+		if len(d.attachments) > 0 || len(d.associatedFiles) > 0 || hasNonCatAF {
 			return fmt.Errorf("gopdf: a PDF/A-%s document forbids embedded files", d.pdfa)
 		}
 		if len(d.layers) > 0 {
 			return fmt.Errorf("gopdf: a PDF/A-%s document forbids optional content layers", d.pdfa)
 		}
 	}
-	if d.pdfa == PDFA4 && (len(d.attachments) > 0 || len(d.associatedFiles) > 0) {
+	if d.pdfa == PDFA4 && (len(d.attachments) > 0 || len(d.associatedFiles) > 0 || hasNonCatAF) {
 		return fmt.Errorf("gopdf: a PDF/A-4 document forbids embedded files (use PDFA4f or PDFA4e)")
 	}
-	if d.openAction != nil && isPDFAForbiddenAction(Name(d.openAction.Type)) {
+	if (d.pdfa == PDFA3b || d.pdfa == PDFA3u || d.pdfa == PDFA3a || d.pdfa == PDFA4f) && len(d.attachments) > 0 {
+		return fmt.Errorf("gopdf: a PDF/A-%s document requires embedded files to be associated via AttachAssociated (/AF and /AFRelationship)", d.pdfa)
+	}
+	if d.openAction != nil && isPDFAForbiddenAction(Name(d.openAction.Type), d.pdfa) {
 		return fmt.Errorf("gopdf: a PDF/A-%s document forbids %s open actions", d.pdfa, d.openAction.Type)
 	}
 	return nil
+}
+
+func pdfVersionExceeds14(v string) bool {
+	majorStr, minorStr, ok := strings.Cut(strings.TrimSpace(v), ".")
+	if !ok {
+		return false
+	}
+	major, err1 := strconv.Atoi(majorStr)
+	minor, err2 := strconv.Atoi(minorStr)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && minor > 4)
+}
+
+func structTagHasAF(n *StructTag) bool {
+	if n == nil {
+		return false
+	}
+	if len(n.opts.AssociatedFiles) > 0 {
+		return true
+	}
+	for _, ch := range n.children {
+		if structTagHasAF(ch) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Document) hasNonCatalogEmbeddedOrAF() bool {
+	if structTagHasAF(d.structRoot) {
+		return true
+	}
+	for _, p := range d.pages {
+		if len(p.associatedFiles) > 0 || len(p.mcAFProps) > 0 {
+			return true
+		}
+		for _, a := range p.annots {
+			if a != nil && a.dict != nil {
+				if a.dict["Subtype"] == Name("FileAttachment") || a.dict["AF"] != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // buildPDFAExtras returns the output intent the profile requires, or nil
@@ -248,12 +311,32 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	x := r.XMP()
 	if len(x.Raw) == 0 {
 		add(-1, "the file must carry an XMP metadata packet", "there is none")
-	} else if !strings.Contains(string(x.Raw), "pdfaid") {
+	} else if strings.TrimSpace(x.PDFAPart) == "" {
 		add(-1, "the metadata must identify the conformance level",
-			"the packet has no pdfaid part")
+			"the packet has no pdfaid:part")
 	} else {
 		if msg := pdfaValidateXMPID(x, level); msg != "" {
 			add(-1, "the metadata conformance level does not match the requested profile", msg)
+		}
+	}
+	if pdfaForbidsTransparency(level) {
+		if pdfVersionExceeds14(r.Version()) {
+			add(-1, "PDF/A-1 requires PDF 1.4 or earlier", fmt.Sprintf("file version is %q", r.Version()))
+		}
+		if r.xrefIsStream {
+			add(-1, "PDF/A-1 forbids cross-reference streams", "file uses a cross-reference stream (/XRef)")
+		}
+		hasObjStm := len(r.objStms) > 0
+		if !hasObjStm {
+			for _, e := range r.xref {
+				if e.inObjStm {
+					hasObjStm = true
+					break
+				}
+			}
+		}
+		if hasObjStm {
+			add(-1, "PDF/A-1 forbids object streams", "file stores objects in /ObjStm streams")
 		}
 	}
 	if pdfaIsPart4(level) && r.Version() != "2.0" {
@@ -301,7 +384,7 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	// Forbidden actions: OpenAction, catalog /AA, and /Names /JavaScript.
 	if r.Catalog()["OpenAction"] != nil {
 		if d, ok := r.resolve(r.Catalog()["OpenAction"]).(Dict); ok {
-			if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+			if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s, level) {
 				add(-1, "the file must not act on being opened", fmt.Sprint(s))
 			}
 		}
@@ -309,7 +392,7 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	if aa, ok := r.resolve(r.Catalog()["AA"]).(Dict); ok {
 		for k, av := range aa {
 			if d, ok := r.resolve(av).(Dict); ok {
-				if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+				if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s, level) {
 					add(-1, "forbidden catalog additional action", fmt.Sprintf("/AA /%s triggers /%s", k, s))
 				}
 			}
@@ -321,23 +404,37 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	}
 	// Embedded files and optional content rules per PDF/A part.
 	hasEF := names != nil && names["EmbeddedFiles"] != nil
-	hasAF := false
-	if af, ok := r.resolve(r.Catalog()["AF"]).(Array); ok && len(af) > 0 {
-		hasAF = true
+	hasCatAF := false
+	switch af := r.resolve(r.Catalog()["AF"]).(type) {
+	case Array:
+		hasCatAF = len(af) > 0
+	case Dict:
+		hasCatAF = len(af) > 0
+	}
+	hasAnyAF := hasCatAF
+	hasStructAF := false
+	if r.Tagged() && structTreeHasAF(r.Structure(), 0) {
+		hasStructAF = true
+		hasAnyAF = true
 	}
 	if pdfaForbidsTransparency(level) {
-		if hasEF || hasAF {
+		if hasEF || hasCatAF {
 			add(-1, "PDF/A-1 forbids embedded files", "document contains /EmbeddedFiles or /AF")
+		}
+		if hasStructAF {
+			add(-1, "PDF/A-1 forbids embedded files", "structure tree contains /AF associated files")
 		}
 		if r.Catalog()["OCProperties"] != nil {
 			add(-1, "PDF/A-1 forbids optional content", "catalog carries /OCProperties")
 		}
 	}
-	if level == PDFA4 && (hasEF || hasAF) {
-		add(-1, "PDF/A-4 forbids embedded files unless level f or e", "document contains /EmbeddedFiles or /AF")
-	}
-	if (level == PDFA3b || level == PDFA3u || level == PDFA3a || level == PDFA4f) && hasEF && !hasAF {
-		add(-1, "PDF/A-3 and PDF/A-4f require /AF associated-file links for embedded files", "missing catalog /AF array")
+	if level == PDFA4 {
+		if hasEF || hasCatAF {
+			add(-1, "PDF/A-4 forbids embedded files unless level f or e", "document contains /EmbeddedFiles or /AF")
+		}
+		if hasStructAF {
+			add(-1, "PDF/A-4 forbids embedded files unless level f or e", "structure tree contains /AF associated files")
+		}
 	}
 
 	// Per-page checks: fonts, transparency, forbidden filters, and annotations/actions.
@@ -395,6 +492,14 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 					continue
 				}
 				checkStreamFilters(stm, fmt.Sprintf("XObject /%s", k))
+				if pdfaHasAFValue(r, stm.dict["AF"]) {
+					hasAnyAF = true
+					if pdfaForbidsTransparency(level) {
+						add(page, "PDF/A-1 forbids embedded files", fmt.Sprintf("XObject /%s carries /AF", k))
+					} else if level == PDFA4 {
+						add(page, "PDF/A-4 forbids embedded files unless level f or e", fmt.Sprintf("XObject /%s carries /AF", k))
+					}
+				}
 				if pdfaForbidsTransparency(level) {
 					if sm := stm.dict["SMask"]; sm != nil {
 						if n, ok := r.resolve(sm).(Name); !ok || n != "None" {
@@ -407,10 +512,26 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 				}
 			}
 		}
+		if pdfaHasAFValue(r, pd["AF"]) {
+			hasAnyAF = true
+			if pdfaForbidsTransparency(level) {
+				add(page, "PDF/A-1 forbids embedded files", "page carries /AF associated files")
+			} else if level == PDFA4 {
+				add(page, "PDF/A-4 forbids embedded files unless level f or e", "page carries /AF associated files")
+			}
+		}
+		if mcAF, _ := r.MarkedContentAssociatedFiles(page); len(mcAF) > 0 {
+			hasAnyAF = true
+			if pdfaForbidsTransparency(level) {
+				add(page, "PDF/A-1 forbids embedded files", "page marked content carries /AF associated files")
+			} else if level == PDFA4 {
+				add(page, "PDF/A-4 forbids embedded files unless level f or e", "page marked content carries /AF associated files")
+			}
+		}
 		if aa, ok := r.resolve(pd["AA"]).(Dict); ok {
 			for k, av := range aa {
 				if d, ok := r.resolve(av).(Dict); ok {
-					if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+					if s, ok := r.resolve(d["S"]).(Name); ok && isPDFAForbiddenAction(s, level) {
 						add(page, "forbidden page additional action", fmt.Sprintf("/AA /%s triggers /%s", k, s))
 					}
 				}
@@ -426,15 +547,30 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 				if (sub == "3D" || sub == "RichMedia") && level != PDFA4e {
 					add(page, "3D and RichMedia annotations require PDF/A-4e", fmt.Sprintf("annotation /%s", sub))
 				}
+				if sub == "FileAttachment" {
+					if pdfaForbidsTransparency(level) {
+						add(page, "PDF/A-1 forbids embedded files", "page has /FileAttachment annotation")
+					} else if level == PDFA4 {
+						add(page, "PDF/A-4 forbids embedded files unless level f or e", "page has /FileAttachment annotation")
+					}
+				}
+				if pdfaHasAFValue(r, ad["AF"]) {
+					hasAnyAF = true
+					if pdfaForbidsTransparency(level) {
+						add(page, "PDF/A-1 forbids embedded files", fmt.Sprintf("annotation /%s carries /AF", sub))
+					} else if level == PDFA4 {
+						add(page, "PDF/A-4 forbids embedded files unless level f or e", fmt.Sprintf("annotation /%s carries /AF", sub))
+					}
+				}
 				if act, ok := r.resolve(ad["A"]).(Dict); ok {
-					if s, ok := r.resolve(act["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+					if s, ok := r.resolve(act["S"]).(Name); ok && isPDFAForbiddenAction(s, level) {
 						add(page, "forbidden annotation action", fmt.Sprintf("annotation /%s triggers /%s", sub, s))
 					}
 				}
 				if aa, ok := r.resolve(ad["AA"]).(Dict); ok {
 					for k, aav := range aa {
 						if act, ok := r.resolve(aav).(Dict); ok {
-							if s, ok := r.resolve(act["S"]).(Name); ok && isPDFAForbiddenAction(s) {
+							if s, ok := r.resolve(act["S"]).(Name); ok && isPDFAForbiddenAction(s, level) {
 								add(page, "forbidden annotation additional action", fmt.Sprintf("/AA /%s triggers /%s", k, s))
 							}
 						}
@@ -470,14 +606,51 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 			}
 		}
 	}
+	if (level == PDFA3b || level == PDFA3u || level == PDFA3a || level == PDFA4f) && hasEF && !hasAnyAF {
+		add(-1, "PDF/A-3 and PDF/A-4f require /AF associated-file links for embedded files", "missing /AF associated-file link")
+	}
 	return out
 }
 
-func isPDFAForbiddenAction(s Name) bool {
+func pdfaHasAFValue(r *Reader, v any) bool {
+	if v == nil {
+		return false
+	}
+	switch af := r.resolve(v).(type) {
+	case Array:
+		return len(af) > 0
+	case Dict:
+		return len(af) > 0
+	}
+	return false
+}
+
+func structTreeHasAF(nodes []*StructNode, depth int) bool {
+	if depth > 64 {
+		return false
+	}
+	for _, n := range nodes {
+		if len(n.AssociatedFiles) > 0 {
+			return true
+		}
+		if structTreeHasAF(n.Children, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPDFAForbiddenAction(s Name, level PDFAConformance) bool {
 	switch s {
 	case "Launch", "JavaScript", "Sound", "Movie", "ResetForm", "ImportData",
-		"Hide", "SetOCGState", "Rendition", "Trans", "GoTo3DView", "URI":
+		"Hide", "Rendition", "Trans", "SetState", "NOP":
 		return true
+	case "SetOCGState":
+		// Allowed in PDF/A-2, PDF/A-3, and PDF/A-4; forbidden in PDF/A-1.
+		return pdfaForbidsTransparency(level)
+	case "GoTo3DView", "RichMediaExecute":
+		// Permitted only in PDF/A-4e (engineering profile).
+		return level != PDFA4e
 	}
 	return false
 }
@@ -510,47 +683,63 @@ func pdfHasBinaryHeaderComment(data []byte) bool {
 }
 
 func pdfaValidateXMPID(x XMP, level PDFAConformance) string {
+	part := strings.TrimSpace(x.PDFAPart)
 	if pdfaIsPart4(level) {
-		if x.PDFAPart != "4" {
+		if part != "4" {
 			return fmt.Sprintf("pdfaid:part is %q, want \"4\"", x.PDFAPart)
 		}
-		if x.PDFARev == "" {
+		if strings.TrimSpace(x.PDFARev) == "" {
 			return "missing pdfaid:rev"
 		}
-		conf := strings.ToLower(x.PDFAConformance)
-		if level == PDFA4f && conf != "f" {
-			return fmt.Sprintf("pdfaid:conformance is %q, want \"f\"", x.PDFAConformance)
-		}
-		if level == PDFA4e && conf != "e" {
-			return fmt.Sprintf("pdfaid:conformance is %q, want \"e\"", x.PDFAConformance)
+		conf := strings.ToLower(strings.TrimSpace(x.PDFAConformance))
+		switch level {
+		case PDFA4:
+			if conf != "" {
+				return fmt.Sprintf("pdfaid:conformance is %q, must be omitted for base PDF/A-4", x.PDFAConformance)
+			}
+		case PDFA4f:
+			if conf != "f" {
+				return fmt.Sprintf("pdfaid:conformance is %q, want \"f\"", x.PDFAConformance)
+			}
+		case PDFA4e:
+			if conf != "e" {
+				return fmt.Sprintf("pdfaid:conformance is %q, want \"e\"", x.PDFAConformance)
+			}
 		}
 		return ""
 	}
 	if len(level) < 2 {
-		return ""
+		return fmt.Sprintf("unsupported PDF/A conformance level %q", level)
 	}
 	wantPart := string(level[0])
 	wantConf := strings.ToUpper(string(level[1]))
-	if x.PDFAPart != "" && x.PDFAPart != wantPart {
+	if part != wantPart {
 		return fmt.Sprintf("pdfaid:part is %q, want %q", x.PDFAPart, wantPart)
 	}
-	gotConf := strings.ToUpper(x.PDFAConformance)
-	if gotConf != "" {
-		// Conformance hierarchy: A >= U >= B (a 2U or 2A document also satisfies 2B).
-		rank := func(c string) int {
-			switch c {
-			case "B":
-				return 1
-			case "U":
-				return 2
-			case "A":
-				return 3
+	gotConf := strings.ToUpper(strings.TrimSpace(x.PDFAConformance))
+	if gotConf == "" {
+		return fmt.Sprintf("missing pdfaid:conformance (want %q)", wantConf)
+	}
+	// Conformance hierarchy: A >= U >= B (a 2U or 2A document also satisfies 2B).
+	// Part 1 has no U conformance level (only B and A).
+	rank := func(p, c string) int {
+		switch c {
+		case "B":
+			return 1
+		case "U":
+			if p == "1" {
+				return 0
 			}
-			return 0
+			return 2
+		case "A":
+			return 3
 		}
-		if rank(gotConf) < rank(wantConf) {
-			return fmt.Sprintf("pdfaid:conformance is %q, which does not meet %q", x.PDFAConformance, wantConf)
-		}
+		return 0
+	}
+	gotRank := rank(wantPart, gotConf)
+	wantRank := rank(wantPart, wantConf)
+	if gotRank == 0 || wantRank == 0 || gotRank < wantRank {
+		return fmt.Sprintf("pdfaid:conformance is %q, which does not meet %q", x.PDFAConformance, wantConf)
 	}
 	return ""
 }
@@ -722,7 +911,7 @@ func pdfaCheckFontWidthsAndCID(r *Reader, page int, name Name, dict Dict, add fu
 				if cidSetStm, ok := r.resolve(fd["CIDSet"]).(*rawStream); ok && len(cidWidths) > 0 {
 					if bits, err := r.decodeStream(cidSetStm.dict, cidSetStm.data); err == nil {
 						for cid := range cidWidths {
-							if cid < 0 {
+							if cid < 0 || cid > maxPDFCID {
 								continue
 							}
 							byteIdx := cid / 8
@@ -746,9 +935,12 @@ func pdfaCheckFontWidthsAndCID(r *Reader, page int, name Name, dict Dict, add fu
 								ctgBytes, _ = r.decodeStream(ctgStm.dict, ctgStm.data)
 							}
 							for cid, declW := range cidWidths {
+								if cid < 0 || math.IsNaN(declW) || math.IsInf(declW, 0) {
+									continue
+								}
 								gid := cid
 								if ctgBytes != nil {
-									if cid*2+1 >= len(ctgBytes) {
+									if cid >= len(ctgBytes)/2 {
 										continue
 									}
 									gid = int(binary.BigEndian.Uint16(ctgBytes[cid*2 : cid*2+2]))
@@ -775,7 +967,7 @@ func pdfaCheckFontWidthsAndCID(r *Reader, page int, name Name, dict Dict, add fu
 	if sub == "TrueType" {
 		fd, _ := r.resolve(dict["FontDescriptor"]).(Dict)
 		widthsArr, okW := r.resolve(dict["Widths"]).(Array)
-		firstChar, okF := toInt(r.resolve(dict["FirstChar"]))
+		firstChar, okF, _ := parseBoundedInt(r.resolve(dict["FirstChar"]), 0, 255)
 		if fd == nil || !okW || !okF {
 			return
 		}
@@ -793,8 +985,11 @@ func pdfaCheckFontWidthsAndCID(r *Reader, page int, name Name, dict Dict, add fu
 		}
 		for i, wv := range widthsArr {
 			declW, ok := toFloat(r.resolve(wv))
-			if !ok {
+			if !ok || math.IsNaN(declW) || math.IsInf(declW, 0) {
 				continue
+			}
+			if i > 255-firstChar {
+				break
 			}
 			code := firstChar + i
 			if code < 32 || code > 126 {
@@ -814,34 +1009,68 @@ func pdfaCheckFontWidthsAndCID(r *Reader, page int, name Name, dict Dict, add fu
 	}
 }
 
+const (
+	maxPDFCID          = 65535
+	maxCIDWidthEntries = 65536
+)
+
+// parseBoundedInt converts a parsed PDF integer/real to an int within
+// [minVal, maxVal], guarding NaN/Inf and integer overflow across architectures.
+// It returns (value, inRange, isNumber).
+func parseBoundedInt(v any, minVal, maxVal int) (int, bool, bool) {
+	switch t := v.(type) {
+	case int64:
+		if t < int64(minVal) || t > int64(maxVal) {
+			return 0, false, true
+		}
+		return int(t), true, true
+	case float64:
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < float64(minVal) || t > float64(maxVal) {
+			return 0, false, true
+		}
+		return int(t), true, true
+	}
+	return 0, false, false
+}
+
 func parsePDFCIDWidths(r *Reader, v any) map[int]float64 {
 	arr, ok := r.resolve(v).(Array)
 	if !ok || len(arr) == 0 {
 		return nil
 	}
 	out := make(map[int]float64)
-	for i := 0; i < len(arr); {
-		cStart, ok := toInt(r.resolve(arr[i]))
-		if !ok || i+1 >= len(arr) {
+	writes := 0
+	for i := 0; i < len(arr) && writes < maxCIDWidthEntries; {
+		cStart, startOK, startIsNum := parseBoundedInt(r.resolve(arr[i]), 0, maxPDFCID)
+		if !startIsNum || i+1 >= len(arr) {
 			break
 		}
 		next := r.resolve(arr[i+1])
 		if list, ok := next.(Array); ok {
-			for j, wv := range list {
-				if w, ok := toFloat(r.resolve(wv)); ok {
-					out[cStart+j] = w
+			if startOK {
+				for j, wv := range list {
+					if j > maxPDFCID-cStart || writes >= maxCIDWidthEntries {
+						break
+					}
+					if w, ok := toFloat(r.resolve(wv)); ok && !math.IsNaN(w) && !math.IsInf(w, 0) {
+						out[cStart+j] = w
+						writes++
+					}
 				}
 			}
 			i += 2
 			continue
 		}
 		if i+2 < len(arr) {
-			cEnd, okE := toInt(next)
+			cEnd, endOK, endIsNum := parseBoundedInt(next, 0, maxPDFCID)
 			w, okW := toFloat(r.resolve(arr[i+2]))
-			if okE && okW && cEnd >= cStart && cEnd-cStart < 65536 {
-				for c := cStart; c <= cEnd; c++ {
+			if startOK && endOK && okW && !math.IsNaN(w) && !math.IsInf(w, 0) && cEnd >= cStart {
+				for c := cStart; c <= cEnd && writes < maxCIDWidthEntries; c++ {
 					out[c] = w
+					writes++
 				}
+			} else if !endIsNum {
+				break
 			}
 			i += 3
 			continue

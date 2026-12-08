@@ -37,7 +37,11 @@ func (o *Outline) SetClosed(closed bool) *Outline {
 // SetAction binds a PDF Action (/A) to this outline item instead of or in
 // addition to a page destination.
 func (o *Outline) SetAction(a Action) *Outline {
-	cp := a
+	var doc *Document
+	if o.page != nil {
+		doc = o.page.doc
+	}
+	cp := a.withDoc(doc)
 	o.action = &cp
 	return o
 }
@@ -237,7 +241,7 @@ func (p *Page) AddReply(parentName string, x, y float64, contents string, opts N
 		return fmt.Errorf("gopdf: no annotation with Name %q on page to reply to", parentName)
 	}
 	const icon = 20
-	pa := addAnnotation(p.pdfRect(x, y, icon, icon), AnnotText, contents, opts, defaultNote, 1)
+	pa := p.addAnnotation(p.pdfRect(x, y, icon, icon), AnnotText, contents, opts, defaultNote, 1)
 	pa.replyTo = target
 	pa.dict["RT"] = Name("R")
 	p.annots = append(p.annots, pa)

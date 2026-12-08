@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"io"
+	"math"
 )
 
 // A picture written into a page's own instructions.
@@ -119,13 +120,20 @@ func inlineColorSpace(r *Reader, v any, res Dict) any {
 // stream after it — which is what every reader does, and the reason
 // writers do not put packed binary data in line without a text filter.
 func inlineImageData(r *Reader, content []byte, from int, d Dict) (to, after int) {
+	if from < 0 {
+		from = 0
+	}
+	if from > len(content) {
+		return len(content), len(content)
+	}
+	rem := len(content) - from
 	isEI := func(i int) bool {
-		return i+1 < len(content) && content[i] == 'E' && content[i+1] == 'I' &&
+		return i >= 0 && i+1 < len(content) && content[i] == 'E' && content[i+1] == 'I' &&
 			(i+2 == len(content) || isWS(content[i+2]) || isDelim(content[i+2]))
 	}
 	// ISO 32000-2 §8.9.7: explicit /L (/Length) gives the exact byte count of
 	// inline image data so compressed streams containing "EI" never truncate.
-	if n, ok := toInt(d["Length"]); ok && n >= 0 && from+n <= len(content) {
+	if n, ok := toInt(d["Length"]); ok && n >= 0 && n <= rem {
 		j := from + n
 		for j < len(content) && isWS(content[j]) {
 			j++
@@ -150,7 +158,7 @@ func inlineImageData(r *Reader, content []byte, from int, d Dict) (to, after int
 		if b, ok := d["ImageMask"].(bool); ok && b {
 			bpc, comps = 1, 1
 		}
-		if n := h * ((w*bpc*comps + 7) / 8); n > 0 && w > 0 && from+n <= len(content) {
+		if n, ok := inlineRawByteLen(w, h, bpc, comps, rem); ok {
 			j := from + n
 			for j < len(content) && isWS(content[j]) {
 				j++
@@ -165,7 +173,7 @@ func inlineImageData(r *Reader, content []byte, from int, d Dict) (to, after int
 	// turn up in any long run of packed data — is not mistaken for the
 	// end of the picture.
 	if name, _ := d["Filter"].(Name); name == "FlateDecode" {
-		if n := deflatedLength(content[from:]); n > 0 {
+		if n := deflatedLength(content[from:]); n > 0 && n <= rem {
 			j := from + n
 			for j < len(content) && isWS(content[j]) {
 				j++
@@ -185,6 +193,27 @@ func inlineImageData(r *Reader, content []byte, from int, d Dict) (to, after int
 		}
 	}
 	return from, len(content)
+}
+
+// inlineRawByteLen computes h * ceil(w * bpc * comps / 8) without signed
+// integer overflow, returning ok=false if the product is invalid or exceeds
+// maxBytes.
+func inlineRawByteLen(w, h, bpc, comps, maxBytes int) (int, bool) {
+	if w <= 0 || h <= 0 || bpc <= 0 || comps <= 0 || maxBytes <= 0 {
+		return 0, false
+	}
+	if bpc > (math.MaxInt-7)/comps {
+		return 0, false
+	}
+	bitsPerPx := bpc * comps
+	if w > (math.MaxInt-7)/bitsPerPx {
+		return 0, false
+	}
+	rowBytes := (w*bitsPerPx + 7) / 8
+	if rowBytes <= 0 || h > maxBytes/rowBytes {
+		return 0, false
+	}
+	return h * rowBytes, true
 }
 
 // deflatedLength is how many bytes of data the deflated stream at its
@@ -230,6 +259,9 @@ var noPage = &Reader{}
 // and ID.
 func skipInlineData(content []byte, idEnd int, operands []contentToken) int {
 	from := idEnd
+	if from < 0 {
+		from = 0
+	}
 	if from < len(content) && isWS(content[from]) {
 		from++
 	}

@@ -4,9 +4,9 @@ import "errors"
 
 // Document Requirements (ISO 32000-1 §12.10, Tables 267–268).
 
-// RequirementHandler describes a /RH requirement handler dictionary (Table 268).
+// RequirementHandler describes a /RH requirement handler dictionary (Table 265 / ISO 32000-2 Table 276).
 type RequirementHandler struct {
-	// Type is the handler type name (/T), e.g. "JS" or "NoOp".
+	// Type is the handler type name (/S), e.g. "JS" or "NoOp".
 	Type string
 	// DisplayName is an optional human-readable handler description (/DisplayName).
 	DisplayName string
@@ -39,7 +39,7 @@ func (req Requirement) toDict() Dict {
 		for _, h := range req.Handlers {
 			hd := Dict{"Type": Name("ReqHandler")}
 			if h.Type != "" {
-				hd["T"] = Name(h.Type)
+				hd["S"] = Name(h.Type)
 			}
 			if h.DisplayName != "" {
 				hd["DisplayName"] = String(textStringBytes(h.DisplayName))
@@ -82,14 +82,22 @@ func (r *Reader) Requirements() []Requirement {
 					continue
 				}
 				var h RequirementHandler
-				if t, ok := r.resolve(hd["T"]).(Name); ok {
+				if s, ok := r.resolve(hd["S"]).(Name); ok {
+					h.Type = string(s)
+				} else if t, ok := r.resolve(hd["T"]).(Name); ok {
+					// Fallback for legacy non-conforming files that wrote /T.
 					h.Type = string(t)
 				}
 				if dn, ok := r.resolve(hd["DisplayName"]).(String); ok {
 					h.DisplayName = decodeTextString(dn)
 				}
-				if sc, ok := r.resolve(hd["Script"]).(String); ok {
+				switch sc := r.resolve(hd["Script"]).(type) {
+				case String:
 					h.Script = decodeTextString(sc)
+				case *rawStream:
+					if raw, err := r.decodeStream(sc.dict, sc.data); err == nil {
+						h.Script = decodeTextString(raw)
+					}
 				}
 				req.Handlers = append(req.Handlers, h)
 			}

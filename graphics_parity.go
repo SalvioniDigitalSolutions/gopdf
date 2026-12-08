@@ -25,7 +25,9 @@ func (p *Page) SetRenderingIntent(intent RenderingIntent) {
 	if intent == "" {
 		intent = IntentRelativeColorimetric
 	}
-	p.op("/%s ri", string(intent))
+	var nb strings.Builder
+	writeName(&nb, Name(intent))
+	p.op("%s ri", nb.String())
 }
 
 func (p *Page) emitExtGState(a alphaState) {
@@ -427,7 +429,7 @@ func (d *Document) AddAlternateImage(base, alt *Image, defaultForPrinting bool) 
 	if base == nil || alt == nil {
 		return errors.New("gopdf: alternate image requires both base and alternate images")
 	}
-	if base.index < 0 || base.index >= len(d.images) || alt.index < 0 || alt.index >= len(d.images) {
+	if base.doc != d || alt.doc != d || base.index < 0 || base.index >= len(d.images) || alt.index < 0 || alt.index >= len(d.images) {
 		return errors.New("gopdf: image does not belong to this document")
 	}
 	if base.index == alt.index {
@@ -539,16 +541,20 @@ func (p *Page) AddReferenceXObject(ref ReferenceXObject, x, y, w, h float64, pro
 		refDict["ID"] = Array{String(ref.ID[0]), String(ref.ID[1])}
 	}
 	var content []byte
+	var subAF []mcAFProp
 	if proxy != nil {
 		sub := &Page{doc: p.doc, w: w, h: h, state: newGstate()}
 		proxy(sub)
 		content = append([]byte(nil), sub.buf.Bytes()...)
+		subAF = append([]mcAFProp(nil), sub.mcAFProps...)
 	}
 	xo := &formXObject{
 		bbox:            [4]float64{0, 0, w, h},
 		refDict:         refDict,
 		content:         content,
 		useDocResources: true,
+		maxPattern:      len(p.doc.patterns),
+		mcAFProps:       subAF,
 	}
 	idx := len(p.doc.xobjects)
 	p.doc.xobjects = append(p.doc.xobjects, xo)
@@ -683,6 +689,8 @@ func (p *Page) SetSoftMask(opts SoftMaskOptions, draw func(*Page)) {
 		},
 		content:         append([]byte(nil), sub.buf.Bytes()...),
 		useDocResources: true,
+		maxPattern:      len(p.doc.patterns),
+		mcAFProps:       append([]mcAFProp(nil), sub.mcAFProps...),
 	}
 	xoIdx := len(p.doc.xobjects)
 	p.doc.xobjects = append(p.doc.xobjects, xo)
@@ -735,6 +743,21 @@ type ShadingPattern struct {
 	shadingIdx int
 }
 
+// shadingBBoxRect converts a top-left [x, y, w, h] rectangle into the same
+// page-drawing PDF coordinate space as shading /Coords (unshifted by MediaBox
+// origin, matching Page.flip).
+func (p *Page) shadingBBoxRect(box [4]float64) [4]float64 {
+	x0, x1 := box[0], box[0]+box[2]
+	if x0 > x1 {
+		x0, x1 = x1, x0
+	}
+	y0, y1 := p.flip(box[1]+box[3]), p.flip(box[1])
+	if y0 > y1 {
+		y0, y1 = y1, y0
+	}
+	return [4]float64{x0, y0, x1, y1}
+}
+
 // NewLinearShadingPattern creates a PatternType 2 axial shading pattern with
 // optional /BBox and /Background.
 func (p *Page) NewLinearShadingPattern(x0, y0, x1, y1 float64, opts ShadingPatternOptions, stops ...GradientStop) (*ShadingPattern, error) {
@@ -747,7 +770,7 @@ func (p *Page) NewLinearShadingPattern(x0, y0, x1, y1 float64, opts ShadingPatte
 		stops:  norm,
 	}
 	if opts.BBox != nil {
-		r := p.pdfRect(opts.BBox[0], opts.BBox[1], opts.BBox[2], opts.BBox[3])
+		r := p.shadingBBoxRect(*opts.BBox)
 		s.bbox = &r
 	}
 	if opts.Background != nil {
@@ -777,7 +800,7 @@ func (p *Page) NewRadialShadingPattern(cx, cy, rInner, rOuter float64, opts Shad
 		stops:  norm,
 	}
 	if opts.BBox != nil {
-		r := p.pdfRect(opts.BBox[0], opts.BBox[1], opts.BBox[2], opts.BBox[3])
+		r := p.shadingBBoxRect(*opts.BBox)
 		s.bbox = &r
 	}
 	if opts.Background != nil {

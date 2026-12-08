@@ -77,9 +77,35 @@ func (rn *renderer) lookupSpace(res Dict, operands []contentToken) *colorSpace {
 	return rn.readSpace(spaces[name], 0)
 }
 
-// readSpace works out a colour space from its object.
+// readSpace works out a colour space from its object, sharing the renderer's
+// parsed colour-space and ICC profile caches across the page.
 func (rn *renderer) readSpace(v any, depth int) *colorSpace {
-	return readColorSpace(rn.r, v, depth)
+	if rn.csCache == nil {
+		rn.csCache = make(map[Ref]*colorSpace)
+	}
+	if rn.iccCache == nil {
+		rn.iccCache = make(map[Ref]*iccColorProfile)
+	}
+	ctx := csReadCtx{
+		r:        rn.r,
+		active:   make(map[Ref]bool),
+		csCache:  rn.csCache,
+		iccCache: rn.iccCache,
+	}
+	return ctx.read(v, depth, false)
+}
+
+// parseICCStream decodes and parses an ICC profile stream, memoizing the
+// result (including parse failures as nil) on rn.iccCache keyed by stream Ref.
+func (rn *renderer) parseICCStream(raw any, stm *rawStream) *iccColorProfile {
+	if stm == nil {
+		return nil
+	}
+	if rn.iccCache == nil {
+		rn.iccCache = make(map[Ref]*iccColorProfile)
+	}
+	ctx := csReadCtx{r: rn.r, iccCache: rn.iccCache}
+	return ctx.parseICC(raw, stm)
 }
 
 // imageSpace works out an image's colour space. Some producers name an
@@ -100,33 +126,102 @@ func (rn *renderer) imageSpace(v any, res Dict) *colorSpace {
 	return rn.readSpace(spaces[name], 0)
 }
 
+const maxColorSpaceVisits = 256
+
+type csReadCtx struct {
+	r        *Reader
+	visits   int
+	active   map[Ref]bool
+	csCache  map[Ref]*colorSpace
+	iccCache map[Ref]*iccColorProfile
+}
+
+// parseICC decodes and parses an ICC profile stream, memoizing by indirect Ref.
+func (ctx *csReadCtx) parseICC(raw any, stm *rawStream) *iccColorProfile {
+	if stm == nil || ctx.r == nil {
+		return nil
+	}
+	ref, hasRef := raw.(Ref)
+	if hasRef && ctx.iccCache != nil {
+		if prof, seen := ctx.iccCache[ref]; seen {
+			return prof
+		}
+	}
+	var prof *iccColorProfile
+	if data, err := ctx.r.decodeStream(stm.dict, stm.data); err == nil {
+		if p, err := parseICCProfile(data); err == nil {
+			prof = p
+		}
+	}
+	if hasRef && ctx.iccCache != nil {
+		ctx.iccCache[ref] = prof
+	}
+	return prof
+}
+
 // readColorSpace resolves a PDF colour space object into an executable
 // conversion to sRGB.
 func readColorSpace(r *Reader, v any, depth int) *colorSpace {
-	if depth > 8 || r == nil {
+	ctx := csReadCtx{
+		r:        r,
+		active:   make(map[Ref]bool),
+		csCache:  make(map[Ref]*colorSpace),
+		iccCache: make(map[Ref]*iccColorProfile),
+	}
+	return ctx.read(v, depth, false)
+}
+
+func (ctx *csReadCtx) read(v any, depth int, separationOnly bool) *colorSpace {
+	if depth > 8 || ctx.r == nil || ctx.visits >= maxColorSpaceVisits {
 		return nil
 	}
+	ctx.visits++
+	r := ctx.r
+	ref, isRef := v.(Ref)
+	if isRef {
+		if cached, ok := ctx.csCache[ref]; ok {
+			if !separationOnly || (cached != nil && cached.family == "Separation") {
+				return cached
+			}
+			return nil
+		}
+		if ctx.active[ref] {
+			return nil
+		}
+		ctx.active[ref] = true
+		defer delete(ctx.active, ref)
+	}
+
+	var res *colorSpace
 	switch t := r.resolve(v).(type) {
 	case Name:
+		if separationOnly {
+			return nil
+		}
 		switch t {
 		case "DeviceGray", "G":
-			return &colorSpace{n: 1, family: "DeviceGray"}
+			res = &colorSpace{n: 1, family: "DeviceGray"}
 		case "DeviceRGB", "RGB":
-			return &colorSpace{n: 3, family: "DeviceRGB"}
+			res = &colorSpace{n: 3, family: "DeviceRGB"}
 		case "DeviceCMYK", "CMYK":
-			return &colorSpace{n: 4, family: "DeviceCMYK"}
+			res = &colorSpace{n: 4, family: "DeviceCMYK"}
 		case "CalGray":
-			return &colorSpace{n: 1, family: "CalGray"}
+			res = &colorSpace{n: 1, family: "CalGray"}
 		case "CalRGB":
-			return &colorSpace{n: 3, family: "CalRGB"}
+			res = &colorSpace{n: 3, family: "CalRGB"}
 		case "Lab":
-			return &colorSpace{n: 3, family: "Lab"}
+			res = &colorSpace{n: 3, family: "Lab"}
 		}
 	case Array:
 		if len(t) == 0 {
 			return nil
 		}
 		family, _ := r.resolve(t[0]).(Name)
+		// ISO 32000-1 §8.6.6.5 Table 71: DeviceN /Attributes /Colorants
+		// entries must be Separation colour spaces (reject nested DeviceN).
+		if separationOnly && family != "Separation" {
+			return nil
+		}
 		switch family {
 		case "ICCBased":
 			if len(t) >= 2 {
@@ -136,21 +231,22 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 						n = 3
 					}
 					cs := &colorSpace{n: n, family: "ICCBased"}
-					if data, err := r.decodeStream(stm.dict, stm.data); err == nil {
-						if prof, err := parseICCProfile(data); err == nil && prof.channels == n {
-							cs.icc = prof
-							return cs
+					if prof := ctx.parseICC(t[1], stm); prof != nil && prof.channels == n {
+						cs.icc = prof
+						res = cs
+					} else if alt := stm.dict["Alternate"]; alt != nil {
+						if altCS := ctx.read(alt, depth+1, false); altCS != nil {
+							res = altCS
+						} else {
+							res = cs
 						}
+					} else {
+						res = cs
 					}
-					if alt := stm.dict["Alternate"]; alt != nil {
-						if altCS := readColorSpace(r, alt, depth+1); altCS != nil {
-							return altCS
-						}
-					}
-					return cs
+					break
 				}
 			}
-			return &colorSpace{n: 3, family: "ICCBased"}
+			res = &colorSpace{n: 3, family: "ICCBased"}
 		case "CalGray":
 			cs := &colorSpace{n: 1, family: "CalGray"}
 			if len(t) >= 2 {
@@ -158,7 +254,7 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 					cs.calGray = parseCalGray(r, d)
 				}
 			}
-			return cs
+			res = cs
 		case "CalRGB":
 			cs := &colorSpace{n: 3, family: "CalRGB"}
 			if len(t) >= 2 {
@@ -166,7 +262,7 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 					cs.calRGB = parseCalRGB(r, d)
 				}
 			}
-			return cs
+			res = cs
 		case "Lab":
 			cs := &colorSpace{n: 3, family: "Lab"}
 			if len(t) >= 2 {
@@ -174,12 +270,12 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 					cs.lab = parseLabSpace(r, d)
 				}
 			}
-			return cs
+			res = cs
 		case "Indexed", "I":
 			if len(t) < 4 {
 				return nil
 			}
-			base := readColorSpace(r, t[1], depth+1)
+			base := ctx.read(t[1], depth+1, false)
 			if base == nil {
 				return nil
 			}
@@ -201,7 +297,7 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 					table = data
 				}
 			}
-			return &colorSpace{n: 1, family: "Indexed", indexed: table, hival: hival, hasHival: true, base: base}
+			res = &colorSpace{n: 1, family: "Indexed", indexed: table, hival: hival, hasHival: true, base: base}
 		case "Separation", "DeviceN":
 			// The tint runs through a function into an alternate space.
 			at := 2
@@ -226,9 +322,10 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 				}
 			}
 			if len(t) <= at {
-				return &colorSpace{n: n, family: family, names: compNames}
+				res = &colorSpace{n: n, family: family, names: compNames}
+				break
 			}
-			cs := &colorSpace{n: n, family: family, names: compNames, alt: readColorSpace(r, t[at], depth+1)}
+			cs := &colorSpace{n: n, family: family, names: compNames, alt: ctx.read(t[at], depth+1, false)}
 			if len(t) > at+1 {
 				cs.tint = loadFunction(r, t[at+1])
 			}
@@ -239,25 +336,35 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 						cs.isNChannel = true
 					}
 					if colDict, ok := r.resolve(attrs["Colorants"]).(Dict); ok && len(colDict) > 0 {
-						cs.colorants = make(map[Name]*colorSpace, len(colDict))
-						for k, v := range colDict {
-							if sub := readColorSpace(r, v, depth+1); sub != nil {
+						capHint := len(colDict)
+						if capHint > maxColorSpaceVisits {
+							capHint = maxColorSpaceVisits
+						}
+						cs.colorants = make(map[Name]*colorSpace, capHint)
+						for k, cv := range colDict {
+							if ctx.visits >= maxColorSpaceVisits {
+								break
+							}
+							if sub := ctx.read(cv, depth+1, true); sub != nil {
 								cs.colorants[k] = sub
 							}
 						}
 					}
 				}
 			}
-			return cs
+			res = cs
 		case "Pattern":
 			cs := &colorSpace{n: 1, family: "Pattern"}
 			if len(t) >= 2 {
-				cs.base = readColorSpace(r, t[1], depth+1)
+				cs.base = ctx.read(t[1], depth+1, false)
 			}
-			return cs
+			res = cs
 		}
 	}
-	return nil
+	if isRef && ctx.visits < maxColorSpaceVisits && (!separationOnly || (res != nil && res.family == "Separation")) {
+		ctx.csCache[ref] = res
+	}
+	return res
 }
 
 // initial is the colour a space starts at, which is black everywhere.
@@ -538,9 +645,9 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 			lim := rn.paintLimit(localGS.clip)
 			for y := lim.Min.Y; y < lim.Max.Y; y++ {
 				for x := lim.Min.X; x < lim.Max.X; x++ {
-					a := localGS.clip.at(x, y) * localGS.fillAlpha
-					if a > 0 {
-						rn.blended(x, y, cr, cg, cb, a, localGS.mode)
+					f, q := rn.shapeOpacity(1, localGS.fillAlpha, localGS.clip, localGS.softMask, localGS.alphaIsShape, x, y)
+					if f > 0 && (rn.knockoutBase != nil || q > 0) {
+						rn.blended(x, y, cr, cg, cb, f, q, localGS.mode)
 					}
 				}
 			}
@@ -583,6 +690,9 @@ func (rn *renderer) shadeDict(v any, gs *renderState, useBackground bool) {
 	t0, t1 := 0.0, 1.0
 	if dom := floatArray(rn.r, d["Domain"]); len(dom) == 2 && dom[0] != dom[1] {
 		t0, t1 = dom[0], dom[1]
+	}
+	if !rn.chargePattern(256 * funcEvalWeight(fn)) {
+		return
 	}
 	ramp := buildRamp(space, fn, t0, t1)
 	if localGS.hasTransfer {
@@ -650,8 +760,8 @@ func (rn *renderer) shadeRadial(gs *renderState, ramp *shadeRamp,
 	lim := rn.paintLimit(gs.clip)
 	for y := lim.Min.Y; y < lim.Max.Y; y++ {
 		for x := lim.Min.X; x < lim.Max.X; x++ {
-			alpha := gs.clip.at(x, y) * gs.fillAlpha
-			if alpha <= 0 {
+			f, q := rn.shapeOpacity(1, gs.fillAlpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
 			ux, uy := inv.apply(float64(x)+0.5, float64(y)+0.5)
@@ -665,7 +775,7 @@ func (rn *renderer) shadeRadial(gs *renderState, ramp *shadeRamp,
 			}
 			col := ramp.at(s)
 			rn.blended(x, y, uint8(clamp01(col[0])*255+0.5), uint8(clamp01(col[1])*255+0.5),
-				uint8(clamp01(col[2])*255+0.5), alpha, gs.mode)
+				uint8(clamp01(col[2])*255+0.5), f, q, gs.mode)
 		}
 	}
 }
@@ -732,8 +842,8 @@ func (rn *renderer) shadeAxial(gs *renderState, ramp *shadeRamp,
 	lim := rn.paintLimit(gs.clip)
 	for y := lim.Min.Y; y < lim.Max.Y; y++ {
 		for x := lim.Min.X; x < lim.Max.X; x++ {
-			a := gs.clip.at(x, y) * gs.fillAlpha
-			if a <= 0 {
+			f, q := rn.shapeOpacity(1, gs.fillAlpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
 			ux, uy := inv.apply(float64(x)+0.5, float64(y)+0.5)
@@ -752,7 +862,7 @@ func (rn *renderer) shadeAxial(gs *renderState, ramp *shadeRamp,
 			}
 			c := ramp.at(t)
 			rn.blended(x, y, uint8(clamp01(c[0])*255+0.5), uint8(clamp01(c[1])*255+0.5),
-				uint8(clamp01(c[2])*255+0.5), a, gs.mode)
+				uint8(clamp01(c[2])*255+0.5), f, q, gs.mode)
 		}
 	}
 }
@@ -774,8 +884,9 @@ func (rn *renderer) shadeSolid(gs *renderState, space *colorSpace, fn pdfFunctio
 	lim := rn.paintLimit(gs.clip)
 	for y := lim.Min.Y; y < lim.Max.Y; y++ {
 		for x := lim.Min.X; x < lim.Max.X; x++ {
-			if a := gs.clip.at(x, y) * gs.fillAlpha; a > 0 {
-				rn.blended(x, y, r8, g8, b8, a, gs.mode)
+			f, q := rn.shapeOpacity(1, gs.fillAlpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f > 0 && (rn.knockoutBase != nil || q > 0) {
+				rn.blended(x, y, r8, g8, b8, f, q, gs.mode)
 			}
 		}
 	}

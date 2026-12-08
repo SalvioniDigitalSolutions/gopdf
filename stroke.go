@@ -32,6 +32,9 @@ type strokeStyle struct {
 // has been scaled with it.
 func strokeOutline(p *rasterPath, st strokeStyle) *rasterPath {
 	w := st.width
+	if math.IsNaN(w) || math.IsInf(w, 0) {
+		return &rasterPath{}
+	}
 	if w <= 0 {
 		// A zero width means the thinnest line the device can draw.
 		w = 0.8
@@ -212,9 +215,17 @@ func addTriangle(out *rasterPath, a, b, c point) {
 // addCircle appends a disc, as a polygon fine enough that its edge does
 // not show at the sizes a page uses.
 func addCircle(out *rasterPath, at point, r float64) {
-	steps := 8 + int(r*2)
-	if steps > 64 {
-		steps = 64
+	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 ||
+		math.IsNaN(at.x) || math.IsNaN(at.y) || math.IsInf(at.x, 0) || math.IsInf(at.y, 0) {
+		return
+	}
+	// Check r in float64 before converting to int so huge radii cannot overflow.
+	steps := 64
+	if r < 28 {
+		steps = 8 + int(r*2)
+	}
+	if steps < 8 {
+		steps = 8
 	}
 	pts := make([]point, 0, steps)
 	for i := 0; i < steps; i++ {
@@ -266,8 +277,12 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 		return p.subs
 	}
 
+	const maxDashSegments = 100000
 	var out []subpath
 	for _, s := range p.subs {
+		if len(out) >= maxDashSegments {
+			break
+		}
 		pts := dedupe(s.pts)
 		if s.closed && len(pts) > 1 && pts[0] != pts[len(pts)-1] {
 			pts = append(pts, pts[0])
@@ -280,13 +295,20 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 		if on {
 			cur = []point{pts[0]}
 		}
-		for i := 1; i < len(pts); i++ {
+		for i := 1; i < len(pts) && len(out) < maxDashSegments; i++ {
 			a, b := pts[i-1], pts[i]
 			segLen := math.Hypot(b.x-a.x, b.y-a.y)
+			if math.IsNaN(segLen) || math.IsInf(segLen, 0) || segLen <= 0 {
+				continue
+			}
 			pos := 0.0
-			for segLen-pos > 1e-9 {
+			for segLen-pos > 1e-9 && len(out) < maxDashSegments {
 				step := math.Min(left, segLen-pos)
-				pos += step
+				nextPos := pos + step
+				if nextPos <= pos || math.IsNaN(nextPos) || math.IsInf(nextPos, 0) {
+					break
+				}
+				pos = nextPos
 				left -= step
 				at := point{a.x + (b.x-a.x)*pos/segLen, a.y + (b.y-a.y)*pos/segLen}
 				if on {
@@ -320,7 +342,7 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 func positiveDash(dash []float64) []float64 {
 	any := false
 	for _, d := range dash {
-		if d < 0 {
+		if math.IsNaN(d) || math.IsInf(d, 0) || d < 0 {
 			return nil
 		}
 		if d > 0 {
@@ -338,7 +360,7 @@ func dashStart(pattern []float64, phase float64) (idx int, on bool, left float64
 	on = true
 	idx = 0
 	left = pattern[0]
-	if phase <= 0 {
+	if math.IsNaN(phase) || math.IsInf(phase, 0) || phase <= 0 {
 		return idx, on, left
 	}
 	guard := 0
