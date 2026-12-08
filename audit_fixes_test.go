@@ -2004,26 +2004,7 @@ func TestAuditStreamReaderRejectsSixSpanByteRange(t *testing.T) {
 	// Replace with 6 entries (splitting the second range and leaving a 1-byte unsigned gap).
 	six := fmt.Sprintf("[%d %d %d %d %d %d]", a, b, c, 1, c+2, d-2)
 	if len(six) > len(orig) {
-		// Append padding so six fits cleanly in a fresh handcrafted PDF.
-		var crafted bytes.Buffer
-		crafted.Write(pdfBytes[:idx+lbr])
-		crafted.WriteString(six)
-		crafted.Write(pdfBytes[idx+lbr+rbr+1:])
-		// Reopen via streaming NewReaderFrom.
-		rs, err := NewReaderFrom(bytes.NewReader(crafted.Bytes()), int64(crafted.Len()))
-		if err != nil {
-			// If xref offset shift caused repair/error, that's also fine; ensure Verify never passes.
-			return
-		}
-		for _, sig := range rs.Signatures() {
-			if err := sig.Verify(); err == nil {
-				t.Fatal("streaming NewReaderFrom accepted 6-span ByteRange signature")
-			}
-			if sig.CoversWholeFile {
-				t.Fatal("streaming NewReaderFrom set CoversWholeFile=true for 6-span ByteRange")
-			}
-		}
-		return
+		t.Fatalf("6-span ByteRange %q (%d bytes) exceeds /ByteRange placeholder %q (%d bytes)", six, len(six), string(orig), len(orig))
 	}
 	patched := append([]byte(nil), pdfBytes...)
 	copy(patched[idx+lbr:], six)

@@ -280,18 +280,9 @@ func TestVisibleSignatureExistingFieldRSAPSSAndLock(t *testing.T) {
 	}
 
 	// Verify Poppler pdfsig -nocert validates RSASSA-PSS PAdES signature on existing field!
-	if pdfsig, err := exec.LookPath("pdfsig"); err == nil {
-		dir := t.TempDir()
-		pPath := filepath.Join(dir, "pss_visible.pdf")
-		if err := os.WriteFile(pPath, signed1.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		out, _ := exec.Command(pdfsig, "-nocert", pPath).CombinedOutput()
-		sOut := string(out)
-		if !strings.Contains(sOut, "CFOApproval") || !strings.Contains(sOut, "Signature is Valid.") {
-			t.Errorf("pdfsig failed to validate RSASSA-PSS CFOApproval:\n%s", sOut)
-		}
-	}
+	t.Run("pdfsig", func(t *testing.T) {
+		verifyPDFSigBlocks(t, signed1.Bytes(), []string{"CFOApproval"}, nil, false)
+	})
 
 	// 3. Add a brand-new visible signature on page 1 (2nd page) with custom Lines.
 	u2 := Update(r1)
@@ -793,16 +784,22 @@ func TestCoverageZeroPercentAPIsAndEdgePaths(t *testing.T) {
 	}
 	// Trigger repair path by mangling startxref offset.
 	damaged := bytes.Replace(raw, []byte("startxref\n"), []byte("startxref\n99999999\n%"), 1)
-	if rDam, err := NewReader(damaged); err == nil && !rDam.Repaired() {
+	rDam, err := NewReader(damaged)
+	if err != nil {
+		t.Fatalf("NewReader(damaged xref) failed to repair: %v", err)
+	}
+	if !rDam.Repaired() {
 		t.Error("expected damaged xref file to report Repaired() == true")
 	}
 
 	// Stream.Data() on content stream.
-	if stm, ok := r.Resolve(r.PageDict(0)["Contents"]).(*Stream); ok {
-		data, err := stm.Data()
-		if err != nil || !bytes.Contains(data, []byte("Hello Alice")) {
-			t.Errorf("Stream.Data = %q err=%v", data, err)
-		}
+	stm, ok := r.Resolve(r.PageDict(0)["Contents"]).(*Stream)
+	if !ok {
+		t.Fatalf("page Contents is %T, want *Stream", r.Resolve(r.PageDict(0)["Contents"]))
+	}
+	data, err := stm.Data()
+	if err != nil || !bytes.Contains(data, []byte("Hello Alice")) {
+		t.Errorf("Stream.Data = %q err=%v", data, err)
 	}
 
 	// Updater.Reader, SetFitMode, SetMaxExtraLines, AddImageFile, AddImageReader.

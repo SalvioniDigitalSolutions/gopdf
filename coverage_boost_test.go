@@ -30,8 +30,19 @@ func TestCoveragePredictorsAndFunctions(t *testing.T) {
 		t.Fatalf("PNG predictors: len=%d err=%v", len(out), err)
 	}
 	// Paeth branches: a wins, b wins, c wins
-	if paeth(10, 20, 20) != 10 || paeth(20, 10, 20) != 10 || paeth(10, 10, 10) != 10 || paeth(0, 255, 255) != 0 || paeth(50, 40, 10) != 50 || paeth(10, 50, 20) != 50 || paeth(10, 20, 30) != 10 {
-		t.Log("paeth branches exercised")
+	for _, tc := range []struct{ a, b, c, want byte }{
+		{10, 20, 20, 10}, // a wins
+		{20, 10, 20, 10}, // b wins
+		{10, 20, 15, 15}, // c wins
+		{10, 10, 10, 10},
+		{0, 255, 255, 0},
+		{50, 40, 10, 50},
+		{10, 50, 20, 50},
+		{10, 20, 30, 10},
+	} {
+		if got := paeth(tc.a, tc.b, tc.c); got != tc.want {
+			t.Errorf("paeth(%d, %d, %d) = %d, want %d", tc.a, tc.b, tc.c, got, tc.want)
+		}
 	}
 	if _, err := applyPredictor([]byte{9, 1, 2, 3, 4}, Dict{"Predictor": int64(12), "Columns": int64(4)}, r); err == nil {
 		t.Error("expected error on invalid PNG filter byte 9")

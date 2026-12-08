@@ -12,6 +12,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
+	"math"
 	"math/big"
 	"strings"
 	"testing"
@@ -30,6 +31,7 @@ func TestCoverageCalculatorAndCMapStreams(t *testing.T) {
 		"{ true false and true false or true false xor not { 0.9 } if pop 0.5 }",
 		"{ 0 0 div pop 0.5 }", // safe div-by-zero / error path
 	}
+	wantVals := []float64{0.5, 0.5, 0.5, 0.8, 0.5, 0.5, 0.0}
 	for i, src := range progs {
 		fn := loadFunction(r, &rawStream{
 			dict: Dict{
@@ -42,8 +44,11 @@ func TestCoverageCalculatorAndCMapStreams(t *testing.T) {
 		if fn == nil {
 			t.Fatalf("prog %d failed to parse", i)
 		}
-		_ = fn.eval(0.5)
-		_ = evalFunction(fn, []float64{0.5})
+		got := fn.eval(0.5)
+		gotN := evalFunction(fn, []float64{0.5})
+		if len(got) != 1 || len(gotN) != 1 || math.Abs(got[0]-wantVals[i]) > 1e-6 || math.Abs(gotN[0]-wantVals[i]) > 1e-6 {
+			t.Errorf("prog %d: eval(0.5)=%v evalFunction=%v, want %v", i, got, gotN, wantVals[i])
+		}
 	}
 
 	// 2. loadEncodingCMap on *rawStream with WMode=1, UseCMap, begincodespacerange, begincidchar, begincidrange.
@@ -521,18 +526,31 @@ func TestCoverageICCMAB8BitLabAndPDFXChecks(t *testing.T) {
 
 	// image_extract colorSpaceInfo for DeviceN, Separation, CalGray, ICCBased (1 & 4), Indexed error.
 	im := ImageRef{r: &Reader{}, stream: &rawStream{dict: Dict{}}}
-	for _, cs := range []any{
-		Name("DeviceGray"), Name("DeviceCMYK"), Name("DeviceRGB"), Name("OtherCS"),
-		Array{},
-		Array{Name("CalGray"), Dict{}},
-		Array{Name("Separation"), Name("Spot"), Name("DeviceGray")},
-		Array{Name("DeviceN"), Array{Name("C"), Name("M")}, Name("DeviceCMYK")},
-		Array{Name("ICCBased"), &rawStream{dict: Dict{"N": int64(1)}}},
-		Array{Name("ICCBased"), &rawStream{dict: Dict{"N": int64(4)}}},
-		Array{Name("Indexed"), Name("DeviceRGB")}, // malformed -> error
+	for _, tc := range []struct {
+		cs      any
+		wantErr bool
+		wantN   int
+	}{
+		{Name("DeviceGray"), false, 1},
+		{Name("DeviceCMYK"), false, 4},
+		{Name("DeviceRGB"), false, 3},
+		{Name("OtherCS"), false, 3},
+		{Array{}, false, 3},
+		{Array{Name("CalGray"), Dict{}}, false, 1},
+		{Array{Name("Separation"), Name("Spot"), Name("DeviceGray")}, false, 1},
+		{Array{Name("DeviceN"), Array{Name("C"), Name("M")}, Name("DeviceCMYK")}, false, 2},
+		{Array{Name("ICCBased"), &rawStream{dict: Dict{"N": int64(1)}}}, false, 1},
+		{Array{Name("ICCBased"), &rawStream{dict: Dict{"N": int64(4)}}}, false, 4},
+		{Array{Name("Indexed"), Name("DeviceRGB")}, true, 0}, // malformed -> error
 	} {
-		im.stream.dict["ColorSpace"] = cs
-		_, _, _, _ = im.colorSpaceInfo()
+		im.stream.dict["ColorSpace"] = tc.cs
+		_, comps, _, err := im.colorSpaceInfo()
+		if (err != nil) != tc.wantErr {
+			t.Errorf("colorSpaceInfo(%v) err=%v, wantErr=%v", tc.cs, err, tc.wantErr)
+		}
+		if !tc.wantErr && comps != tc.wantN {
+			t.Errorf("colorSpaceInfo(%v) comps=%d, want %d", tc.cs, comps, tc.wantN)
+		}
 	}
 
 	// fontinfo loadCIDWidths individual-array + range + DW.
@@ -640,16 +658,18 @@ func TestCoverageTTFCompositeFaxAndCFFSubset(t *testing.T) {
 		t.Errorf("decodeFax G3 2D: %v", err)
 	}
 
-	// 3. CFF subsetting & charstring walking on system OpenType CFF font if present.
-	if font, err := LoadFont("/System/Library/Fonts/Supplemental/STIXGeneral.otf"); err == nil {
-		doc := New()
-		p := doc.AddPage()
-		p.SetFont(font, 14)
-		p.Text(50, 50, "Hello World 0123456789 αβγ∑∫")
-		raw := docBytes(t, doc)
-		r := NewReaderOrFail(t, raw)
-		if _, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeText: true}); err != nil {
-			t.Errorf("RenderPage STIXGeneral OTF: %v", err)
-		}
+	// 3. CFF subsetting & charstring walking on system OpenType CFF font.
+	font, err := LoadFont(testOTFPath(t))
+	if err != nil {
+		t.Fatalf("LoadFont OTF: %v", err)
+	}
+	doc := New()
+	p := doc.AddPage()
+	p.SetFont(font, 14)
+	p.Text(50, 50, "Hello World 0123456789")
+	raw := docBytes(t, doc)
+	r := NewReaderOrFail(t, raw)
+	if _, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeText: true}); err != nil {
+		t.Errorf("RenderPage OTF: %v", err)
 	}
 }

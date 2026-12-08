@@ -608,7 +608,7 @@ func TestJPXFewBytesManySamples(t *testing.T) {
 	}
 	// The clock only catches work that should not have been done at all:
 	// transforming thirty-six million zeros takes many times this.
-	if d := time.Since(start); d > 20*time.Second {
+	if d := time.Since(start); d > 20*time.Second*raceSlowdown {
 		t.Errorf("%d bytes took %v to decode", len(b), d)
 	}
 }

@@ -1850,7 +1850,8 @@ func TestSection1DeepCoverage(t *testing.T) {
 		if matchReverseRule([]uint16{1, 2, 3}, 1, gsubReverseRule{lookahead: [][]uint16{{9}}}) {
 			t.Error("expected lookahead mismatch")
 		}
-		if _, _ = (&ttfFont{}).applyGSUB(nil, nil); false {
+		if gs, _ := (&ttfFont{}).applyGSUB(nil, nil); len(gs) != 0 {
+			t.Errorf("applyGSUB(nil, nil) = %v, want empty", gs)
 		}
 
 		// Grayscale colour-key image mask + nil/empty AF helpers.

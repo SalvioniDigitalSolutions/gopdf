@@ -1210,8 +1210,8 @@ Unencrypted output is byte-for-byte <strong>deterministic</strong>.</li>
 dictionaries into an object stream and writes a cross-reference stream
 instead of a table — 71% smaller on a twelve-page document with many
 small objects. Streams stay in the file body, where the format requires
-them. It is opt-in, and skipped for encrypted documents, whose strings
-are protected per object rather than by an enclosing stream.</li>
+them. It is opt-in and supports both unencrypted and encrypted documents
+(ISO&nbsp;32000-1 &sect;7.5.7, &sect;7.6.1).</li>
 <li>Graphics-state setters skip operators that would not change anything,
 with <code>Push</code>/<code>Pop</code>-aware tracking, so repetitive drawing code
 still produces compact content streams.</li>
@@ -1326,10 +1326,10 @@ encodings this package does not carry. Both are answered by supplying a
 substitute; without one their text is left undrawn, and
 <code>RenderPageDetail</code> reports how many glyphs that came to
 rather than handing back a page that looks complete.</p>
-<p>A transparency group is composited onto the page rather than onto a
-surface of its own, so an isolated or knockout group is drawn as an
-ordinary one. It shows only where a group's own overlaps would have been
-resolved among themselves before reaching the page.</p>
+<p>Isolated and knockout transparency groups are composited onto dedicated
+offscreen surfaces (honouring group colour space <code>/CS</code>,
+<code>/I</code>, and <code>/K</code>) before compositing back onto the
+parent backdrop.</p>
 </div>
 
 <h3>How close it is</h3>
@@ -1500,7 +1500,7 @@ this is the shape of it.</p>
 <tr><td><code>Runs</code>, <code>ExtractText</code></td><td>The text on a page, operation by operation.</td></tr>
 <tr><td><code>ReplaceText</code>, <code>Blocks</code> + <code>ReplaceTextReflow</code>, <code>Flows</code> + <code>ReplaceTextFlow</code></td><td>In-line, re-wrapped within a paragraph, and re-wrapped at any length.</td></tr>
 <tr><td><code>Restyle</code></td><td>Change a run's typeface, size or colour.</td></tr>
-<tr><td><code>Redactor.Attachments</code>, <code>KeepAttachments</code></td><td>See the files a document carries, and decide whether a redaction keeps them.</td></tr>
+<tr><td><code>Redactor.Attachments</code></td><td>Inspect the embedded files a document carries before redaction unconditionally strips them (including PDF&nbsp;2.0 <code>/AF</code> associated files).</td></tr>
 <tr><td><code>ReplaceImage</code>, <code>RemoveAnnotations</code>, <code>SetFormValues</code></td><td>Images, annotations, fields.</td></tr>
 <tr><td><code>SetPageOrder</code>, <code>RemovePage</code>, <code>MovePage</code>, <code>SetPageRotation</code></td><td>Page operations.</td></tr>
 <tr><td><code>AddObject</code>, <code>SetObject</code>, <code>SetCatalogEntry</code>, <code>SetPageEntry</code>, <code>NewStream</code>, <code>Dict.Clone</code></td><td>Write objects directly, for anything the typed API does not model.</td></tr>
@@ -1554,22 +1554,27 @@ it.</li>
 fields editable.</li>
 <li>OpenType subsetting keeps glyph names and subroutines, so
 <code>.otf</code> embeds are larger than TrueType ones.</li>
-<li>Encrypted files are read, but public-key (certificate) security
-handlers are not supported.</li>
-<li>Type 3 fonts are read — their widths are scaled through the font
-matrix and their text extracts — but authoring one is not supported.</li>
-<li>Redaction removes content, not structural names such as a font's
-<code>/BaseFont</code>. Vector artwork straddling the edge of an area is
-covered but not deleted; <code>PartialArtwork</code> reports it.</li>
+<li>Both password-based (RC4, AES-128, AES-256, ISO/TS&nbsp;32003 AES-256-GCM)
+and public-key certificate security handlers (RSA PKCS#1/OAEP and ECDH
+<code>KeyAgreeRecipientInfo</code>) are supported, along with ISO/TS&nbsp;32004
+encryption MAC protection.</li>
+<li>Type&nbsp;3 fonts are supported for both reading and authoring
+(<code>NewType3Font</code>), including colour (<code>d0</code>) and
+uncoloured (<code>d1</code>) glyph procedures.</li>
+<li>Redaction removes content, embedded files, and PDF&nbsp;2.0 associated
+files, not structural names such as a font's <code>/BaseFont</code>. Vector
+artwork straddling the edge of an area is covered but not deleted;
+<code>PartialArtwork</code> reports it.</li>
 <li>Signature and timestamp verification run strictly offline against
 caller-supplied <code>x509.NewCertPool()</code> roots; querying remote TSA,
 OCSP or CRL servers is intentionally left out of the library.</li>
 </ul>
 
-<h3>Roadmap</h3>
-<p>CID-keyed CFF subsetting · certificate security
-handlers · mesh shadings and tiling patterns · PDF/A conformance ·
-linearization · reflow that cascades across pages.</p>
+<h3>Standards coverage</h3>
+<p>PDF&nbsp;1.7 &amp; PDF&nbsp;2.0 · ISO/TS&nbsp;32001/32002/32003/32004 ·
+PDF/A-1..4 · PDF/X-1a/3/4/6 · PDF/VT · PDF/UA-1/2 · PAdES-LTA ·
+linearization · CID-keyed CFF &amp; variable/colour fonts · cross-page
+text reflow.</p>
 
 <footer>
 <p><strong>gopdf</strong> — MIT licensed ·

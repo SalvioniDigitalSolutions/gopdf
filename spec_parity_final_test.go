@@ -1182,24 +1182,18 @@ func TestPAdESLTADocTimeStampFieldMDPAndSeedValues(t *testing.T) {
 	}
 
 	// Cross-check PAdES-LTA file with Poppler pdfsig -nocert & OpenSSL!
-	if pdfsig, err := exec.LookPath("pdfsig"); err == nil {
-		dir := t.TempDir()
-		pPath := filepath.Join(dir, "pades_lta.pdf")
-		if err := os.WriteFile(pPath, ltaBytes, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		out, _ := exec.Command(pdfsig, "-nocert", pPath).CombinedOutput()
-		sOut := string(out)
-		if !strings.Contains(sOut, "ApprovalSig") || !strings.Contains(sOut, "Signature1") || !strings.Contains(sOut, "DocTimeStamp1") {
-			t.Errorf("pdfsig did not detect ApprovalSig + Signature1 + DocTimeStamp1:\n%s", sOut)
-		}
-		if !strings.Contains(sOut, "ETSI.CAdES.detached") || !strings.Contains(sOut, "Signature is Valid.") {
-			t.Errorf("pdfsig did not validate PAdES signature:\n%s", sOut)
+	// Poppler validates ETSI.CAdES.detached signatures (ApprovalSig and Signature1)
+	// and detects DocTimeStamp1 covering the total document; OpenSSL below verifies
+	// DocTimeStamp1 cryptographically because Poppler leaves ETSI.RFC3161 unverified.
+	t.Run("pdfsig", func(t *testing.T) {
+		sOut := verifyPDFSigBlocks(t, ltaBytes, []string{"Signature1"}, []string{"ApprovalSig", "DocTimeStamp1"}, true)
+		if !strings.Contains(sOut, "ETSI.CAdES.detached") {
+			t.Errorf("pdfsig did not report ETSI.CAdES.detached:\n%s", sOut)
 		}
 		if !strings.Contains(sOut, "Total document signed") {
 			t.Errorf("pdfsig did not report DocTimeStamp1 covering total document:\n%s", sOut)
 		}
-	}
+	})
 	if openssl, err := exec.LookPath("openssl"); err == nil && docTS.Timestamp != nil {
 		dir := t.TempDir()
 		tokPath := filepath.Join(dir, "docts.der")

@@ -1429,25 +1429,58 @@ func TestSpecParityEdgeCasesAndValidators(t *testing.T) {
 		tmpDoc.AddPage()
 		psSpot := loadFunction(NewReaderOrFail(t, docBytes(t, tmpDoc)), &rawStream{
 			dict: Dict{
-				"FunctionType": 4,
+				"FunctionType": int64(4),
 				"Domain":       Array{-1.0, 1.0, -1.0, 1.0},
 				"Range":        Array{-1.0, 1.0},
 			},
 			data: []byte("{ dup mul exch dup mul add 1 exch sub }"),
 		})
+		if psSpot == nil {
+			t.Fatal("loadFunction failed to parse custom Type 4 halftone spot function")
+		}
 		htCustom := &Halftone{Type: 1, Frequency: 15, Angle: 0, spotFunc: psSpot}
+		if got := evalSpotFunction(htCustom, 0, 0); math.Abs(got-1.0) > 1e-6 {
+			t.Errorf("custom spotFunc(0,0) = %v, want 1.0", got)
+		}
+		if got := evalSpotFunction(htCustom, 1, 0); math.Abs(got-0.0) > 1e-6 {
+			t.Errorf("custom spotFunc(1,0) = %v, want 0.0", got)
+		}
 		ht10 := &Halftone{Type: 10, XSquare: 2, YSquare: 2, Thresholds: []byte{10, 80, 160, 240, 40, 120, 200, 250}}
 		ht16Single := &Halftone{Type: 16, Width: 2, Height: 2, Thresholds: []byte{0x10, 0x00, 0x50, 0x00, 0x90, 0x00, 0xE0, 0x00}}
 		ht16Dual := &Halftone{Type: 16, Width: 2, Height: 1, Width2: 2, Height2: 1, Thresholds: []byte{0x20, 0x00, 0x60, 0x00, 0xA0, 0x00, 0xE0, 0x00}}
 		ht5 := &Halftone{Type: 5, Colorants: map[string]*Halftone{
 			"Cyan": htCustom, "Magenta": ht10, "Yellow": ht16Dual, "Default": ht16Single,
 		}}
-		for _, ht := range []*Halftone{nil, htCustom, ht10, ht16Single, ht16Dual, ht5} {
+		for idx, ht := range []*Halftone{nil, htCustom, ht10, ht16Single, ht16Dual, ht5} {
+			minT, maxT := 2.0, -1.0
+			seenZero, seenFull := false, false
 			for y := -2; y < 8; y++ {
 				for x := -2; x < 8; x++ {
-					_ = screenHalftoneRGB([3]float64{0.4, 0.5, 0.7}, ht, x, y, 72, [2]float64{1, 1})
-					_ = evalHalftoneThreshold(ht, x, y, 72, [2]float64{0, 0})
+					rgb := screenHalftoneRGB([3]float64{0.4, 0.5, 0.7}, ht, x, y, 72, [2]float64{1, 1})
+					for c := 0; c < 3; c++ {
+						if rgb[c] == 0 {
+							seenZero = true
+						} else if rgb[c] == 255 {
+							seenFull = true
+						}
+					}
+					th := evalHalftoneThreshold(ht, x, y, 72, [2]float64{0, 0})
+					if math.IsNaN(th) || th < 0 || th > 1 {
+						t.Fatalf("evalHalftoneThreshold[%d](%d,%d) out of [0,1]: %v", idx, x, y, th)
+					}
+					if th < minT {
+						minT = th
+					}
+					if th > maxT {
+						maxT = th
+					}
 				}
+			}
+			if ht != nil && maxT-minT < 0.05 {
+				t.Errorf("halftone[%d] produced degenerate constant threshold range [%v, %v]", idx, minT, maxT)
+			}
+			if ht != nil && (!seenZero || !seenFull) {
+				t.Errorf("halftone[%d] screening did not produce both on and off halftone dots", idx)
 			}
 		}
 	})

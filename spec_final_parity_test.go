@@ -1546,7 +1546,19 @@ func TestFinalParityDeepBranches(t *testing.T) {
 	//    ScaleUniformAroundCenter/Rotate/RotateAroundCenter/Skew/SkewAroundCenter/ColrGlyph/Composite)
 	//    + nested transforms under PaintGlyph + foreground PaintSolid + all composite modes.
 	for mode := uint8(0); mode <= 30; mode++ {
-		_ = colrCompositeToBlend(mode)
+		bm := colrCompositeToBlend(mode)
+		if mode == 14 && bm != blendScreen {
+			t.Errorf("colrCompositeToBlend(14) = %v, want blendScreen", bm)
+		}
+		if mode == 15 && bm != blendOverlay {
+			t.Errorf("colrCompositeToBlend(15) = %v, want blendOverlay", bm)
+		}
+		if mode == 24 && bm != blendMultiply {
+			t.Errorf("colrCompositeToBlend(24) = %v, want blendMultiply", bm)
+		}
+		if mode == 30 && bm != blendNormal {
+			t.Errorf("colrCompositeToBlend(30) = %v, want blendNormal", bm)
+		}
 	}
 	baseFont, err := LoadFont(testFontPath(t))
 	if err != nil {
@@ -1854,8 +1866,26 @@ func TestFinalParityDeepBranches(t *testing.T) {
 	}
 
 	// 7. Rich text CSS color & style variants + Structure /A array of dicts + ISO extension dedup.
-	for _, css := range []string{"black", "white", "red", "green", "blue", "gray", "#f0a", "#112233", "rgb(10,20,30)", "invalid"} {
-		_, _ = parseRichTextColor(css)
+	for _, tc := range []struct {
+		css    string
+		wantOK bool
+		want   Color
+	}{
+		{"black", true, Color{0, 0, 0}},
+		{"white", true, Color{255, 255, 255}},
+		{"red", true, Color{255, 0, 0}},
+		{"green", true, Color{0, 128, 0}},
+		{"blue", true, Color{0, 0, 255}},
+		{"gray", true, Color{128, 128, 128}},
+		{"#f0a", true, Color{255, 0, 170}},
+		{"#112233", true, Color{0x11, 0x22, 0x33}},
+		{"rgb(10,20,30)", true, Color{10, 20, 30}},
+		{"invalid", false, Color{}},
+	} {
+		got, ok := parseRichTextColor(tc.css)
+		if ok != tc.wantOK || (tc.wantOK && got != tc.want) {
+			t.Errorf("parseRichTextColor(%q) = (%v, %v), want (%v, %v)", tc.css, got, ok, tc.want, tc.wantOK)
+		}
 	}
 	lines, plain := parseRichTextXHTML(`<p style="font-weight:normal;font-style:normal">A<br/><em>B</em></p><div>C</div>`, 0, Black)
 	if len(lines) < 3 || !strings.Contains(plain, "A") {
@@ -1896,10 +1926,18 @@ func TestFinalParityDeepBranches(t *testing.T) {
 		t.Errorf("colrPaletteColor clamp = (%v, %v)", aLow, aHigh)
 	}
 	// evalColrRadialT degenerate, negative disc, and t2 fallback
-	_, _ = evalColrRadialT(0, 0, 0, 0, 10, 0, 0, 10)  // A==0, B==0
-	_, _ = evalColrRadialT(100, 0, 0, 0, 1, 20, 0, 2) // disc < 0
-	_, _ = evalColrRadialT(0, 0, 0, 0, 20, 10, 0, 5)  // shrinking radius
-	_, _ = evalColrLinearT(5, 5, 0, 0, 0, 0, 0, 0)    // degenerate p0==p1
+	if _, ok := evalColrRadialT(0, 0, 0, 0, 10, 0, 0, 10); ok {
+		t.Error("evalColrRadialT identical circles expected ok=false")
+	}
+	if _, ok := evalColrRadialT(0, 100, 0, 0, 1, 20, 0, 2); ok {
+		t.Error("evalColrRadialT negative discriminant expected ok=false")
+	}
+	if tr, ok := evalColrRadialT(0, 0, 0, 0, 20, 10, 0, 5); !ok || math.IsNaN(tr) {
+		t.Errorf("evalColrRadialT shrinking radius = (%v, %v), want ok=true", tr, ok)
+	}
+	if _, ok := evalColrLinearT(5, 5, 0, 0, 0, 0, 0, 0); ok {
+		t.Error("evalColrLinearT degenerate p0==p1 expected ok=false")
+	}
 
 	// CFF2 scalarsFor intermediate ramp (start < c < peak, peak < c < end, outside, nil)
 	vs := &cff2VarStore{
@@ -1920,12 +1958,24 @@ func TestFinalParityDeepBranches(t *testing.T) {
 		t.Errorf("scalarsFor(oob) = %v", sc)
 	}
 	// CFF2 parser error paths + FDSelect format 0 fallback
-	_, _ = parseCFF2Outlines([]byte{2, 0, 2}, nil)
-	_, _ = parseCFF2Index([]byte{0, 0}, 0)
-	_, _ = parseCFF2Index([]byte{0, 0, 0, 1, 9}, 0)
-	_ = parseCFF2FDSelect([]byte{0, 0}, 0, 1)
-	_ = parseCFF2FDSelect([]byte{4, 0, 0, 0, 1}, 0, 1)
-	_ = parseCFF2VarStore([]byte{0, 4, 0, 2, 0, 0, 0, 0, 0, 0}, 0)
+	if _, err := parseCFF2Outlines([]byte{2, 0, 2}, nil); err == nil {
+		t.Error("parseCFF2Outlines truncated header expected error")
+	}
+	if items, _ := parseCFF2Index([]byte{0, 0}, 0); items != nil {
+		t.Errorf("parseCFF2Index truncated expected nil, got %v", items)
+	}
+	if items, _ := parseCFF2Index([]byte{0, 0, 0, 1, 9}, 0); items != nil {
+		t.Errorf("parseCFF2Index invalid offSize expected nil, got %v", items)
+	}
+	if fds := parseCFF2FDSelect([]byte{0, 0}, 0, 1); len(fds) != 1 || fds[0] != 0 {
+		t.Errorf("parseCFF2FDSelect format 0 = %v, want [0]", fds)
+	}
+	if fds := parseCFF2FDSelect([]byte{4, 0, 0, 0, 1}, 0, 1); fds != nil {
+		t.Errorf("parseCFF2FDSelect truncated format 4 expected nil, got %v", fds)
+	}
+	if vsBad := parseCFF2VarStore([]byte{0, 4, 0, 2, 0, 0, 0, 0, 0, 0}, 0); vsBad != nil {
+		t.Errorf("parseCFF2VarStore unsupported format 2 expected nil, got %+v", vsBad)
+	}
 
 	// encodeSimpleGlyph edge cases: empty, huge int16 deltas, negative deltas, clamping
 	if b, _, _, _ := encodeSimpleGlyph(&glyphOutline{}); b != nil {
@@ -1969,8 +2019,9 @@ func TestFinalParityDeepBranches(t *testing.T) {
 	ecTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
 	ecDER, _ := x509.CreateCertificate(rand.Reader, ecTmpl, ecTmpl, &ecKey.PublicKey, ecKey)
 	ecCert, _ := x509.ParseCertificate(ecDER)
-	if _, _, err := (Signature{r: rDummy, blob: []byte{1}, certs: []*x509.Certificate{ecCert}, ByteRange: []int{0, 1, 2, 1}}).verifyX509RSASHA1(); err == nil {
-		t.Error("ECDSA cert verifyX509RSASHA1 expected error")
+	rHex := &Reader{data: []byte("0123<01>89")}
+	if _, _, err := (Signature{r: rHex, blob: []byte{1}, certs: []*x509.Certificate{ecCert}, ByteRange: []int{0, 4, 8, 2}}).verifyX509RSASHA1(); err == nil || !strings.Contains(strings.ToLower(err.Error()), "rsa") {
+		t.Errorf("ECDSA cert verifyX509RSASHA1 = %v, want non-RSA public key error", err)
 	}
 
 	// Spot-ink stroke overprint + ICCBased /CS transparency group (4-channel CMYK ICC)

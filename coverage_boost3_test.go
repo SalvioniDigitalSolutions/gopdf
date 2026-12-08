@@ -86,13 +86,25 @@ func TestCoverageWave3LowHangingFunctions(t *testing.T) {
 	}
 
 	// 4. standardFontByShortName for all short aliases.
-	for _, nm := range []string{"Helv", "HeBo", "HeOb", "HeBI", "TiRo", "TiBo", "TiIt", "TiBI", "Cour", "CoBo", "CoOb", "CoBI", "ZaDb", "Symb", "Unknown"} {
-		_ = standardFontByShortName(nm)
+	for _, nm := range []string{"Helv", "HeBo", "HeOb", "HeBI", "TiRo", "TiBo", "TiIt", "TiBI", "Cour", "CoBo", "CoOb", "CoBI", "ZaDb", "Symb"} {
+		if got := standardFontByShortName(nm); got == nil {
+			t.Errorf("standardFontByShortName(%q) returned nil", nm)
+		}
+	}
+	if got := standardFontByShortName("Unknown"); got != Helvetica {
+		t.Errorf("standardFontByShortName(Unknown) = %v, want Helvetica fallback", got)
 	}
 
 	// 5. namedEncodingTable for all standard PDF encodings.
-	for _, enc := range []Name{"WinAnsiEncoding", "MacRomanEncoding", "MacExpertEncoding", "StandardEncoding", "SymbolEncoding", "ZapfDingbatsEncoding", "Unknown"} {
-		_ = namedEncodingTable(enc)
+	for _, enc := range []Name{"WinAnsiEncoding", "MacRomanEncoding", "MacExpertEncoding", "StandardEncoding"} {
+		if tbl := namedEncodingTable(enc); tbl == nil {
+			t.Errorf("namedEncodingTable(%s) returned nil", enc)
+		}
+	}
+	for _, enc := range []Name{"SymbolEncoding", "ZapfDingbatsEncoding", "Unknown"} {
+		if tbl := namedEncodingTable(enc); tbl != nil {
+			t.Errorf("namedEncodingTable(%s) = %v, want nil", enc, tbl)
+		}
 	}
 
 	// 6. blendModeByName with array fallback and all 16 blend modes.
@@ -111,12 +123,24 @@ func TestCoverageWave3LowHangingFunctions(t *testing.T) {
 	}
 
 	// 7. fontProgramKind across all font formats.
-	_ = fontProgramKind("FontFile2", "", []byte{0x00, 0x01, 0x00, 0x00, 0, 0})
-	_ = fontProgramKind("FontFile3", "OpenType", []byte("OTTO\x00\x00"))
-	_ = fontProgramKind("FontFile3", "Type1C", []byte{1, 0, 4, 1})
-	_ = fontProgramKind("FontFile", "", []byte("%!PS-AdobeFont-1.0"))
-	_ = fontProgramKind("FontFile", "", []byte{0x80, 0x01, 0, 0, 0, 0})
-	_ = fontProgramKind("FontFile2", "", []byte("nope"))
+	if !fontProgramKind("FontFile2", "", []byte{0x00, 0x01, 0x00, 0x00, 0, 0}) {
+		t.Error("fontProgramKind(TTF) = false, want true")
+	}
+	if !fontProgramKind("FontFile3", "OpenType", []byte("OTTO\x00\x00")) {
+		t.Error("fontProgramKind(OTF) = false, want true")
+	}
+	if !fontProgramKind("FontFile3", "Type1C", []byte{1, 0, 4, 1}) {
+		t.Error("fontProgramKind(CFF) = false, want true")
+	}
+	if !fontProgramKind("FontFile", "", []byte("%!PS-AdobeFont-1.0")) {
+		t.Error("fontProgramKind(Type1 PFA) = false, want true")
+	}
+	if !fontProgramKind("FontFile", "", []byte{0x80, 0x01, 0, 0, 0, 0}) {
+		t.Error("fontProgramKind(Type1 PFB) = false, want true")
+	}
+	if fontProgramKind("FontFile2", "", []byte("nope")) {
+		t.Error("fontProgramKind(invalid) = true, want false")
+	}
 
 	// 8. jpxBoxes with size==0 (to EOF) and size==1 (64-bit extended size).
 	var boxBuf bytes.Buffer
@@ -137,15 +161,43 @@ func TestCoverageWave3LowHangingFunctions(t *testing.T) {
 	}
 
 	// 9. glyph_substitute fontRequestFor across styles + headingText fallback paths + Lab clamping.
-	for _, fn := range []string{"Times-BoldItalic", "Courier-Bold", "Helvetica-Oblique", "Arial-BoldMT", "Georgia"} {
-		_ = fontRequestFor(rEmpty, Dict{"BaseFont": Name(fn)}, Dict{"FontName": Name(fn), "Flags": int64(0x43)})
+	for _, tc := range []struct {
+		name string
+		bold bool
+		ital bool
+	}{
+		{"Times-BoldItalic", true, true},
+		{"Courier-Bold", true, false},
+		{"Helvetica-Oblique", false, true},
+		{"Arial-BoldMT", true, false},
+		{"Georgia", false, false},
+	} {
+		req := fontRequestFor(rEmpty, Dict{"BaseFont": Name(tc.name)}, Dict{"FontName": Name(tc.name), "Flags": int64(0)})
+		if req.Bold != tc.bold || req.Italic != tc.ital {
+			t.Errorf("fontRequestFor(%s, Flags=0) = %+v, want bold=%v italic=%v", tc.name, req, tc.bold, tc.ital)
+		}
+		reqFlagged := fontRequestFor(rEmpty, Dict{"BaseFont": Name(tc.name)}, Dict{"FontName": Name(tc.name), "Flags": int64(0x43)})
+		if !reqFlagged.Italic || !reqFlagged.Serif || !reqFlagged.Fixed {
+			t.Errorf("fontRequestFor(%s, Flags=0x43) = %+v, want Italic+Serif+Fixed", tc.name, reqFlagged)
+		}
 	}
-	_ = headingText(&StructNode{Alt: "Heading Alt"})
-	_ = headingText(&StructNode{Children: []*StructNode{{ActualText: "Child Heading"}}})
-	_ = headingText(&StructNode{})
+	if got := headingText(&StructNode{Alt: "Heading Alt"}); got != "Heading Alt" {
+		t.Errorf("headingText(Alt) = %q, want Heading Alt", got)
+	}
+	if got := headingText(&StructNode{Children: []*StructNode{{ActualText: "Child Heading"}}}); got != "Child Heading" {
+		t.Errorf("headingText(Child) = %q, want Child Heading", got)
+	}
+	if got := headingText(&StructNode{}); got != "" {
+		t.Errorf("headingText(empty) = %q, want empty", got)
+	}
 	ls := parseLabSpace(rEmpty, Dict{"WhitePoint": Array{0.96, 1.0, 0.82}, "Range": Array{-50.0, 50.0, -50.0, 50.0}})
-	_ = ls.toRGB(-10, -200, -200)
-	_ = ls.toRGB(120, 200, 200)
+	for _, rgb := range [][3]float64{ls.toRGB(-10, -200, -200), ls.toRGB(120, 200, 200)} {
+		for c := 0; c < 3; c++ {
+			if rgb[c] < 0 || rgb[c] > 1 {
+				t.Errorf("Lab toRGB out of [0,1]: %v", rgb)
+			}
+		}
+	}
 
 	// 10. unwrapOuter with ASCIIHexDecode + JPEG image decoding.
 	var jpegRaw bytes.Buffer
@@ -584,6 +636,18 @@ func TestCoverageWave4FinalPush(t *testing.T) {
 	if _, err := Pseudonymize(rXfa, &xfaOut, []Pseudonym{{From: "Jane Doe", To: "USER_9"}}); err != nil {
 		t.Fatalf("Pseudonymize with XFA+checkbox: %v", err)
 	}
+	rXfaAfter := NewReaderOrFail(t, xfaOut.Bytes())
+	if afAfter, ok := rXfaAfter.resolve(rXfaAfter.Catalog()["AcroForm"]).(Dict); ok {
+		if xfaStm, ok := rXfaAfter.resolve(afAfter["XFA"]).(*rawStream); ok {
+			dec, err := rXfaAfter.decodeStream(xfaStm.dict, xfaStm.data)
+			if err != nil {
+				t.Fatalf("decode scrubbed XFA: %v", err)
+			}
+			if bytes.Contains(dec, []byte("Jane Doe")) {
+				t.Errorf("Pseudonymize left original PII in XFA stream: %q", string(dec))
+			}
+		}
+	}
 
 	// 7. filters.go decodeStream: ASCII85Decode, RunLengthDecode, LZWDecode, unknown filter error.
 	if dec, err := rE.decodeStream(Dict{"Filter": Name("ASCII85Decode")}, []byte("87cURD]i,\"Ebo7~>")); err != nil || string(dec) != "Hello World" {
@@ -625,9 +689,15 @@ func TestCoverageWave4FinalPush(t *testing.T) {
 		t.Errorf("AddImageReader: %v", err)
 	}
 	var mp [12]meshVertex
-	var mc [4][3]float64
+	for i := range mp {
+		mp[i] = meshVertex{x: float64(i), y: float64(i * 2)}
+	}
+	mc := [4][3]float64{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}}
 	for _, flag := range []int{1, 2, 3} {
-		_, _ = sharedEdge(mp, mc, flag)
+		ep, ec := sharedEdge(mp, mc, flag)
+		if ep == ([4]meshVertex{}) || ec == ([2][3]float64{}) {
+			t.Errorf("sharedEdge(flag=%d) returned empty edge: %v %v", flag, ep, ec)
+		}
 	}
 }
 
@@ -659,12 +729,22 @@ func TestCoverageWave5CrossNinety(t *testing.T) {
 		t.Error("jpegWithoutNotes full segments failed")
 	}
 	// EOI-only JPEG (no scan) + unchanged JPEG + malformed JPEGs
-	_, _ = jpegWithoutNotes([]byte{0xFF, 0xD8, 0xFF, 0xD9})
-	_, _ = jpegWithoutNotes([]byte{0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 1, 2, 0xFF, 0xD9})
-	_, _ = jpegWithoutNotes([]byte{0x00, 0x00})
-	_, _ = jpegWithoutNotes([]byte{0xFF, 0xD8, 0x00, 0x00})
-	_, _ = jpegWithoutNotes([]byte{0xFF, 0xD8, 0xFF, 0xE1})
-	_, _ = jpegWithoutNotes([]byte{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01})
+	if out, changed := jpegWithoutNotes([]byte{0xFF, 0xD8, 0xFF, 0xD9}); len(out) != 4 || changed {
+		t.Errorf("jpegWithoutNotes(EOI-only) = (%x, %v), want (len 4, changed=false)", out, changed)
+	}
+	if out, ok := jpegWithoutNotes([]byte{0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x04, 1, 2, 0xFF, 0xD9}); len(out) != 10 || !ok {
+		t.Errorf("jpegWithoutNotes(unchanged) = (%x, %v), want (len 10, ok=true)", out, ok)
+	}
+	for _, bad := range [][]byte{
+		{0x00, 0x00},
+		{0xFF, 0xD8, 0x00, 0x00},
+		{0xFF, 0xD8, 0xFF, 0xE1},
+		{0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x01},
+	} {
+		if out, changed := jpegWithoutNotes(bad); out != nil || changed {
+			t.Errorf("jpegWithoutNotes(%x) = (%x, %v), want (nil, false) on malformed JPEG", bad, out, changed)
+		}
+	}
 
 	// 3. repair.reconstructXref recovering objects hidden inside an /ObjStm!
 	cDoc := New()
@@ -747,25 +827,30 @@ func TestCoverageWave5CrossNinety(t *testing.T) {
 	}
 
 	// 6. structure_write.fontIsEmbedded with an embedded Type0 TrueType/OTF font + navigation.SetOpenAction GoTo.
-	if font, err := LoadFont("/System/Library/Fonts/Supplemental/STIXGeneral.otf"); err == nil {
-		td := New()
-		td.SetInfo(Info{Title: "Accessible Embedded"})
-		td.EnableTagging("en")
-		tp := td.AddPage()
-		tp.SetFont(font, 12)
-		tp.BeginTag("P", TagOptions{})
-		tp.Text(40, 40, "Embedded OTF")
-		tp.EndTag()
-		rTD := NewReaderOrFail(t, docBytes(t, td))
-		if issues := rTD.CheckPDFUA(); len(issues) != 0 {
-			t.Errorf("CheckPDFUA on embedded OTF = %+v", issues)
-		}
-		uTD := Update(rTD)
-		top := 500.0
-		if err := uTD.SetOpenAction(Action{Type: "GoTo", Dest: &Destination{Page: 0, Fit: "XYZ", Top: &top}}); err != nil {
-			t.Errorf("Updater.SetOpenAction(GoTo): %v", err)
-		}
-		_, _ = uTD.WriteTo(&bytes.Buffer{})
+	font, err := LoadFont(testOTFPath(t))
+	if err != nil {
+		t.Fatalf("LoadFont OTF: %v", err)
+	}
+	td := New()
+	td.SetInfo(Info{Title: "Accessible Embedded"})
+	td.EnableTagging("en")
+	tp := td.AddPage()
+	tp.SetFont(font, 12)
+	tp.BeginTag("P", TagOptions{})
+	tp.Text(40, 40, "Embedded OTF")
+	tp.EndTag()
+	rTD := NewReaderOrFail(t, docBytes(t, td))
+	if issues := rTD.CheckPDFUA(); len(issues) != 0 {
+		t.Errorf("CheckPDFUA on embedded OTF = %+v", issues)
+	}
+	uTD := Update(rTD)
+	top := 500.0
+	if err := uTD.SetOpenAction(Action{Type: "GoTo", Dest: &Destination{Page: 0, Fit: "XYZ", Top: &top}}); err != nil {
+		t.Errorf("Updater.SetOpenAction(GoTo): %v", err)
+	}
+	var tdBuf bytes.Buffer
+	if _, err := uTD.WriteTo(&tdBuf); err != nil {
+		t.Errorf("uTD.WriteTo: %v", err)
 	}
 
 	// 7. fontinfo.codes & render_text.textCodes with variable-length Shift-JIS CMap (90ms-RKSJ-H) & 2-byte UTF16 CMap.

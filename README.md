@@ -788,9 +788,9 @@ go run ./examples/redact -in case.pdf -list -text "Ada Lovelace"
 Coordinates are in points (1/72 inch) with the origin at the **top-left**
 of the page; `Mm`, `Cm` and `Inch` convert other units.
 
-- **861 tests** at **90.0% statement coverage** on the root package
-  (**94.5%** on `internal/ccitt`, **90.8%** on `ocr/tesseract`, with zero
-  uncovered exported library functions), covering the writer, the parser
+- **1,170+ tests** across the root package, `internal/ccitt`, and
+  `ocr/tesseract` (including differential cross-checks against Poppler,
+  qpdf, OpenJPEG, OpenSSL, and Tesseract), covering the writer, the parser
   (in-memory & lazy `io.ReaderAt` streaming, `/ObjStm /Extends` chains, and
   strict generation checks), the font subsetter (including baked `gvar`
   variable-font subsets), OpenType `GPOS` PairPos/MarkToBase/MarkToMark,
