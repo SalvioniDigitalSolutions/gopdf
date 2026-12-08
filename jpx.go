@@ -197,8 +197,8 @@ const (
 	// every packet a stream really holds costs at least a bit of it. One
 	// unit is one progression step, or jpxWorkBytes bytes of structure
 	// laid out.
-	jpxMaxPacketSteps = 8_000_000
-	jpxWorkPerByte    = 64
+	jpxMaxPacketSteps = 4_000_000
+	jpxWorkPerByte    = 16
 	jpxWorkBytes      = 16
 )
 
