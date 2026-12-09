@@ -1,0 +1,149 @@
+package gopdf
+
+import (
+	"fmt"
+	"image"
+	"image/color"
+	"strings"
+	"testing"
+)
+
+// reviewPatternPage builds a one-page document whose page has the given
+// size, content and pattern resources (name -> object body, numbered from 5).
+func reviewPatternPage(w, h int, content string, extra map[int]string, patterns string) []byte {
+	objs := map[int]string{
+		1: "<< /Type /Catalog /Pages 2 0 R >>",
+		2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		3: fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Resources << /Pattern << %s >> >> /Contents 4 0 R >>", w, h, patterns),
+		4: auditStream("", content),
+	}
+	for k, v := range extra {
+		objs[k] = v
+	}
+	return auditPDF(objs)
+}
+
+func reviewRGBA(img image.Image, x, y int) color.NRGBA {
+	return color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+}
+
+// TestReviewRenderPatternDenseTileWhole fills a page with a hatch whose
+// cell holds twelve strokes, each running three cells long. A work budget
+// charged per stroke box ran out a quarter of the way up the page at 72 DPI
+// and left the rest blank; at 600 DPI it drew less still. The pattern must
+// be drawn as evenly at the top as at the bottom, at both resolutions, and
+// the next pattern fill must be drawn in its own colour.
+func TestReviewRenderPatternDenseTileWhole(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("0 0 0 RG 0.5 w\n")
+	for i := 0; i < 12; i++ {
+		fmt.Fprintf(&sb, "%d -12 m %d 24 l S\n", i-12, i+24)
+	}
+	extra := map[int]string{
+		5: auditStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 12 12] /XStep 12 /YStep 12 /Resources << >>", sb.String()),
+		6: auditStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "1 0 0 rg 0 0 10 10 re f"),
+	}
+	evenly := func(t *testing.T, img image.Image) {
+		t.Helper()
+		b := img.Bounds()
+		band := b.Dy() / 5
+		top := auditDarkIn(img, image.Rect(0, 0, b.Dx(), band))
+		bottom := auditDarkIn(img, image.Rect(0, b.Dy()-band, b.Dx(), b.Dy()))
+		if bottom == 0 || float64(top) < 0.8*float64(bottom) {
+			t.Fatalf("hatch dark pixels: top fifth %d, bottom fifth %d; want the top drawn as fully as the bottom", top, bottom)
+		}
+	}
+	t.Run("letter at 72 dpi then a second fill", func(t *testing.T) {
+		r := NewReaderOrFail(t, reviewPatternPage(612, 792,
+			"/Pattern cs /H scn 0 0 612 792 re f\n/Pattern cs /R scn 100 100 50 50 re f", extra, "/H 5 0 R /R 6 0 R"))
+		img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evenly(t, img)
+		if c := reviewRGBA(img, 125, 792-125); c.R < 200 || c.G > 60 || c.B > 60 {
+			t.Fatalf("second pattern fill painted %v, want red", c)
+		}
+	})
+	t.Run("small page at 600 dpi", func(t *testing.T) {
+		r := NewReaderOrFail(t, reviewPatternPage(200, 200, "/Pattern cs /H scn 0 0 200 200 re f", extra, "/H 5 0 R"))
+		img, err := r.RenderPage(0, RenderOpts{DPI: 600, IncludeVector: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evenly(t, img)
+	})
+}
+
+// TestReviewRenderPatternCellClippedToBBox verifies that each pattern cell
+// is clipped to its /BBox (ISO 32000-1 §8.7.3.3), as pdftoppm draws it. A
+// cell whose content paints a 10x10 square inside a 5x5 box, tiled every
+// 10 units, is a grid of 5x5 squares with white between them; unclipped,
+// the page was painted solid.
+func TestReviewRenderPatternCellClippedToBBox(t *testing.T) {
+	extra := map[int]string{
+		5: auditStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 10 /YStep 10 /Resources << >>", "0 0 0 rg 0 0 10 10 re f"),
+	}
+	r := NewReaderOrFail(t, reviewPatternPage(100, 100, "/Pattern cs /P scn 0 0 100 100 re f", extra, "/P 5 0 R"))
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// User (2, 2) lies inside a cell's box; user (7, 7) between boxes.
+	if c := reviewRGBA(img, 2, 100-3); c.R > 60 {
+		t.Fatalf("inside the cell box painted %v, want black", c)
+	}
+	if c := reviewRGBA(img, 7, 100-8); c.R < 200 || c.G < 200 || c.B < 200 {
+		t.Fatalf("outside the cell box painted %v, want white (cell clipped to its /BBox)", c)
+	}
+}
+
+// TestReviewRenderPatternManyCellsNotGrey verifies that a full-page
+// pattern of small cells is tiled rather than replaced by flat grey: a
+// fixed cap of 4096 cells turned a letter page of 10-point cells (about
+// 5,000 of them) into a uniform 60% grey slab.
+func TestReviewRenderPatternManyCellsNotGrey(t *testing.T) {
+	extra := map[int]string{
+		5: auditStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << >>", "1 0 0 rg 0 0 5 5 re f"),
+	}
+	r := NewReaderOrFail(t, reviewPatternPage(612, 792, "/Pattern cs /P scn 0 0 612 792 re f", extra, "/P 5 0 R"))
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Device (2, 789) is user (2, 2), in the bottom-left cell's square;
+	// device (7, 784) is user (7, 7), outside it.
+	if c := reviewRGBA(img, 2, 789); c.R < 200 || c.G > 60 || c.B > 60 {
+		t.Fatalf("pattern cell square painted %v, want red", c)
+	}
+	if c := reviewRGBA(img, 7, 784); c.R < 200 || c.G < 200 || c.B < 200 {
+		t.Fatalf("between the squares painted %v, want white", c)
+	}
+	// Top-left cell: user (2, 782).
+	if c := reviewRGBA(img, 2, 9); c.R < 200 || c.G > 60 || c.B > 60 {
+		t.Fatalf("top-left pattern cell painted %v, want red", c)
+	}
+}
+
+// TestReviewRenderPatternGroupCellsWholePage verifies that a pattern whose
+// cell draws a half-transparent group is drawn over the whole page. Each
+// group drew on (and was charged for) a page-sized surface, so the budget
+// of a full-page fill ran out after a row of cells and the rest of the
+// page was left blank.
+func TestReviewRenderPatternGroupCellsWholePage(t *testing.T) {
+	extra := map[int]string{
+		5: auditStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 20 /YStep 20 /Resources << /XObject << /G 7 0 R >> /ExtGState << /A << /ca 0.5 >> >> >>", "/A gs /G Do"),
+		7: auditStream("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Group << /S /Transparency >> /Resources << >>", "0 0 1 rg 0 0 5 5 re f"),
+	}
+	r := NewReaderOrFail(t, reviewPatternPage(612, 792, "/Pattern cs /P scn 0 0 612 792 re f", extra, "/P 5 0 R"))
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []image.Point{{2, 789}, {2, 9}, {602, 9}} {
+		c := reviewRGBA(img, p.X, p.Y)
+		if c.R < 100 || c.R > 160 || c.B < 240 {
+			t.Fatalf("pattern cell at %v painted %v, want half-transparent blue (128,128,255)", p, c)
+		}
+	}
+}

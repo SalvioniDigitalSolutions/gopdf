@@ -1465,11 +1465,14 @@ func (rn *renderer) loadOutputIntentSpaces(page Dict) {
 // §11.4.6 knockout compositing when rn.knockoutBase is active.
 // f is element shape coverage in [0, 1] and q is element opacity in [0, 1].
 func (rn *renderer) blend(x, y int, r, g, b uint8, f, q float64) {
+	if !image.Pt(x, y).In(rn.dst.Rect) {
+		return // outside a group's surface, which covers all its clip lets through
+	}
 	di := rn.dst.PixOffset(x, y)
 	p := rn.dst.Pix
 	if rn.knockoutBase != nil && image.Pt(x, y).In(rn.knockoutBase.Rect) {
 		if rn.groupShape != nil {
-			idx := y*rn.w + x
+			idx := shapeIndex(rn.dst.Rect, x, y)
 			prev := float64(rn.groupShape[idx])
 			rn.groupShape[idx] = float32((1-f)*prev + f*q)
 		}
@@ -1508,7 +1511,7 @@ func (rn *renderer) blend(x, y int, r, g, b uint8, f, q float64) {
 		return
 	}
 	if rn.groupShape != nil {
-		idx := y*rn.w + x
+		idx := shapeIndex(rn.dst.Rect, x, y)
 		prev := float64(rn.groupShape[idx])
 		rn.groupShape[idx] = float32(prev + a*(1-prev))
 	}

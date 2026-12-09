@@ -1,6 +1,9 @@
 package gopdf
 
-import "image"
+import (
+	"image"
+	"math"
+)
 
 // Soft masks and tiling patterns.
 //
@@ -190,21 +193,6 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if area.Empty() {
 		return true // nothing of it is visible
 	}
-	// A top-level pattern fill opens its own work budget, scaled to the
-	// area it covers; everything drawn in its cells, nested patterns
-	// included, spends from that. One fill running out never touches the
-	// next fill on the page.
-	if rn.patternDepth == 0 {
-		b := patternWorkPerPixel * area.Dx() * area.Dy()
-		if b < patternWorkFloor {
-			b = patternWorkFloor
-		}
-		prev := rn.patternBudget
-		rn.patternBudget = &b
-		defer func() { rn.patternBudget = prev }()
-	} else if !rn.chargePattern(area.Dx() * area.Dy()) {
-		return true // the enclosing fill's budget is spent: draw no more
-	}
 	content, err := rn.r.decodeStream(stm.dict, stm.data)
 	if err != nil {
 		return false
@@ -212,8 +200,14 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	xstep, _ := toFloat(rn.r.resolve(stm.dict["XStep"]))
 	ystep, _ := toFloat(rn.r.resolve(stm.dict["YStep"]))
 	bbox := floatArray(rn.r, stm.dict["BBox"])
-	if len(bbox) != 4 {
+	if len(bbox) != 4 || !allFinite(bbox) {
 		return false
+	}
+	if bbox[0] > bbox[2] {
+		bbox[0], bbox[2] = bbox[2], bbox[0]
+	}
+	if bbox[1] > bbox[3] {
+		bbox[1], bbox[3] = bbox[3], bbox[1]
 	}
 	if xstep == 0 {
 		xstep = bbox[2] - bbox[0]
@@ -221,7 +215,10 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if ystep == 0 {
 		ystep = bbox[3] - bbox[1]
 	}
-	if xstep == 0 || ystep == 0 {
+	// Cells are placed every step along each axis; which way the step
+	// points does not change where they land.
+	xstep, ystep = math.Abs(xstep), math.Abs(ystep)
+	if xstep == 0 || ystep == 0 || !isFinite(xstep) || !isFinite(ystep) {
 		return false
 	}
 
@@ -236,14 +233,36 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		return false
 	}
 
-	// Only the cells that fall inside the visible area are worth drawing.
-	lo, hi := patternRange(inv, float64(area.Min.X), float64(area.Min.Y),
-		float64(area.Max.X), float64(area.Max.Y), xstep, ystep)
-	const maxCells = 4096
-	nx := hi[0] - lo[0] + 1
-	ny := hi[1] - lo[1] + 1
-	if nx <= 0 || ny <= 0 || nx > maxCells || ny > maxCells || nx*ny > maxCells {
-		return false // too fine to tile pixel by pixel; the caller falls back
+	// Only the cells whose box reaches the visible area are worth drawing.
+	areaPx := area.Dx() * area.Dy()
+	lo, hi, ok := patternCellRange(inv, area, bbox, xstep, ystep, areaPx+4096)
+	if !ok {
+		return false // cells finer than the pixels they land on; the caller falls back
+	}
+	nCells := (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1)
+	// Running a cell's content costs something however little it paints:
+	// the instructions are read again every time.
+	cellCost := 64 + len(content)/16
+
+	// A top-level pattern fill opens its own work budget, sized to what
+	// it legitimately needs: its cells, and each painting operation in
+	// them (and in the forms and patterns they use) covering the area
+	// once. Every cell is clipped to its box, so an ordinary pattern
+	// spends about that and never runs out; only cells that overlap one
+	// another many times over, or nest such cells, do. Everything drawn
+	// in its cells, nested patterns included, spends from it, and one fill
+	// running out never touches the next fill on the page.
+	if rn.patternDepth == 0 {
+		weight := rn.patternWeight(content, stm.dict["Resources"], 0, map[*rawStream]bool{stm: true})
+		b := patternWorkPerPixel*areaPx*(1+weight) + nCells*cellCost
+		if b < patternWorkFloor {
+			b = patternWorkFloor
+		}
+		prev := rn.patternBudget
+		rn.patternBudget = &b
+		defer func() { rn.patternBudget = prev }()
+	} else if !rn.chargePattern(areaPx) {
+		return true // the enclosing fill's budget is spent: draw no more
 	}
 
 	clip := combineMasks(gs.clip, rn.pathMaskIn(path, evenOdd, area))
@@ -269,17 +288,24 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		rn.patternDepth--
 		delete(rn.activePatterns, stm)
 	}()
-	// Running a cell's content costs something however little it paints:
-	// the instructions are read again every time.
-	cellCost := 64 + len(content)/16
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
-			if !rn.chargePattern(cellCost) {
+			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
+			// ISO 32000-1 §8.7.3.3: the cell is clipped to its bounding
+			// box. Outside the area that box covers nothing of the cell
+			// can show.
+			cellBox := boxPath(bbox, cell)
+			reach := fillBox(cellBox, rn.w, rn.h).Intersect(area)
+			if reach.Empty() {
+				continue
+			}
+			if !rn.chargePattern(cellCost + reach.Dx()*reach.Dy()) {
 				return true
 			}
-			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
 			st := sub
 			st.ctm = cell
+			st.baseClip = rn.intersectClip(sub.baseClip, cellBox, false)
+			st.clip = st.baseClip
 			rn.run(content, stm.dict["Resources"], cell, st, rn.patternDepth)
 		}
 	}
@@ -345,4 +371,82 @@ func patternRange(inv matrix, minX, minY, maxX, maxY, xstep, ystep float64) (lo,
 	}
 	return [2]int{int(x0/xstep) - 1, int(y0/ystep) - 1},
 		[2]int{int(x1/xstep) + 1, int(y1/ystep) + 1}
+}
+
+// patternCellRange returns which cells of a pattern have a box that can
+// reach area on the page, in the pattern's own space. It reports false
+// when there are more than maxCells of them, which only cells smaller
+// than the pixels they land on (or a box far larger than its step) make.
+func patternCellRange(inv matrix, area image.Rectangle, bbox []float64,
+	xstep, ystep float64, maxCells int) (lo, hi [2]int, ok bool) {
+	first := true
+	var x0, y0, x1, y1 float64
+	for _, c := range [][2]float64{
+		{float64(area.Min.X), float64(area.Min.Y)}, {float64(area.Max.X), float64(area.Min.Y)},
+		{float64(area.Min.X), float64(area.Max.Y)}, {float64(area.Max.X), float64(area.Max.Y)}} {
+		ux, uy := inv.apply(c[0], c[1])
+		if first {
+			x0, y0, x1, y1, first = ux, uy, ux, uy, false
+			continue
+		}
+		x0, x1 = minF(x0, ux), maxF(x1, ux)
+		y0, y1 = minF(y0, uy), maxF(y1, uy)
+	}
+	// Cell (i, j) covers [i*xstep+bbox[0], i*xstep+bbox[2]] across, and
+	// likewise up; one more cell each way absorbs rounding.
+	fx0 := math.Floor((x0-bbox[2])/xstep) - 1
+	fx1 := math.Ceil((x1-bbox[0])/xstep) + 1
+	fy0 := math.Floor((y0-bbox[3])/ystep) - 1
+	fy1 := math.Ceil((y1-bbox[1])/ystep) + 1
+	nx, ny := fx1-fx0+1, fy1-fy0+1
+	if !(nx >= 1 && ny >= 1) || nx*ny > float64(maxCells) {
+		return lo, hi, false
+	}
+	return [2]int{int(fx0), int(fy0)}, [2]int{int(fx1), int(fy1)}, true
+}
+
+// patternWeight counts the painting operations a pattern cell performs:
+// those in its content and, once each, those in the forms and patterns
+// its resources hold. It is what a cell legitimately costs per pixel of
+// the area it tiles.
+func (rn *renderer) patternWeight(content []byte, res any, depth int, seen map[*rawStream]bool) int {
+	const maxWeight = 1 << 16
+	n := 0
+	for _, tok := range tokenizeContent(content) {
+		op, ok := tok.val.(opKeyword)
+		if !ok {
+			continue
+		}
+		switch string(op) {
+		case "f", "F", "f*", "S", "s", "B", "B*", "b", "b*", "sh", "Do",
+			"Tj", "TJ", "'", "\"", "EI", "W", "W*":
+			n++
+		}
+	}
+	d, _ := rn.r.resolve(res).(Dict)
+	if depth >= 4 || d == nil {
+		return min(n, maxWeight)
+	}
+	for _, key := range []Name{"XObject", "Pattern"} {
+		sub, _ := rn.r.resolve(d[key]).(Dict)
+		for _, v := range sub {
+			if n >= maxWeight || len(seen) >= 256 {
+				return min(n, maxWeight)
+			}
+			stm, ok := rn.r.resolve(v).(*rawStream)
+			if !ok || seen[stm] {
+				continue
+			}
+			seen[stm] = true
+			if key == "XObject" && rn.r.resolve(stm.dict["Subtype"]) != Name("Form") {
+				continue
+			}
+			data, err := rn.r.decodeStream(stm.dict, stm.data)
+			if err != nil {
+				continue
+			}
+			n += rn.patternWeight(data, stm.dict["Resources"], depth+1, seen)
+		}
+	}
+	return min(n, maxWeight)
 }
