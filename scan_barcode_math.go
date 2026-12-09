@@ -1949,11 +1949,21 @@ func checkFinderRatio(c [5]int) (float64, bool) {
 }
 
 func findQRFinders(bin []uint8, w, h int) []qrFinder {
+	finders, _ := findQRFindersWork(bin, w, h)
+	return finders
+}
+
+// findQRFindersWork is findQRFinders that also reports the number of pixel
+// steps and candidate comparisons it performed, so tests can verify the work
+// stays proportional to the image (cross-check walks are capped at maxCenter
+// per run, and finder merging uses a spatial grid instead of a linear scan).
+func findQRFindersWork(bin []uint8, w, h int) ([]qrFinder, int) {
 	stepY := 1
 	if h > 900 {
 		stepY = 2
 	}
 	var finders []qrFinder
+	work := 0
 
 	crossCheckV := func(cx, startY, maxCenter int, origMod float64) (float64, float64, bool) {
 		if cx < 0 || cx >= w || startY < 0 || startY >= h || bin[startY*w+cx] == 0 {
@@ -1962,21 +1972,24 @@ func findQRFinders(bin []uint8, w, h int) []qrFinder {
 		var c [5]int
 		// Walk upward from center black run.
 		y := startY
-		for y >= 0 && bin[y*w+cx] == 1 {
+		for y >= 0 && bin[y*w+cx] == 1 && c[2] <= maxCenter {
+			work++
 			c[2]++
 			y--
 		}
 		if y < 0 || c[2] > maxCenter {
 			return 0, 0, false
 		}
-		for y >= 0 && bin[y*w+cx] == 0 {
+		for y >= 0 && bin[y*w+cx] == 0 && c[1] <= maxCenter {
+			work++
 			c[1]++
 			y--
 		}
 		if y < 0 || c[1] > maxCenter {
 			return 0, 0, false
 		}
-		for y >= 0 && bin[y*w+cx] == 1 {
+		for y >= 0 && bin[y*w+cx] == 1 && c[0] <= maxCenter {
+			work++
 			c[0]++
 			y--
 		}
@@ -1985,21 +1998,24 @@ func findQRFinders(bin []uint8, w, h int) []qrFinder {
 		}
 		// Walk downward from center black run.
 		y = startY + 1
-		for y < h && bin[y*w+cx] == 1 {
+		for y < h && bin[y*w+cx] == 1 && c[2] <= maxCenter {
+			work++
 			c[2]++
 			y++
 		}
 		if y >= h || c[2] > maxCenter {
 			return 0, 0, false
 		}
-		for y < h && bin[y*w+cx] == 0 {
+		for y < h && bin[y*w+cx] == 0 && c[3] <= maxCenter {
+			work++
 			c[3]++
 			y++
 		}
 		if y >= h || c[3] > maxCenter {
 			return 0, 0, false
 		}
-		for y < h && bin[y*w+cx] == 1 {
+		for y < h && bin[y*w+cx] == 1 && c[4] <= maxCenter {
+			work++
 			c[4]++
 			y++
 		}
@@ -2021,21 +2037,24 @@ func findQRFinders(bin []uint8, w, h int) []qrFinder {
 		row := cy * w
 		var c [5]int
 		x := startX
-		for x >= 0 && bin[row+x] == 1 {
+		for x >= 0 && bin[row+x] == 1 && c[2] <= maxCenter {
+			work++
 			c[2]++
 			x--
 		}
 		if x < 0 || c[2] > maxCenter {
 			return 0, 0, false
 		}
-		for x >= 0 && bin[row+x] == 0 {
+		for x >= 0 && bin[row+x] == 0 && c[1] <= maxCenter {
+			work++
 			c[1]++
 			x--
 		}
 		if x < 0 || c[1] > maxCenter {
 			return 0, 0, false
 		}
-		for x >= 0 && bin[row+x] == 1 {
+		for x >= 0 && bin[row+x] == 1 && c[0] <= maxCenter {
+			work++
 			c[0]++
 			x--
 		}
@@ -2043,21 +2062,24 @@ func findQRFinders(bin []uint8, w, h int) []qrFinder {
 			return 0, 0, false
 		}
 		x = startX + 1
-		for x < w && bin[row+x] == 1 {
+		for x < w && bin[row+x] == 1 && c[2] <= maxCenter {
+			work++
 			c[2]++
 			x++
 		}
 		if x >= w || c[2] > maxCenter {
 			return 0, 0, false
 		}
-		for x < w && bin[row+x] == 0 {
+		for x < w && bin[row+x] == 0 && c[3] <= maxCenter {
+			work++
 			c[3]++
 			x++
 		}
 		if x >= w || c[3] > maxCenter {
 			return 0, 0, false
 		}
-		for x < w && bin[row+x] == 1 {
+		for x < w && bin[row+x] == 1 && c[4] <= maxCenter {
+			work++
 			c[4]++
 			x++
 		}
@@ -2072,19 +2094,60 @@ func findQRFinders(bin []uint8, w, h int) []qrFinder {
 		return cx, mh, true
 	}
 
+	// Spatial grid of finder indices so merging a candidate only inspects
+	// nearby finders (a linear scan is quadratic on pages full of
+	// finder-like patterns). The first matching finder in insertion order is
+	// chosen, exactly as with a linear scan.
+	const finderCell = 16.0
+	type cellKey struct{ x, y int }
+	cellOf := func(x, y float64) cellKey {
+		return cellKey{int(math.Floor(x / finderCell)), int(math.Floor(y / finderCell))}
+	}
+	cells := make(map[cellKey][]int)
 	addFinder := func(cx, cy, mod float64) {
-		for idx := range finders {
-			f := &finders[idx]
-			tol := math.Max(2.0, math.Max(f.mod, mod)*1.5)
-			if math.Abs(f.x-cx) <= tol && math.Abs(f.y-cy) <= tol && math.Abs(f.mod-mod) <= math.Max(1.0, f.mod*0.45) {
-				n := float64(f.count + 1)
-				f.x = (f.x*float64(f.count) + cx) / n
-				f.y = (f.y*float64(f.count) + cy) / n
-				f.mod = (f.mod*float64(f.count) + mod) / n
-				f.count++
-				return
+		// A finder f can only match if |f.mod-mod| <= max(1, 0.45*f.mod),
+		// i.e. f.mod <= max(mod+1, mod/0.55); that bounds its tolerance.
+		maxFMod := math.Max(mod+1, mod/0.55)
+		reach := math.Max(2.0, math.Max(maxFMod, mod)*1.5)
+		lo, hi := cellOf(cx-reach, cy-reach), cellOf(cx+reach, cy+reach)
+		best := -1
+		for gy := lo.y; gy <= hi.y; gy++ {
+			for gx := lo.x; gx <= hi.x; gx++ {
+				for _, idx := range cells[cellKey{gx, gy}] {
+					work++
+					if best >= 0 && idx >= best {
+						continue
+					}
+					f := &finders[idx]
+					tol := math.Max(2.0, math.Max(f.mod, mod)*1.5)
+					if math.Abs(f.x-cx) <= tol && math.Abs(f.y-cy) <= tol && math.Abs(f.mod-mod) <= math.Max(1.0, f.mod*0.45) {
+						best = idx
+					}
+				}
 			}
 		}
+		if best >= 0 {
+			f := &finders[best]
+			oldCell := cellOf(f.x, f.y)
+			n := float64(f.count + 1)
+			f.x = (f.x*float64(f.count) + cx) / n
+			f.y = (f.y*float64(f.count) + cy) / n
+			f.mod = (f.mod*float64(f.count) + mod) / n
+			f.count++
+			if newCell := cellOf(f.x, f.y); newCell != oldCell {
+				lst := cells[oldCell]
+				for i, v := range lst {
+					if v == best {
+						lst = append(lst[:i], lst[i+1:]...)
+						break
+					}
+				}
+				cells[oldCell] = lst
+				cells[newCell] = append(cells[newCell], best)
+			}
+			return
+		}
+		cells[cellOf(cx, cy)] = append(cells[cellOf(cx, cy)], len(finders))
 		finders = append(finders, qrFinder{x: cx, y: cy, mod: mod, count: 1})
 	}
 
@@ -2158,7 +2221,7 @@ func findQRFinders(bin []uint8, w, h int) []qrFinder {
 			handlePossible(w)
 		}
 	}
-	return finders
+	return finders, work
 }
 
 func orientQRTriple(a, b, c qrFinder) (tl, tr, bl qrFinder, ok bool) {
@@ -2594,7 +2657,7 @@ extracted:
 	// Reed-Solomon GF(256) verification and error correction per block.
 	dataBytes := make([]byte, 0, totalCW)
 	for bi := 0; bi < nBlocks; bi++ {
-		if !rsCorrectGF256(blocks[bi], spec.ecPerBlock) {
+		if !rsCorrectGF256Limit(blocks[bi], spec.ecPerBlock, qrMaxCorrectableErrors(ver, ecLevel, spec.ecPerBlock)) {
 			return "", false
 		}
 		dataBytes = append(dataBytes, blocks[bi][:dataLens[bi]]...)
@@ -2648,9 +2711,36 @@ func gfPolyEval(poly []uint8, x uint8) uint8 {
 	return y
 }
 
+// qrMaxCorrectableErrors returns the per-block error correction capacity of
+// ISO/IEC 18004 Table 9. Versions 1, 2-L and 3-L reserve p misdecode
+// protection codewords that must only detect (never correct) errors, so the
+// capacity there is (ecPerBlock-p)/2 rather than ecPerBlock/2.
+func qrMaxCorrectableErrors(ver, ecLevel, ecPerBlock int) int {
+	p := 0
+	switch {
+	case ver == 1 && ecLevel == 0:
+		p = 3
+	case ver == 1 && ecLevel == 1:
+		p = 2
+	case ver == 1:
+		p = 1
+	case ver == 2 && ecLevel == 0:
+		p = 2
+	case ver == 3 && ecLevel == 0:
+		p = 1
+	}
+	return (ecPerBlock - p) / 2
+}
+
 // rsCorrectGF256 verifies syndromes and corrects up to ecLen/2 byte errors in
 // place for a QR Reed-Solomon block (generator roots alpha^0 .. alpha^(ecLen-1)).
 func rsCorrectGF256(msg []byte, ecLen int) bool {
+	return rsCorrectGF256Limit(msg, ecLen, ecLen/2)
+}
+
+// rsCorrectGF256Limit is rsCorrectGF256 with the number of correctable byte
+// errors capped at maxErr (<= ecLen/2); more errors are reported as failure.
+func rsCorrectGF256Limit(msg []byte, ecLen, maxErr int) bool {
 	if ecLen <= 0 || len(msg) <= ecLen {
 		return false
 	}
@@ -2699,7 +2789,7 @@ func rsCorrectGF256(msg []byte, ecLen int) bool {
 			m++
 		}
 	}
-	if L == 0 || L > ecLen/2 {
+	if L == 0 || L > ecLen/2 || L > maxErr {
 		return false
 	}
 

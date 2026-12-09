@@ -604,7 +604,7 @@ extracted:
 
 	dataBytes := make([]byte, 0, totalCW)
 	for bi := 0; bi < nBlocks; bi++ {
-		if !rsCorrectGF256(blocks[bi], spec.ecPerBlock) {
+		if !rsCorrectGF256Limit(blocks[bi], spec.ecPerBlock, qrMaxCorrectableErrors(ver, ecLevel, spec.ecPerBlock)) {
 			return "", false
 		}
 		dataBytes = append(dataBytes, blocks[bi][:dataLens[bi]]...)
@@ -1691,8 +1691,16 @@ func decodeDataMatrixPayload(data []byte) (string, bool) {
 				mode = modeBase256
 			case cw == 232:
 				// FNC1
-			case cw == 233, cw == 234:
-				// Structured append / reader programming
+			case cw == 233:
+				// Structured append (ISO/IEC 16022 5.6): the symbol sequence
+				// indicator and 2 file identification codewords follow and
+				// are not data.
+				if pos+3 > len(data) {
+					return "", false
+				}
+				pos += 3
+			case cw == 234:
+				// Reader programming
 			case cw == 235:
 				// Upper shift: add 128 to next ASCII codeword.
 				if pos >= len(data) || data[pos] == 0 || data[pos] > 128 {
