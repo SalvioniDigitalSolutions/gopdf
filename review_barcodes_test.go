@@ -1,6 +1,7 @@
 package gopdf
 
 import (
+	"context"
 	"runtime"
 	"testing"
 )
@@ -198,4 +199,22 @@ func reviewTotalAlloc(fn func()) uint64 {
 	fn()
 	runtime.ReadMemStats(&after)
 	return after.TotalAlloc - before.TotalAlloc
+}
+
+// QR byte mode defaults to ISO/IEC 8859-1; the raw byte used to be returned
+// as invalid UTF-8, which the JSON/Office exports turn into U+FFFD.
+func TestReviewBarcodesQRLatin1ByteModeIsUTF8(t *testing.T) {
+	grid, dim := buildSyntheticQRMatrix(2, 1, 3, "byte", "caf\xe9 cr\xe8me")
+	modPx, margin := 5, 30
+	size := dim*modPx + margin*2
+	img := makePaperCanvas(size, size, [3]uint8{255, 255, 255})
+	renderQRMatrixOnCanvas(img, grid, dim, margin, margin, modPx)
+	got := detectBarcodesContext(context.Background(), img, float64(size), float64(size))
+	if len(got) != 1 || got[0].Value != "café crème" {
+		t.Fatalf("got %+v, want one QR with value %q", got, "café crème")
+	}
+	// Valid UTF-8 payloads are kept as is.
+	if v := barcodeValueUTF8("Grüße"); v != "Grüße" {
+		t.Fatalf("barcodeValueUTF8 changed valid UTF-8: %q", v)
+	}
 }

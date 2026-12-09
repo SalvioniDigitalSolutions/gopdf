@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Pure-Go 1D barcode (Code 39, Code 128, EAN-13/UPC-A), 2D QR Code (Versions
@@ -144,10 +145,26 @@ func normalizeBarcodeFormat(f string) string {
 	}
 }
 
+// barcodeValueUTF8 returns v unchanged when it is valid UTF-8 and otherwise
+// reads it as ISO/IEC 8859-1, the default character set of QR byte mode,
+// Code 128 FNC4 and Data Matrix upper shift, so decoded 8-bit payloads are
+// not turned into U+FFFD by the JSON/Office/Markdown exports.
+func barcodeValueUTF8(v string) string {
+	if utf8.ValidString(v) {
+		return v
+	}
+	r := make([]rune, len(v))
+	for i := 0; i < len(v); i++ {
+		r[i] = rune(v[i])
+	}
+	return string(r)
+}
+
 func dedupeBarcodes(in []ConvertedBarcode) []ConvertedBarcode {
 	if len(in) <= 1 {
 		for i := range in {
 			in[i].Format = normalizeBarcodeFormat(in[i].Format)
+			in[i].Value = barcodeValueUTF8(in[i].Value)
 		}
 		return in
 	}
@@ -156,6 +173,7 @@ func dedupeBarcodes(in []ConvertedBarcode) []ConvertedBarcode {
 	out := make([]ConvertedBarcode, 0, len(in))
 	for _, bc := range in {
 		bc.Format = normalizeBarcodeFormat(bc.Format)
+		bc.Value = barcodeValueUTF8(bc.Value)
 		if bc.Value == "" {
 			continue
 		}
