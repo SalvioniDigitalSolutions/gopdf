@@ -32,7 +32,9 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 		if err := d.layout(t); err != nil {
 			return nil, err
 		}
-		d.readPackets(t)
+		if err := d.readPackets(t); err != nil {
+			return nil, err
+		}
 
 		ints := make([][]int32, len(t.comps))
 		floats := make([][]float32, len(t.comps))

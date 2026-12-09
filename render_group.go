@@ -78,6 +78,7 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		activeForms:     rn.activeForms,
 		activePatterns:  rn.activePatterns,
 		formInvocations: rn.formInvocations,
+		patternCells:    rn.patternCells,
 	}
 	// Inside the group the alpha is spent once on the way out, so the
 	// contents are drawn at full strength.

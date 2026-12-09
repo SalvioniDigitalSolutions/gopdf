@@ -112,9 +112,10 @@ type jpxDecoder struct {
 	haveCOD, haveQCD   bool
 	tilesX, tilesY     int
 	tiles              map[int]*jpxTile
-	budget             int // code-blocks and precincts still allowed
+	budget             int // resolutions, sub-bands, precincts and code-blocks still allowed
 	packetOps          int // packet-loop iterations consumed so far
 	packetLimit        int // max packetOps (0 uses jpxMaxPacketOps)
+	overBudget         bool
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -139,7 +140,23 @@ const (
 	jpxMaxLayers    = 1024
 	jpxMaxPOC       = 256
 	jpxMaxPacketOps = 1 << 20
+
+	// Past the fixed allowance above, each byte of the codestream earns
+	// this much more of each: a picture of many tiles is one of many
+	// tile-parts, and every tile-part takes room in the stream, so a long
+	// honest stream is never short of either, while a short one cannot
+	// declare tens of thousands of tiles each with every resolution of
+	// every component laid out.
+	jpxPartsPerByte     = 16
+	jpxPacketOpsPerByte = 16
 )
+
+// errJPXBudget is what a stream gets that asks for more structure or more
+// packets than its own size could justify. It is an error and not a
+// picture decoded as far as the budget went, which would be a picture
+// missing parts with nothing to say so.
+var errJPXBudget = errors.New("gopdf: JPEG 2000 stream declares more tiles, " +
+	"resolutions or packets than its size can account for")
 
 // decodeJPX decodes a JPEG 2000 picture, bare or wrapped in its file
 // format.
@@ -150,8 +167,9 @@ func decodeJPX(data []byte) (*jpxImage, error) {
 		return nil, err
 	}
 	d := &jpxDecoder{
-		tiles:  map[int]*jpxTile{},
-		budget: jpxMaxParts,
+		tiles:       map[int]*jpxTile{},
+		budget:      jpxMaxParts + jpxPartsPerByte*len(cs),
+		packetLimit: jpxMaxPacketOps + jpxPacketOpsPerByte*len(cs),
 	}
 	if err := d.parse(cs); err != nil {
 		return nil, err

@@ -46,6 +46,14 @@ type calcStep struct {
 // hundred; "copy" with a large count is the only way past any bound.
 const calcStackMax = 1024
 
+// calcMaxTokens bounds a program's length. A program is run for every
+// colour asked of it — every pixel of an image in a space it tints,
+// hundreds of thousands of points of a function shading — so its length
+// multiplies everything; and its text, being repetitive, compresses to
+// nothing, so a stream of a few bytes could hold a program of millions
+// of operators. The ones producers write run to dozens.
+const calcMaxTokens = 4096
+
 // calculator is a compiled program with its domain and range.
 type calculator struct {
 	prog   []calcStep
@@ -101,6 +109,11 @@ func calculatorTokens(data []byte) ([]string, bool) {
 				i++
 			}
 			continue
+		}
+		if len(toks) >= calcMaxTokens {
+			return nil, false
+		}
+		switch {
 		case c == '{' || c == '}':
 			toks = append(toks, string(c))
 			i++
