@@ -324,3 +324,42 @@ func TestReviewCryptRedactInlineAltPatternLeak(t *testing.T) {
 		t.Fatalf("redacted value survives: %v", leaks)
 	}
 }
+
+// Pseudonymize promises the original is not recoverable, but a compressed
+// XMP packet and a /JS stream kept it, and a form XObject no page draws
+// kept it with the check passing: the check read metadata packets raw
+// (compressed) and never looked inside forms or scripts.
+func TestReviewCryptPseudonymizeStreamLeaks(t *testing.T) {
+	cases := map[string]func(map[int]string){
+		"compressed XMP": func(o map[int]string) {
+			o[1] = "<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >>"
+			o[6] = "STREAM:/Type /Metadata /Subtype /XML|<x:xmpmeta><dc:title>Hello SECRETNAME world</dc:title></x:xmpmeta>"
+		},
+		"JS stream": func(o map[int]string) {
+			o[1] = "<< /Type /Catalog /Pages 2 0 R /Names << /JavaScript << /Names [(a) 6 0 R] >> >> >>"
+			o[6] = "<< /S /JavaScript /JS 7 0 R >>"
+			o[7] = "STREAM:|var x = 'SECRETNAME';"
+		},
+		"unpainted form": func(o map[int]string) {
+			o[3] = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> " +
+				"/XObject << /Fm2 6 0 R >> >> /Contents 5 0 R >>"
+			o[6] = "STREAM:/Type /XObject /Subtype /Form /BBox [0 0 300 50] /Resources << /Font << /F1 4 0 R >> >>|" +
+				"BT /F1 12 Tf 10 10 Td (Unused SECRETNAME form) Tj ET"
+		},
+	}
+	for name, setup := range cases {
+		objs := reviewCryptBase("", "", "", "")
+		setup(objs)
+		r, err := NewReader(reviewCryptPDF(t, objs, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var buf bytes.Buffer
+		if _, err := Pseudonymize(r, &buf, []Pseudonym{{From: "SECRETNAME", To: "Person A"}}); err != nil {
+			continue // withheld: nothing leaked
+		}
+		if leaks := reviewCryptLeaks(t, buf.Bytes(), "SECRETNAME"); len(leaks) > 0 {
+			t.Errorf("%s: original survives and the output was not withheld: %v", name, leaks)
+		}
+	}
+}
