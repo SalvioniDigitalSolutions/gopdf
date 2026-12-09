@@ -98,3 +98,44 @@ func writeReviewPNG(t *testing.T, path string) {
 		t.Fatal(err)
 	}
 }
+
+// Moving a processed input into -done-dir/-error-dir must not replace an
+// earlier input of the same name that is already archived there.
+func TestReviewMoveProcessedInputKeepsEarlierArchivedFile(t *testing.T) {
+	dir := t.TempDir()
+	done := filepath.Join(dir, "done")
+	if err := os.MkdirAll(done, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := []byte("first scan")
+	if err := os.WriteFile(filepath.Join(done, "scan.pdf"), first, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "scan.pdf")
+	second := []byte("second scan")
+	if err := os.WriteFile(src, second, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := moveProcessedInput(src, done); err != nil {
+		t.Fatalf("moveProcessedInput: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(done, "scan.pdf")); !bytes.Equal(got, first) {
+		t.Fatalf("earlier archived scan.pdf was replaced: %q", got)
+	}
+	entries, err := os.ReadDir(done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if got, _ := os.ReadFile(filepath.Join(done, e.Name())); bytes.Equal(got, second) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("second input is not in the done directory")
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Errorf("source still present after move: %v", err)
+	}
+}

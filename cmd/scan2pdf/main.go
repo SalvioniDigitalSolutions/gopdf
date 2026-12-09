@@ -649,7 +649,18 @@ func moveProcessedInput(src, targetDir string) error {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return fmt.Errorf("creating directory %s: %w", targetDir, err)
 	}
-	dst := filepath.Join(targetDir, filepath.Base(src))
+	// os.Rename replaces an existing file, so a later input with the same
+	// name (routine in -watch hot folders) would destroy the archived
+	// original of the earlier one. Pick the first free name instead.
+	base := filepath.Base(src)
+	ext := filepath.Ext(base)
+	dst := filepath.Join(targetDir, base)
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(dst); os.IsNotExist(err) {
+			break
+		}
+		dst = filepath.Join(targetDir, fmt.Sprintf("%s_%d%s", strings.TrimSuffix(base, ext), n, ext))
+	}
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
