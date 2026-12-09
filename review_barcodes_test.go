@@ -108,3 +108,49 @@ func TestReviewBarcodesDataMatrixStructuredAppend(t *testing.T) {
 		t.Fatalf("truncated structured append header decoded as %q", v)
 	}
 }
+
+func reviewCode128WithCheck(codes ...int) []int {
+	sum := codes[0]
+	for i, c := range codes[1:] {
+		sum += (i + 1) * c
+	}
+	return append(codes, sum%103)
+}
+
+// ISO/IEC 15417: FNC4 maps the following character(s) into ISO/IEC 8859-1
+// 128..255; it used to be ignored, silently dropping the high bit.
+func TestReviewBarcodesCode128FNC4(t *testing.T) {
+	cases := []struct {
+		codes []int
+		want  string
+	}{
+		// Start B, FNC4, 'A' -> 0xC1
+		{reviewCode128WithCheck(104, 100, 'A'-32, 'b'-32), "\xC1b"},
+		// Start B, FNC4 FNC4 (latch), 'A' 'B', FNC4 FNC4 (unlatch), 'C'
+		{reviewCode128WithCheck(104, 100, 100, 'A'-32, 'B'-32, 100, 100, 'C'-32), "\xC1\xC2C"},
+		// Start A, FNC4 (101), 'A' -> 0xC1
+		{reviewCode128WithCheck(103, 101, 'A'-32), "\xC1"},
+		// In extended mode a single FNC4 reverts one character to 0..127.
+		{reviewCode128WithCheck(104, 100, 100, 100, 'A'-32, 'B'-32), "A\xC2"},
+	}
+	for _, tc := range cases {
+		got, ok := decodeCode128Symbols(tc.codes)
+		if !ok || got != tc.want {
+			t.Errorf("decodeCode128Symbols(%v) = %q, %v; want %q", tc.codes, got, ok, tc.want)
+		}
+	}
+}
+
+// zbarimg reports Interleaved 2 of 5 as "I2/5"; the pure-Go decoder as
+// "ITF". The same symbol used to be reported twice.
+func TestReviewBarcodesDedupeITFAcrossZBar(t *testing.T) {
+	raw := []byte(`<barcodes><source><index num="0"><symbol type="I2/5" quality="1"><polygon points="+0,0 +10,0 +10,10 +0,10"/><data><![CDATA[12345670]]></data></symbol></index></source></barcodes>`)
+	zb := parseZBarXMLOutput(raw, 100, 100, 1, 1)
+	if len(zb) != 1 {
+		t.Fatalf("parsed %d zbar symbols, want 1", len(zb))
+	}
+	in := append([]ConvertedBarcode{{Format: "ITF", Value: "12345670", Confidence: 0.88}}, zb...)
+	if out := dedupeBarcodes(in); len(out) != 1 {
+		t.Fatalf("dedupeBarcodes kept %d entries for one ITF symbol: %+v", len(out), out)
+	}
+}

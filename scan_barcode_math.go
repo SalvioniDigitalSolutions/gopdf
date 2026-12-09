@@ -133,6 +133,8 @@ func normalizeBarcodeFormat(f string) string {
 		return "CODE-39"
 	case "CODE128", "CODE-128":
 		return "CODE-128"
+	case "I2/5", "I25", "ITF":
+		return "ITF"
 	case "EAN13", "EAN-13":
 		return "EAN-13"
 	case "UPCA", "UPC-A":
@@ -1008,6 +1010,26 @@ func decodeCode128Symbols(codes []int) (string, bool) {
 
 	var buf strings.Builder
 	shift := false
+	// FNC4 (ISO/IEC 15417 4.3.4.2): a single FNC4 adds 128 to the next data
+	// character; two consecutive FNC4s latch (or unlatch) extended mode.
+	upperShift, upperMode := false, false
+	writeExt := func(b byte) {
+		if upperShift != upperMode {
+			b += 128
+		}
+		upperShift = false
+		buf.WriteByte(b)
+	}
+	fnc4 := func() {
+		switch {
+		case upperShift && !upperMode:
+			upperMode, upperShift = true, false
+		case upperShift && upperMode:
+			upperMode, upperShift = false, false
+		default:
+			upperShift = true
+		}
+	}
 	for _, c := range dataCodes {
 		curSet := set
 		if shift {
@@ -1022,34 +1044,38 @@ func decodeCode128Symbols(codes []int) (string, bool) {
 		case 'A':
 			switch {
 			case c <= 63:
-				buf.WriteByte(byte(c + 32))
+				writeExt(byte(c + 32))
 			case c <= 95:
-				buf.WriteByte(byte(c - 64))
+				writeExt(byte(c - 64))
 			case c == 98:
 				shift = true
 			case c == 99:
 				set = 'C'
 			case c == 100:
 				set = 'B'
-			case c == 96 || c == 97 || c == 101 || c == 102:
-				// FNC1..FNC4
+			case c == 101:
+				fnc4()
+			case c == 96 || c == 97 || c == 102:
+				// FNC1..FNC3
 			default:
 				return "", false
 			}
 		case 'B':
 			switch {
 			case c <= 94:
-				buf.WriteByte(byte(c + 32))
+				writeExt(byte(c + 32))
 			case c == 95:
-				buf.WriteByte(127)
+				writeExt(127)
 			case c == 98:
 				shift = true
 			case c == 99:
 				set = 'C'
 			case c == 101:
 				set = 'A'
-			case c == 96 || c == 97 || c == 100 || c == 102:
-				// FNC1..FNC4
+			case c == 100:
+				fnc4()
+			case c == 96 || c == 97 || c == 102:
+				// FNC1..FNC3
 			default:
 				return "", false
 			}
