@@ -147,3 +147,34 @@ func TestReviewRenderPatternGroupCellsWholePage(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewCalculatorRepeatedEvaluationStable verifies that a Type 4
+// function gives the same answer however many times it is evaluated. A
+// cumulative work cap of 64M units, charged for every evaluation, turned
+// an ordinary 200-step tint transform into its range minimum after about
+// 330,000 calls: the lower part of a large Separation image, every sample
+// the same, rendered black below correctly coloured rows.
+func TestReviewCalculatorRepeatedEvaluationStable(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("{ ")
+	for i := 0; i < 50; i++ {
+		sb.WriteString("0.5 mul 2 mul ")
+	}
+	sb.WriteString("dup 0.5 mul }")
+	steps, ok := compileCalculator([]byte(sb.String()))
+	if !ok {
+		t.Fatal("program did not compile")
+	}
+	f := &calculator{prog: steps, domain: []float64{0, 1}, rng: []float64{0, 1, 0, 1}}
+	want := f.evalN([]float64{0.8})
+	if len(want) != 2 || want[0] < 0.79 || want[1] < 0.39 {
+		t.Fatalf("first evaluation %v, want [0.8 0.4]", want)
+	}
+	const calls = 400000 // 400,000 x ~200 units is past the old 64M cap
+	for i := 0; i < calls; i++ {
+		f.evalN([]float64{0.8})
+	}
+	if got := f.evalN([]float64{0.8}); got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("after %d evaluations got %v, want %v", calls, got, want)
+	}
+}
