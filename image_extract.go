@@ -472,11 +472,14 @@ func (im ImageRef) postProcessJPEG(src image.Image, rawJPEG []byte) image.Image 
 	cmykSrc, isCMYK := src.(*image.CMYK)
 	graySrc, isGray := src.(*image.Gray)
 
-	isAdobeCMYK := isCMYK && len(rawJPEG) >= 2 && rawJPEG[0] == 0xFF && rawJPEG[1] == 0xD8 && jpegIsAdobe(rawJPEG)
-	if isAdobeCMYK && decodeArrayIsFullInvert(dec, 4) {
-		// Go's image/jpeg already un-inverts Adobe APP14 CMYK/YCCK JPEGs, so an
-		// accompanying PDF /Decode [1 0 1 0 1 0 1 0] must not invert twice.
-		dec = nil
+	if isCMYK {
+		// The samples are taken as the JPEG stores them, then through an
+		// inverting /Decode (cmykAsStored); what is left of /Decode is
+		// applied below.
+		im.cmykAsStored(cmykSrc, rawJPEG)
+		if len(dec) >= 2 && dec[0] == 1 && dec[1] == 0 {
+			dec = nil
+		}
 	}
 
 	hasDecode := len(dec) >= 2 && !decodeArrayIsIdentity(dec)
@@ -774,6 +777,29 @@ func fitDeclared(m image.Image, w, h int) image.Image {
 	return dst
 }
 
+// cmykAsStored turns the CMYK picture Go's JPEG decoder made of a
+// four-colour JPEG into the samples a PDF takes from it: as stored, then
+// through the image's /Decode. Go undoes the inversion Adobe's tools write
+// CMYK in (the APP14 marker), as a JPEG viewer does; a PDF does not — its
+// DCTDecode hands on the samples as the JPEG holds them (libjpeg, Poppler)
+// and an inverted picture says so in its /Decode. Taken as Go gave it, a
+// report's Sandia National Laboratories logo, an Adobe YCCK JPEG every
+// viewer shows black on white, was all black: no recogniser read a word
+// of it, and the marked name in it was neither barred nor seen by any
+// check of the copy.
+func (im ImageRef) cmykAsStored(c *image.CMYK, data []byte) {
+	invert := jpegIsAdobe(data)
+	if d := floatArray(im.r, im.r.resolve(im.stream.dict["Decode"])); len(d) >= 2 && d[0] == 1 && d[1] == 0 {
+		invert = !invert
+	}
+	if !invert {
+		return
+	}
+	for i := range c.Pix {
+		c.Pix[i] = 255 - c.Pix[i]
+	}
+}
+
 // fromSamples builds an image from raw component values.
 func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 	w, h := im.Width, im.Height
@@ -913,6 +939,7 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 
 	for y := 0; y < h; y++ {
 		rd.startRow(y)
+		row := out.Pix[y*out.Stride : y*out.Stride+4*w]
 		for x := 0; x < w; x++ {
 			for c := 0; c < comps; c++ {
 				px[c] = rd.next()
@@ -990,7 +1017,8 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 					col = color.NRGBA{v, v, v, 255}
 				}
 			}
-			out.SetNRGBA(x, y, col)
+			// out.SetNRGBA(x, y, col), without its bounds check per pixel.
+			row[4*x], row[4*x+1], row[4*x+2], row[4*x+3] = col.R, col.G, col.B, col.A
 		}
 	}
 	return out, nil
@@ -1278,19 +1306,56 @@ func (im ImageRef) softMaskWithMatte() (*image.Gray, []float64, error) {
 		return nil, nil, nil // a mask we cannot read simply leaves the image opaque
 	}
 	m = fitDeclared(m, sub.Width, sub.Height)
+	matte := floatArray(im.r, stm.dict["Matte"])
+	if len(matte) == 0 {
+		matte = floatArray(im.r, im.stream.dict["Matte"])
+	}
+	return maskGray(m), matte, nil
+}
+
+// maskGray is a decoded soft mask as grey, pixel by pixel through
+// GrayModel, at the origin.
+func maskGray(m image.Image) *image.Gray {
 	b := m.Bounds()
 	out := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
+	switch src := m.(type) {
+	case *image.Gray:
+		// GrayModel hands a grey on as it is: the rows are copied.
+		for y := 0; y < b.Dy(); y++ {
+			i := src.PixOffset(b.Min.X, b.Min.Y+y)
+			copy(out.Pix[y*out.Stride:y*out.Stride+b.Dx()], src.Pix[i:i+b.Dx()])
+		}
+		return out
+	case *image.NRGBA:
+		// The mask's own samples, read as grey (fromSamples): an opaque
+		// grey pixel's value through GrayModel is worked out once for
+		// each of the 256, any other pixel's as before.
+		var grey [256]uint8
+		for v := range grey {
+			grey[v] = color.GrayModel.Convert(color.NRGBA{uint8(v), uint8(v), uint8(v), 255}).(color.Gray).Y
+		}
+		for y := 0; y < b.Dy(); y++ {
+			i := src.PixOffset(b.Min.X, b.Min.Y+y)
+			srow := src.Pix[i : i+4*b.Dx()]
+			orow := out.Pix[y*out.Stride : y*out.Stride+b.Dx()]
+			for x := range orow {
+				p := srow[4*x : 4*x+4]
+				if p[0] == p[1] && p[1] == p[2] && p[3] == 255 {
+					orow[x] = grey[p[0]]
+				} else {
+					orow[x] = color.GrayModel.Convert(color.NRGBA{p[0], p[1], p[2], p[3]}).(color.Gray).Y
+				}
+			}
+		}
+		return out
+	}
 	for y := 0; y < b.Dy(); y++ {
 		for x := 0; x < b.Dx(); x++ {
 			c := color.GrayModel.Convert(m.At(b.Min.X+x, b.Min.Y+y)).(color.Gray)
 			out.SetGray(x, y, c)
 		}
 	}
-	matte := floatArray(im.r, stm.dict["Matte"])
-	if len(matte) == 0 {
-		matte = floatArray(im.r, im.stream.dict["Matte"])
-	}
-	return out, matte, nil
+	return out
 }
 
 // applySoftMask combines an image with a separately sized alpha
@@ -1387,12 +1452,22 @@ func applySoftMaskWithMatte(base image.Image, mask *image.Gray, matte []float64,
 	}
 
 	mRGB, hasMatte := matteToRGB(matte, cs)
+	// NRGBAModel hands an NRGBA colour on as it is: from an NRGBA
+	// picture (fromSamples) the pixel is read straight from its bytes.
+	nb, _ := base.(*image.NRGBA)
 	for y := 0; y < h; y++ {
-		by := b.Min.Y + y*b.Dy()/h
-		my := mb.Min.Y + y*mb.Dy()/h
+		by := y * b.Dy() / h
+		my := y * mb.Dy() / h
+		row := out.Pix[y*out.Stride : y*out.Stride+4*w]
 		for x := 0; x < w; x++ {
-			c := color.NRGBAModel.Convert(base.At(b.Min.X+x*b.Dx()/w, by)).(color.NRGBA)
-			a8 := mask.GrayAt(mb.Min.X+x*mb.Dx()/w, my).Y
+			var c color.NRGBA
+			if nb != nil {
+				i := nb.PixOffset(b.Min.X+x*b.Dx()/w, b.Min.Y+by)
+				c = color.NRGBA{nb.Pix[i], nb.Pix[i+1], nb.Pix[i+2], nb.Pix[i+3]}
+			} else {
+				c = color.NRGBAModel.Convert(base.At(b.Min.X+x*b.Dx()/w, b.Min.Y+by)).(color.NRGBA)
+			}
+			a8 := mask.GrayAt(mb.Min.X+x*mb.Dx()/w, mb.Min.Y+my).Y
 			if hasMatte && a8 > 0 && a8 < 255 {
 				a := float64(a8) / 255
 				r := clamp01(mRGB[0] + (float64(c.R)/255-mRGB[0])/a)
@@ -1403,7 +1478,7 @@ func applySoftMaskWithMatte(base image.Image, mask *image.Gray, matte []float64,
 				c.B = clampByte(bl * 255)
 			}
 			c.A = a8
-			out.SetNRGBA(x, y, c)
+			row[4*x], row[4*x+1], row[4*x+2], row[4*x+3] = c.R, c.G, c.B, c.A
 		}
 	}
 	return out
@@ -1433,6 +1508,16 @@ func (b *bitReader) startRow(y int) {
 }
 
 func (b *bitReader) next() uint32 {
+	if b.bpc == 8 {
+		// A sample is a whole byte: the byte, read at once rather than
+		// bit by bit as below; past the data, 0 (as below).
+		i := b.rowStart + b.pos>>3
+		if i < 0 || i >= int64(len(b.data)) {
+			return 0
+		}
+		b.pos += 8
+		return uint32(b.data[i])
+	}
 	var v uint32
 	for i := 0; i < b.bpc; i++ {
 		byteIdx := b.rowStart + (b.pos >> 3)

@@ -165,6 +165,8 @@ type UpdatablePage struct {
 	removed map[int]bool
 	// flows caches the page's paragraphs so repeated edits accumulate.
 	flows []*Flow
+	// pictures caches where the page's pictures stand (pictureBoxes).
+	pictures []pictureBox
 }
 
 // Page prepares a page for text editing. The page's content stream and
@@ -778,12 +780,14 @@ func (u *Updater) materialize() error {
 				// untouched.
 				p.formEdited = true
 			}
-			content, err := applySplices(t.content, t.splices)
+			content, err := applySplices(t.content, t.settledSplices())
 			if err != nil {
 				return err
 			}
 			t.content = content
 			t.splices = nil
+			// The spans stood where the content was; it is another now.
+			t.spans = nil
 			if t.stream != nil {
 				// A form XObject: rewrite the object's own stream.
 				t.stream.data = content

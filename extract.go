@@ -93,6 +93,32 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		tm = matrix{1, 0, 0, 1, dx, 0}.mul(tm)
 	}
 
+	// A marked-content sequence with replacement text reads as that text
+	// where it says something and something else than its glyphs do
+	// (actualtext.go). What is shown inside one is held back until it
+	// closes: spanGlyphs is what the glyphs read, spanLead what stands
+	// before the first of them (a line break, a space, or nothing), and
+	// spanCodes how many codes were shown.
+	var marked []bool
+	inSpan, spanCodes := false, 0
+	spanText, spanLead := "", ""
+	var spanGlyphs strings.Builder
+	closeSpan := func() {
+		inSpan = false
+		if spanCodes == 0 {
+			return
+		}
+		text := spanGlyphs.String()
+		if replacementReads(spanText, text) {
+			text = spanText
+		}
+		if text != "" {
+			ex.sb.WriteString(spanLead)
+			ex.sb.WriteString(text)
+			ex.started = true
+		}
+	}
+
 	show := func(s String) {
 		if cur == nil || ex.sb.Len() > maxExtractedText {
 			return
@@ -111,7 +137,33 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		across := -dx*uy + dy*ux
 
 		text := cur.decode(s)
-		if text != "" {
+		if inSpan {
+			step := 1
+			if cur.cid {
+				step = 2
+			}
+			first := spanCodes == 0
+			spanCodes += len(s) / step
+			lead := ""
+			before := ex.sb.String()
+			if spanGlyphs.Len() > 0 {
+				before = spanGlyphs.String()
+			}
+			switch {
+			case (ex.started || !first) && math.Abs(across) > 0.5:
+				lead = "\n"
+			case (ex.started || !first) && text != "" && needsSpace(before, text, along,
+				cur.spaceWidth(fontSize, horizScale)*scale):
+				lead = " "
+			}
+			if first {
+				spanLead = lead
+			} else {
+				spanGlyphs.WriteString(lead)
+			}
+			spanGlyphs.WriteString(text)
+			ex.lastY = y
+		} else if text != "" {
 			switch {
 			case ex.started && math.Abs(across) > 0.5:
 				ex.sb.WriteByte('\n')
@@ -132,6 +184,10 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 	for {
 		tok, err := p.next()
 		if err == io.EOF {
+			// A span the stream never closes ends with the stream.
+			if inSpan {
+				closeSpan()
+			}
 			return
 		}
 		if err != nil {
@@ -156,6 +212,25 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 			return 0
 		}
 		switch string(op) {
+		case "BMC":
+			marked = append(marked, false)
+		case "BDC":
+			opens := false
+			if !inSpan && len(operands) >= 2 {
+				if text, _, ok := actualTextOf(ex.r, resources, operands[1]); ok {
+					opens, inSpan, spanCodes = true, true, 0
+					spanText, spanLead = text, ""
+					spanGlyphs.Reset()
+				}
+			}
+			marked = append(marked, opens)
+		case "EMC":
+			if n := len(marked); n > 0 {
+				if marked[n-1] && inSpan {
+					closeSpan()
+				}
+				marked = marked[:n-1]
+			}
 		case "q":
 			if len(gsStack) < 64 {
 				gsStack = append(gsStack, saved{ctm, cur, fontSize,
@@ -407,9 +482,25 @@ type fontDecoder struct {
 	cmap      *cmapSpec
 	toUnicode map[uint32]string
 	encoding  *[256]rune // simple fonts only
+	// named holds, of a simple font, the characters its /Differences
+	// name outright (namedEncoding): what a code whose /ToUnicode entry
+	// is U+FFFD reads as instead.
+	named *[256]rune
+	// shown holds, of a simple font that names its encoding and sets
+	// letters, the character each code draws (shownEncoding): what a
+	// code reads as where the /ToUnicode map says otherwise in a way
+	// no viewer shows it (shownOverMap).
+	shown *[256]rune
 	// info carries the font's advance widths, so extraction can tell a
 	// gap that is a space from one that merely continues a word.
 	info *fontInfo
+	// guessed marks a simple font that carries a /ToUnicode map and whose
+	// encoding table is no more than a guess: a TrueType font that names
+	// no encoding picks its glyphs by its own character map, and the
+	// table read for it is the Windows one whatever it draws. A code its
+	// map leaves out reads as nothing there, not as the character the
+	// guess has at that number (unread.go).
+	guessed bool
 }
 
 func newFontDecoders(r *Reader, resources any) *fontDecoders {
@@ -437,6 +528,10 @@ func (fd *fontDecoders) get(name Name) *fontDecoder {
 		}
 		if !d.cid {
 			d.encoding = textEncoding(fd.r, f)
+			d.named = namedEncoding(fd.r, f, d.encoding)
+			d.shown = shownEncoding(fd.r, f, d.encoding)
+			d.guessed = d.toUnicode != nil && fd.r.resolve(f["Encoding"]) == nil &&
+				fd.r.resolve(f["Subtype"]) == Name("TrueType")
 		}
 		d.info = newFontInfo(fd.r, name, f, d)
 	}
@@ -506,9 +601,22 @@ func (d *fontDecoder) decodeSpans(s String) (string, []int) {
 		}
 		i += step
 		before := sb.Len()
+		tu := ""
+		if d.toUnicode != nil {
+			tu = d.toUnicode[code]
+		}
+		if tu == "\uFFFD" && d.named != nil && code < 256 && d.named[code] != 0 {
+			tu = string(d.named[code])
+		}
+		if tu != "" && d.shown != nil && code < 256 {
+			tu = shownOverMap(tu, d.shown[code])
+		}
 		switch {
-		case d.toUnicode != nil && d.toUnicode[code] != "":
-			sb.WriteString(d.toUnicode[code])
+		case tu != "":
+			sb.WriteString(tu)
+		case d.guessed:
+			// Unread: what the glyph is, the map does not say and the
+			// table cannot know.
 		case d.encoding != nil:
 			if r := d.encoding[byte(code)]; r != 0 {
 				sb.WriteRune(r)
@@ -521,6 +629,59 @@ func (d *fontDecoder) decodeSpans(s String) (string, []int) {
 		spans = append(spans, sb.Len()-before)
 	}
 	return sb.String(), spans
+}
+
+// A font's /ToUnicode map can say a code is another character than the
+// one the font draws there. A newsletter's bold face drew "www.fda.gov"
+// and "IHS HIV", and its map read the dots as spaces, the space as a tab,
+// the "1" as a control character and the capitals H, I, N, O and S as
+// small letters: "www fda gov", "ihs\thiV". Poppler reads the page as it
+// is drawn. Read by the map, a web address was no address and "IHS" no
+// "IHS": a marked "IHS" was neither removed from the line nor seen there
+// by the check after it, and the copy went out with it.
+//
+// Where a font that names its encoding sets letters, what it draws at a
+// code is what the encoding names there: a viewer picks the glyph by
+// that name. Its map is still read for everything else a map is for —
+// ligatures, glyphs no name tells, characters the encoding has no name
+// for — and is overruled only where it cannot be right: a blank or a
+// control character for a glyph the encoding names as a visible
+// character (or a tab for a space), and a letter in the other case.
+
+// shownEncoding returns the characters a simple font draws at its codes
+// as its encoding names them, for a font that names an encoding and is
+// no symbol or pictograph font; nil for any other.
+func shownEncoding(r *Reader, font Dict, text *[256]rune) *[256]rune {
+	if text == nil || r.resolve(font["Encoding"]) == nil || symbolicFont(r, font) {
+		return nil
+	}
+	switch r.resolve(font["Subtype"]) {
+	case Name("Type1"), Name("MMType1"), Name("TrueType"):
+	default:
+		return nil
+	}
+	return text
+}
+
+// shownOverMap returns what a code reads as: the character its map
+// gives (mapped), or the one the font draws (shown) where the map cannot
+// be right about it.
+func shownOverMap(mapped string, shown rune) string {
+	if shown == 0 {
+		return mapped
+	}
+	m, size := utf8.DecodeRuneInString(mapped)
+	if size != len(mapped) || m == shown {
+		return mapped
+	}
+	blank := func(r rune) bool { return r <= ' ' || (r >= 0x7f && r <= 0x9f) || unicode.IsSpace(r) }
+	switch {
+	case blank(m) && (!blank(shown) || shown == ' '):
+		return string(shown)
+	case unicode.IsLetter(m) && unicode.ToLower(m) == unicode.ToLower(shown):
+		return string(shown)
+	}
+	return mapped
 }
 
 // parseToUnicodeCMap extracts bfchar and bfrange mappings from a ToUnicode
@@ -642,7 +803,21 @@ func utf16BEString(s String) string {
 // its base encoding, with any /Differences applied on top. A font that
 // names no base encoding has its built-in one (builtInEncoding).
 func fontEncoding(r *Reader, font Dict) *[256]rune {
-	return simpleEncoding(r, font["Encoding"], func() *[256]rune { return builtInEncoding(r, font) })
+	return simpleEncodingOf(r, font["Encoding"], func() *[256]rune { return builtInEncoding(r, font) }, numberedNamesFont(r, font))
+}
+
+// numberedNamesFont reports a font whose glyph names in /Differences
+// may be numbered ones (numberedNameRunes): a Type 1 font, and a Type 3
+// font — whose glyph procedures a chart program names by the codes of
+// the characters they draw, "/70" for F and "/105" for i, with the
+// codes the page uses renumbered from 1. A TrueType font's numbered
+// names are glyph indices.
+func numberedNamesFont(r *Reader, font Dict) bool {
+	switch r.resolve(font["Subtype"]) {
+	case Name("Type1"), Name("MMType1"), Name("Type3"):
+		return true
+	}
+	return false
 }
 
 // textEncoding is fontEncoding as text is read. A pictograph font —
@@ -667,6 +842,56 @@ func textEncoding(r *Reader, font Dict) *[256]rune {
 // a pictograph font, whose codes stand for themselves whatever base it
 // names.
 func simpleEncoding(r *Reader, encoding any, builtIn func() *[256]rune) *[256]rune {
+	return simpleEncodingOf(r, encoding, builtIn, false)
+}
+
+// simpleEncodingOf is simpleEncoding; numbered says that glyph names
+// nothing knows may be numbered names (numberedNameRunes).
+func simpleEncodingOf(r *Reader, encoding any, builtIn func() *[256]rune, numbered bool) *[256]rune {
+	table, _ := simpleEncodingNamed(r, encoding, builtIn, numbered)
+	return table
+}
+
+// A converter that could not tell what its glyphs were wrote a
+// /ToUnicode map that says so of every code — U+FFFD, "unknown" — while
+// the font's /Differences named each glyph by its Windows code: "G69"
+// for E, "G110" for n. Read by the map alone, a table of diseases and
+// the pathogens that cause them read as a run of U+FFFD, and every
+// value in it was neither found nor checked. Where the map says only
+// that it does not know, a character the encoding names outright is
+// read instead: never a base encoding's guess, which may be anything.
+
+// namedEncoding returns the characters of a simple font's codes that its
+// /Differences name outright — by a glyph name a glyph list knows, or by
+// a numbered name (numberedNameRunes) — and that the font's text reading
+// (text) agrees with: a pictograph font's codes read as its own
+// pictures, never as the letters a name would make of them. Nil when
+// there are none.
+func namedEncoding(r *Reader, font Dict, text *[256]rune) *[256]rune {
+	if text == nil {
+		return nil
+	}
+	_, named := simpleEncodingNamed(r, font["Encoding"], func() *[256]rune { return builtInEncoding(r, font) }, numberedNamesFont(r, font))
+	if named == nil {
+		return nil
+	}
+	some := false
+	for code, ru := range named {
+		if ru != 0 && text[code] != ru {
+			named[code] = 0
+		}
+		some = some || named[code] != 0
+	}
+	if !some {
+		return nil
+	}
+	return named
+}
+
+// simpleEncodingNamed is simpleEncodingOf, with the characters the
+// /Differences name outright beside the table (zero where they name
+// none); nil when the encoding has no /Differences.
+func simpleEncodingNamed(r *Reader, encoding any, builtIn func() *[256]rune, numbered bool) (*[256]rune, *[256]rune) {
 	enc := r.resolve(encoding)
 	encDict, isDict := enc.(Dict)
 
@@ -689,9 +914,12 @@ func simpleEncoding(r *Reader, encoding any, builtIn func() *[256]rune) *[256]ru
 	default:
 		table = winAnsiRunes()
 	}
+	var named *[256]rune
 	if isDict {
 		if diffs, ok := r.resolve(encDict["Differences"]).(Array); ok {
+			named = new([256]rune)
 			code := 0
+			unknown := map[int]string{}
 			for _, e := range diffs {
 				switch t := r.resolve(e).(type) {
 				case int64:
@@ -707,14 +935,25 @@ func simpleEncoding(r *Reader, encoding any, builtIn func() *[256]rune) *[256]ru
 						// text of the whole document.
 						if r := glyphNameToRune(string(t)); r != 0 {
 							table[code] = r
+							named[code] = r
+							delete(unknown, code)
+						} else {
+							unknown[code] = string(t)
+							named[code] = 0
 						}
 						code++
 					}
 				}
 			}
+			if numbered {
+				for code, ru := range numberedNameRunes(unknown) {
+					table[code] = ru
+					named[code] = ru
+				}
+			}
 		}
 	}
-	return table
+	return table, named
 }
 
 // builtInEncoding is the encoding of a simple font whose dictionary
@@ -728,7 +967,21 @@ func simpleEncoding(r *Reader, encoding any, builtIn func() *[256]rune) *[256]ru
 // the check after it. A symbolic font, and a TrueType font, keep the
 // WinAnsi reading this package has always given them: the tables they
 // would need are not carried here.
+//
+// Where the font's embedded program spells out an encoding of its own,
+// the codes it names read as it names them (programEncodingNames); the
+// rest keep the reading above.
 func builtInEncoding(r *Reader, font Dict) *[256]rune {
+	t := guessedBuiltInEncoding(r, font)
+	for code, name := range programEncodingNames(r, font) {
+		if ru := glyphNameToRune(name); ru != 0 {
+			t[code] = ru
+		}
+	}
+	return t
+}
+
+func guessedBuiltInEncoding(r *Reader, font Dict) *[256]rune {
 	switch r.resolve(font["Subtype"]) {
 	case Name("Type1"), Name("MMType1"):
 	default:

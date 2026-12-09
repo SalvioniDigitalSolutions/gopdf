@@ -86,15 +86,8 @@ func (f *Flow) shrinkInserted(spans []FlowSpan) ([]FlowSpan, bool) {
 // own — a caller may well be happy for a footer to move — but the
 // question is worth being able to ask before writing.
 func (f *Flow) OverflowsPage(pageHeight float64) bool {
-	if pageHeight <= 0 || f.LineHeight <= 0 {
-		return false
-	}
-	lines := f.curLines
-	if lines == 0 {
-		lines = len(f.lines)
-	}
-	bottom := f.Y + f.shiftPoints() + float64(lines-1)*f.LineHeight
-	return bottom > pageHeight
+	_, off := f.below(f.stands(), pageHeight)
+	return off
 }
 
 // shiftPoints converts the paragraph's accumulated displacement from text
@@ -108,17 +101,124 @@ func (f *Flow) shiftPoints() float64 {
 	return -f.shiftTS / -f.leadingTS * f.LineHeight
 }
 
+// standing is where a paragraph stands: how far down the page from
+// where the document set it, in points, and in how many lines.
+type standing struct {
+	shift float64
+	lines int
+}
+
+// stands says where the paragraph stands now.
+func (f *Flow) stands() standing {
+	return standing{f.shiftPoints(), f.curLines}
+}
+
+// below says how far under the bottom of the page a paragraph standing
+// at s ends, in points; nothing, where it ends on the page.
+func (f *Flow) below(s standing, pageHeight float64) (float64, bool) {
+	if pageHeight <= 0 || f.LineHeight <= 0 {
+		return 0, false
+	}
+	lines := s.lines
+	if lines == 0 {
+		lines = len(f.lines)
+	}
+	if f.Y+s.shift+float64(lines-1)*f.LineHeight <= pageHeight {
+		return 0, false
+	}
+	return f.Y + s.shift + float64(s.lines-1)*f.LineHeight - pageHeight, true
+}
+
+// intoPicture says how far a paragraph standing at s runs into a
+// picture it stood above: its last baseline, which the document set
+// over the picture's upper edge, has come to stand below that edge, in
+// the column the picture is drawn in.
+func (f *Flow) intoPicture(s standing, pictures []pictureBox) (float64, bool) {
+	if f.LineHeight <= 0 || (s.lines <= len(f.lines) && s.shift <= 0) {
+		return 0, false
+	}
+	was := f.Y + float64(len(f.lines)-1)*f.LineHeight
+	now := f.Y + s.shift + float64(s.lines-1)*f.LineHeight
+	for _, pic := range pictures {
+		if pic.x >= f.X+f.Width-1 || pic.x+pic.w <= f.X+1 {
+			continue // another column
+		}
+		if was <= pic.y && now > pic.y+0.1 {
+			return now - pic.y, true
+		}
+	}
+	return 0, false
+}
+
 // checkPageOverflow reports the first paragraph pushed off the page.
 func checkPageOverflow(flows []*Flow, pageHeight float64) error {
 	for _, f := range flows {
-		if f.OverflowsPage(pageHeight) {
+		if by, off := f.below(f.stands(), pageHeight); off {
 			return fmt.Errorf("gopdf: the text no longer fits the page: a paragraph "+
 				"now ends %.0f points below the bottom; shorten the replacement, "+
-				"or cap the growth with SetMaxExtraLines",
-				f.Y+f.shiftPoints()+float64(f.curLines-1)*f.LineHeight-pageHeight)
+				"or cap the growth with SetMaxExtraLines", by)
 		}
 	}
 	return nil
+}
+
+// checkPictures reports the first paragraph that now ends inside a
+// picture it stood above (intoPicture). A picture moves for no text,
+// and the lines that reach it are drawn over it or lie hidden under it
+// — in the file, read by every program, and seen by no one. The words
+// are those of checkPageOverflow: for the caller it is the same thing,
+// a replacement that has no room where its value stood.
+func checkPictures(flows []*Flow, pictures []pictureBox) error {
+	for _, f := range flows {
+		if by, in := f.intoPicture(f.stands(), pictures); in {
+			return fmt.Errorf("gopdf: the text no longer fits the page: a paragraph "+
+				"now runs %.0f points into the picture below it; shorten the replacement, "+
+				"or cap the growth with SetMaxExtraLines", by)
+		}
+	}
+	return nil
+}
+
+// roomFor says whether the page holds the paragraphs as plans would
+// write them, each moved down by what down gives it: the checks above
+// and that of flow_clip.go, asked before anything is written. A
+// paragraph with no plan stands in the lines it has.
+//
+// columns says, of a page that has room, that every word a plan writes
+// stands where it stood after a wide gap (flow_tabs.go). That is a
+// preference among the plans a page has room for, not a refusal: a row
+// with a column moved over is the copy the page was always given.
+func roomFor(flows []*Flow, plans []*flowPlan, down []float64,
+	pageHeight float64, pictures []pictureBox) (room, columns bool) {
+	columns = true
+	for i, f := range flows {
+		s := standing{lines: f.curLines}
+		if plans[i] != nil {
+			s.lines = plans[i].lines
+		}
+		// What replaceFlows makes of down: the paragraph's whole
+		// displacement, where it has a line height to move by.
+		if f.LineHeight > 0 && f.leadingTS != 0 {
+			s.shift = down[i]
+		}
+		if _, off := f.below(s, pageHeight); off {
+			return false, false
+		}
+		if _, in := f.intoPicture(s, pictures); in {
+			return false, false
+		}
+		p := plans[i]
+		if p == nil {
+			p = f.lastPlan
+		}
+		if _, out := f.outOfClip(s, p); out {
+			return false, false
+		}
+		if plans[i] != nil && plans[i].tabsLost {
+			columns = false
+		}
+	}
+	return true, columns
 }
 
 // --- fitting a token to the width it replaces ---
@@ -210,4 +310,25 @@ func fitSize(style flowStyle, text string, want float64, floor float64) (float64
 		return 0, false
 	}
 	return fitted, true
+}
+
+// holdsAt reports whether text, set in style at the floor's size or
+// larger, is no wider than want: whether fitting can bring it to the
+// width of what it replaces, or stops at the floor with the text still
+// wider.
+func holdsAt(style flowStyle, text string, want, floor float64) bool {
+	size := style.fontSizeRaw
+	if size <= 0 || want <= 0 || text == "" {
+		return true // nothing to measure: the caller's text stands
+	}
+	if floor <= 0 {
+		floor = fitWidthFloor
+	}
+	if floor > 1 {
+		floor = 1
+	}
+	small := style
+	small.fontSizeRaw = size * floor
+	w, ok := small.advance(text)
+	return !ok || w <= want+0.001
 }

@@ -47,7 +47,19 @@ const (
 // differs from machine to machine. Passing it is a decision, and the
 // decision is the caller's.
 func SystemFonts() func(FontRequest) []byte {
-	dirs := systemFontDirs()
+	return fontsIn(systemFontDirs())
+}
+
+// fontsIn is SystemFonts over the font files under dirs.
+//
+// A choice is remembered by the whole request, not by the name alone:
+// the choice is made from the name and from what the document says of
+// the face, and two documents that name "TimesNewRoman" and say
+// different things of it (one "serif", one not) are two requests.
+// Remembered by name, the second was given the font chosen for the
+// first, and a page was drawn one way or another by what the process
+// had drawn before it.
+func fontsIn(dirs []string) func(FontRequest) []byte {
 	cache := map[FontRequest][]byte{}
 	fileCache := map[string][]byte{}
 	var index []string

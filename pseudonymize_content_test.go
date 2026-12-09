@@ -11,8 +11,11 @@ import (
 )
 
 // A tagged document repeats the page's words inside marked-content
-// dictionaries (/ActualText). Those are content-stream operands, not
-// page text and not objects, and must be rewritten with the rest.
+// dictionaries (/ActualText, /Alt). Those are content-stream operands,
+// not page text and not objects, and must be rewritten with the rest.
+// The replacement text of a span is the text of that span: what stands
+// under it is replaced with it, and the copy keeps no replacement text
+// of a span that was written again (actualtext.go).
 func TestPseudonymize_MarkedContentActualText(t *testing.T) {
 	const name = "Marialuisa Vanetti"
 	doc := New()
@@ -45,12 +48,20 @@ func TestPseudonymize_MarkedContentActualText(t *testing.T) {
 		if bytes.Contains(body, []byte(name)) {
 			t.Fatalf("original survives in a stream:\n%s", body)
 		}
-		if bytes.Contains(body, []byte("ActualText")) {
+		if bytes.Contains(body, []byte("BDC")) {
 			seenActual = true
+			if bytes.Contains(body, []byte("ActualText")) {
+				t.Fatalf("a span written again kept its replacement text:\n%s", body)
+			}
 			token := []byte("[PERSON_1]")
 			asHex := []byte(strings.ToUpper(hex.EncodeToString(token)))
 			if !bytes.Contains(body, token) && !bytes.Contains(body, asHex) {
 				t.Fatalf("marked content not rewritten:\n%s", body)
+			}
+			// The alternate description is still there, with the token.
+			alt := []byte(strings.ToUpper(hex.EncodeToString([]byte("Foto di [PERSON_1]"))))
+			if !bytes.Contains(body, []byte("/Alt")) || (!bytes.Contains(body, alt) && !bytes.Contains(body, []byte("Foto di [PERSON_1]"))) {
+				t.Fatalf("the alternate description was not rewritten:\n%s", body)
 			}
 		}
 	}

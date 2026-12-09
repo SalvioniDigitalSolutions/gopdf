@@ -6,6 +6,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // FitMode controls how a text replacement of a different width is fitted
@@ -51,10 +53,13 @@ type TextRun struct {
 	// Width is the run's advance width in points.
 	Width float64
 
-	target      *editTarget
-	start, end  int // byte span of the whole operation in the content stream
-	font        *fontInfo
-	tm          matrix  // text matrix at the start of the run
+	target     *editTarget
+	start, end int // byte span of the whole operation in the content stream
+	font       *fontInfo
+	tm         matrix // text matrix at the start of the run
+	// lm is the text line matrix in force when the run was drawn: what
+	// the moves that follow it in the stream (Td, T*) start from.
+	lm          matrix
 	advance     float64 // original advance in 1/1000 em
 	charSpacing float64
 	wordSpacing float64
@@ -88,11 +93,52 @@ type TextRun struct {
 	// left as the document encoded it; anything matching against a run
 	// reads it through these.
 	spaceAt []int
+	// tightAt holds the byte offsets in Text where the operation moved
+	// the pen less than a reader of this package takes for a word break
+	// but more than a kern: a word space by another reader's rule
+	// (redact_match.go, tightGaps). A journal set "40 µM flavodoxin" with
+	// a sixth of an em between the words, two thirds of its font's space:
+	// pdftotext read three words, this package one, and the marked
+	// "flavodoxin" inside it was neither removed nor found by the check.
+	tightAt []int
+	// codeAt and codeW place each code of codes along the baseline: where
+	// the pen stood when it was drawn and how far it moved the pen, in
+	// thousandths of an em with spacing applied, the moves of a show-text
+	// array between its strings counted in. emPts turns them into points.
+	// A row of table headers drawn as one array, "First Fourth First" with
+	// a column's width between the words, is one run; only these say
+	// which column each word stands in. nil when the codes could not be
+	// told apart.
+	codeAt, codeW []float64
+	emPts         float64
 	// renderMode is the Tr in force, and baseFont the font's /BaseFont
 	// with its subset prefix, which is what identifies the face rather
 	// than the resource name the page happens to give it.
 	renderMode int
 	baseFont   string
+	// clip is the box the page cuts its drawing to where the run is
+	// drawn (clipBox), nil where it cuts to nothing narrower than the
+	// page; upright says its baseline runs from left to right across
+	// the page, which is what the box is measured against.
+	clip    *clipBox
+	upright bool
+	// paint is the record of what the page paints (paintLog), and
+	// painted how much of it had been painted when the run was drawn.
+	paint   *paintLog
+	painted int
+
+	// span is the marked-content sequence with replacement text the run
+	// stands in, nil for any other run; glyphs is what the run read as
+	// before that text was put over it (actualtext.go), and glyphOf, on
+	// the copy of a run made to match that reading, the run it is of.
+	// pieceCodes gives, for each of pieces, the codes it drew.
+	span       *actualSpan
+	glyphs     *glyphReading
+	glyphOf    *TextRun
+	pieceCodes [][2]int
+	// unreadAt holds the places, among the run's codes, of those that
+	// read as nothing and draw something (unread.go).
+	unreadAt []int
 
 	// style carries a pending restyle, applied when the run is written.
 	style *TextStyle
@@ -110,6 +156,9 @@ type editTarget struct {
 	// tiled marks the cell of a tiling pattern: what it draws stands
 	// wherever the pattern is painted, not at one place on the page.
 	tiled bool
+	// spans are the marked-content sequences with replacement text that
+	// hold a show-text operation (actualtext.go).
+	spans []*actualSpan
 }
 
 type splice struct {
@@ -320,6 +369,18 @@ type runScanner struct {
 	// pattern paints its cell as often as the filled area takes, and
 	// says what it says once.
 	patterns map[*rawStream]bool
+	// outer is the clip in force where the form being read is drawn:
+	// what it draws is cut to it as well.
+	outer *clipBox
+	// paint records the areas the page fills, in the order it fills
+	// them (clip.go).
+	paint *paintLog
+	// unread counts the glyphs drawn visibly that read as nothing and
+	// stand in no span with replacement text, and unreadAt holds where
+	// they are drawn (unread.go).
+	unread        int
+	unreadAt      [][4]float64
+	unreadInWords int
 }
 
 // contentToken is a lexed content-stream token with its byte span.
@@ -448,6 +509,15 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 	tm, tlm := identityMatrix, identityMatrix
 	st := textState{horizScale: 1}
 	var stStack []textState
+	// The clip in force, and the path under construction that may
+	// become one (clip.go).
+	clip := sc.outer
+	var clipStack []*clipBox
+	var path pathBox
+	clipPending := false
+	if sc.paint == nil {
+		sc.paint = &paintLog{}
+	}
 
 	tokens, cut := tokenizeContentLimited(target.content)
 	if cut {
@@ -455,6 +525,38 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 	}
 	var operands []contentToken
 	opStart := 0
+
+	// The marked-content sequences open at this point of the stream: for
+	// each, the span it opened or nil. Of nested spans the outermost is
+	// the one read: its text stands for everything inside.
+	var marked []*actualSpan
+	var active *actualSpan
+	spanFrom := 0
+	closeSpan := func() {
+		span := active
+		active = nil
+		span.apply()
+		// What reads as nothing in a span whose text is read is spoken
+		// for by that text.
+		if !span.applied {
+			for _, run := range span.runs {
+				sc.unread += len(run.unreadAt)
+				sc.unreadAt = append(sc.unreadAt, run.unreadBoxes()...)
+				sc.unreadInWords += run.unreadInWords()
+			}
+		}
+		// The page's runs are those that read as something.
+		kept := sc.runs[:spanFrom]
+		for _, run := range sc.runs[spanFrom:] {
+			if run.Text != "" {
+				kept = append(kept, run)
+			}
+		}
+		sc.runs = kept
+		if len(span.runs) > 0 {
+			target.spans = append(target.spans, span)
+		}
+	}
 
 	translateLine := func(tx, ty float64) {
 		tlm = matrix{tlm[0], tlm[1], tlm[2], tlm[3],
@@ -478,6 +580,8 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		var advanceEm float64
 		var encoded []byte
 		var codeText []int
+		var codeAt, codeW []float64
+		placed := true
 		// A show-text operation can carry gaps of its own. An operation
 		// that draws "9.2.1" and then moves the pen before "Messaggio"
 		// reads on the page as two words, and the extractor puts a space
@@ -485,28 +589,91 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		// everything reading a run reads the same words the page shows;
 		// without it a search for "Messaggio" finds nothing, because in
 		// the run's own text it follows a digit.
-		var spaceAt []int
+		var spaceAt, tightAt []int
 		var drawn []textPiece
+		var pieceCodes [][2]int
+		var unreadAt []int
 		pendingGap := 0.0
 		for pi, piece := range pieces {
 			switch v := piece.(type) {
 			case String:
 				part, spans := fi.decoder.decodeSpans(v)
+				// Each code's place, as stringWidth below measures the
+				// whole string (that sum is left as it is: it moves the
+				// text matrix).
+				if cs := fi.codes(v); placed && len(cs) == len(spans) {
+					pen := advanceEm
+					for _, c := range cs {
+						w := 0.0
+						if st.fontSize != 0 {
+							w = fi.codeWidth(c) + st.charSpacing*1000/st.fontSize
+							if !fi.cid && c == 32 {
+								w += st.wordSpacing * 1000 / st.fontSize
+							}
+						}
+						codeAt = append(codeAt, pen)
+						codeW = append(codeW, w)
+						pen += w
+					}
+				} else {
+					placed = false
+				}
 				at := text.Len()
 				if pendingGap > 0 && text.Len() > 0 && part != "" {
 					gap := pendingGap / 1000 * st.fontSize * st.horizScale
 					space := fi.decoder.spaceWidth(st.fontSize, st.horizScale)
 					if needsSpace(text.String(), part, gap, space) {
 						spaceAt = append(spaceAt, text.Len())
+					} else if tightWordGap(text.String(), part, gap, space, st.fontSize*st.horizScale) {
+						tightAt = append(tightAt, text.Len())
 					}
 				}
 				pendingGap = 0
 				text.WriteString(part)
+				// Word spacing moves the pen after every single-byte code
+				// 32, whatever glyph the font draws there. A subset font
+				// numbered from 32 draws a letter at it — "M" in a
+				// journal's "40 µM flavodoxin" — and the word space the
+				// page shows after it is that move, in no kern a reader
+				// of the array sees.
+				if fi.decoder != nil && !fi.decoder.cid && st.wordSpacing > 0 {
+					off := at
+					for k := 0; k < len(v) && k < len(spans); k++ {
+						off += spans[k]
+						if v[k] != 32 || spans[k] == 0 || off >= text.Len() {
+							continue
+						}
+						if r, _ := utf8.DecodeLastRuneInString(text.String()[:off]); unicode.IsSpace(r) {
+							continue
+						}
+						gap := st.wordSpacing * st.horizScale
+						space := fi.decoder.spaceWidth(st.fontSize, st.horizScale)
+						rest := text.String()[off:]
+						switch {
+						case needsSpace(text.String()[:off], rest, gap, space):
+							spaceAt = append(spaceAt, off)
+						case tightWordGap(text.String()[:off], rest, gap, space, st.fontSize*st.horizScale):
+							tightAt = append(tightAt, off)
+						}
+					}
+				}
 				if pi < len(pieceSpans) {
 					drawn = append(drawn, textPiece{
 						start: pieceSpans[pi][0], end: pieceSpans[pi][1],
 						from: at, to: text.Len(),
 					})
+					pieceCodes = append(pieceCodes, [2]int{len(codeText), len(codeText) + len(spans)})
+				}
+				// Mode 3 draws nothing, and mode 7 only cuts.
+				if st.renderMode != 3 && st.renderMode != 7 {
+					for _, n := range spans {
+						if n == 0 {
+							for _, k := range fi.unreadCodes(v, spans) {
+								unreadAt = append(unreadAt, len(codeText)+k)
+							}
+							break
+						}
+					}
 				}
 				codeText = append(codeText, spans...)
 				encoded = append(encoded, v...)
@@ -540,6 +707,7 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			X:           x,
 			Y:           y,
 			tm:          tm,
+			lm:          tlm,
 			FontSize:    st.fontSize * scale,
 			FontName:    string(st.fontName),
 			Width:       widthText * math.Hypot(full[0], full[1]),
@@ -547,6 +715,7 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			codeStep:    codeStepFor(fi),
 			codeText:    codeText,
 			spaceAt:     spaceAt,
+			tightAt:     tightAt,
 			renderMode:  st.renderMode,
 			baseFont:    fi.baseFont,
 			target:      target,
@@ -559,9 +728,34 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			horizScale:  st.horizScale,
 			fontSizeRaw: st.fontSize,
 			fillOp:      st.fillOp,
+			clip:        clip,
+			upright:     full[0] > 0 && math.Abs(full[1]) <= 1e-6*math.Abs(full[0]),
+			paint:       sc.paint,
+			painted:     len(sc.paint.fills),
 		}
-		if run.Text != "" {
+		if placed {
+			run.codeAt, run.codeW = codeAt, codeW
+			run.emPts = st.fontSize * st.horizScale / 1000 * math.Hypot(full[0], full[1])
+		}
+		run.unreadAt = unreadAt
+		run.pieceCodes = pieceCodes
+		noteUnread := func() {
+			sc.unread += len(run.unreadAt)
+			sc.unreadAt = append(sc.unreadAt, run.unreadBoxes()...)
+			sc.unreadInWords += run.unreadInWords()
+		}
+		switch {
+		case active != nil:
+			// A run in a span is kept until the span closes, whatever it
+			// reads as: the span's text is put over all of them.
+			run.span = active
+			active.runs = append(active.runs, run)
 			sc.runs = append(sc.runs, run)
+		case run.Text != "":
+			sc.runs = append(sc.runs, run)
+			noteUnread()
+		default:
+			noteUnread()
 		}
 		tm = matrix{1, 0, 0, 1, widthText, 0}.mul(tm)
 	}
@@ -581,16 +775,74 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			opStart = tok.start
 		}
 		switch string(op) {
+		case "BMC":
+			marked = append(marked, nil)
+		case "BDC":
+			var opened *actualSpan
+			if active == nil && len(operands) >= 2 {
+				if text, props, ok := actualTextOf(r, resources, operands[1].val); ok {
+					opened = &actualSpan{text: text, props: props,
+						propStart: operands[1].start, propEnd: operands[1].end}
+					active, spanFrom = opened, len(sc.runs)
+				}
+			}
+			marked = append(marked, opened)
+		case "EMC":
+			if n := len(marked); n > 0 {
+				if marked[n-1] != nil && marked[n-1] == active {
+					closeSpan()
+				}
+				marked = marked[:n-1]
+			}
 		case "q":
 			if len(ctmStack) < 64 {
 				ctmStack = append(ctmStack, ctm)
 				stStack = append(stStack, st)
+				clipStack = append(clipStack, clip)
 			}
 		case "Q":
 			if n := len(ctmStack); n > 0 {
-				ctm, st = ctmStack[n-1], stStack[n-1]
-				ctmStack, stStack = ctmStack[:n-1], stStack[:n-1]
+				ctm, st, clip = ctmStack[n-1], stStack[n-1], clipStack[n-1]
+				ctmStack, stStack, clipStack = ctmStack[:n-1], stStack[:n-1], clipStack[:n-1]
 			}
+		case "m", "l":
+			path.add(ctm, num(0), num(1))
+		case "c":
+			path.add(ctm, num(0), num(1))
+			path.add(ctm, num(2), num(3))
+			path.add(ctm, num(4), num(5))
+		case "v", "y":
+			path.add(ctm, num(0), num(1))
+			path.add(ctm, num(2), num(3))
+		case "re":
+			x, y, w, h := num(0), num(1), num(2), num(3)
+			path.add(ctm, x, y)
+			path.add(ctm, x+w, y)
+			path.add(ctm, x+w, y+h)
+			path.add(ctm, x, y+h)
+		case "W", "W*":
+			clipPending = true
+		case "n", "f", "F", "f*", "S", "s", "B", "B*", "b", "b*":
+			// A path that is filled covers what was drawn under it.
+			if c := string(op)[0]; c == 'f' || c == 'F' || c == 'B' || c == 'b' {
+				sc.paint.fill(path.onPage(sc.mediaBox), clip)
+			}
+			// The operator that ends a path makes the clip asked for
+			// while it was built.
+			if clipPending {
+				clip = path.clipWithin(clip, sc.mediaBox)
+			}
+			path, clipPending = pathBox{}, false
+		case "sh":
+			// A shading fills what the clip leaves of the page.
+			sc.paint.fill(clip, nil)
+		case "EI":
+			// An inline image covers the unit square it is drawn in.
+			var unit pathBox
+			for _, c := range [][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}} {
+				unit.add(ctm, c[0], c[1])
+			}
+			sc.paint.fill(unit.onPage(sc.mediaBox), clip)
 		case "cm":
 			if len(operands) >= 6 {
 				var m matrix
@@ -602,7 +854,18 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		case "Do":
 			if len(operands) >= 1 {
 				if n, ok := operands[0].val.(Name); ok {
+					// A picture covers the unit square it is drawn in.
+					if sc.isImage(n, resources) {
+						var unit pathBox
+						for _, c := range [][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}} {
+							unit.add(ctm, c[0], c[1])
+						}
+						sc.paint.fill(unit.onPage(sc.mediaBox), clip)
+					}
+					was := sc.outer
+					sc.outer = clip
 					sc.scanForm(n, resources, ctm, depth)
+					sc.outer = was
 				}
 			}
 		case "BT":
@@ -708,6 +971,10 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		}
 		operands = operands[:0]
 	}
+	// A span the stream never closes ends with the stream.
+	if active != nil {
+		closeSpan()
+	}
 }
 
 // operandSpans is the span list for an operator that shows one string.
@@ -733,6 +1000,20 @@ func arrayElementSpans(data []byte, tok contentToken) [][2]int {
 		out = append(out, [2]int{body + t.start, body + t.end})
 	}
 	return out
+}
+
+// isImage reports whether a name the page draws with Do is a picture.
+func (sc *runScanner) isImage(name Name, resources any) bool {
+	res, ok := sc.r.resolve(resources).(Dict)
+	if !ok {
+		return false
+	}
+	xobjects, ok := sc.r.resolve(res["XObject"]).(Dict)
+	if !ok {
+		return false
+	}
+	stm, ok := sc.r.resolve(xobjects[name]).(*rawStream)
+	return ok && sc.r.resolve(stm.dict["Subtype"]) == Name("Image")
 }
 
 // scanForm descends into a form XObject, making its copied content stream
@@ -875,7 +1156,12 @@ func (sc *runScanner) scanPattern(name Name, resources any, base matrix, depth i
 	}
 	target := &editTarget{content: content, resources: patRes, stream: writable, tiled: true}
 	sc.targets = append(sc.targets, target)
+	// A cell is painted wherever its pattern fills: no one clip of the
+	// page is its own.
+	was := sc.outer
+	sc.outer = nil
 	sc.scan(target, patRes, inner, depth+1)
+	sc.outer = was
 }
 
 // copiedStream returns a document's copy of a source stream, creating it
@@ -1012,12 +1298,14 @@ func (run *TextRun) applySplice(codes []byte, mode FitMode) {
 func (e *EditablePage) flush() error {
 	for _, t := range e.targets {
 		if len(t.splices) > 0 {
-			content, err := applySplices(t.content, t.splices)
+			content, err := applySplices(t.content, t.settledSplices())
 			if err != nil {
 				return err
 			}
 			t.content = content
 			t.splices = nil
+			// The spans stood where the content was; it is another now.
+			t.spans = nil
 			if t.stream != nil {
 				// Rewrite the copied XObject with the edited content.
 				data, err := flateCompress(content)
