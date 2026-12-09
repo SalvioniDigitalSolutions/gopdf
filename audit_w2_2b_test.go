@@ -36,6 +36,28 @@ func checkLinearizedWithQPDF(t *testing.T, pdf []byte, password string) {
 	}
 }
 
+// qpdfVersionAtLeast reports whether an installed qpdf binary is at least
+// major.minor.patch.
+func qpdfVersionAtLeast(major, minor, patch int) bool {
+	out, err := exec.Command("qpdf", "--version").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		var maj, min, pat int
+		if n, _ := fmt.Sscanf(strings.TrimSpace(line), "qpdf version %d.%d.%d", &maj, &min, &pat); n == 3 {
+			if maj != major {
+				return maj > major
+			}
+			if min != minor {
+				return min > minor
+			}
+			return pat >= patch
+		}
+	}
+	return false
+}
+
 // buildClassicPDF constructs a minimal valid classic-xref PDF from raw object
 // bodies (map of objNum -> "gen|body", where prefix "G|" overrides gen 0) and
 // trailer entries.
@@ -725,7 +747,22 @@ func TestW2_2B_LinearizeThreadsOutlinesIndirectLengthAndHintTable(t *testing.T) 
 				t.Errorf("Outline Hint Table length = %d (fileLen=%d) — wraparound/invalid!", outLen, len(linShared.Bytes()))
 			}
 		}
-		checkLinearizedWithQPDF(t, linShared.Bytes(), "")
+		// qpdf < 12.4.2 had an upstream linearization-checker bug that misclassified
+		// objects shared between Page 0 and /Outlines out of Part 6 into Part 9
+		// (fixed in qpdf 12.4.2, whose own --linearize matches gopdf's Part 6 count).
+		if qpdfVersionAtLeast(12, 4, 2) {
+			checkLinearizedWithQPDF(t, linShared.Bytes(), "")
+		} else if _, err := exec.LookPath("qpdf"); err == nil {
+			dir := t.TempDir()
+			inPath := filepath.Join(dir, "lin.pdf")
+			outPath := filepath.Join(dir, "recheck.pdf")
+			if err := os.WriteFile(inPath, linShared.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := exec.Command("qpdf", inPath, outPath).CombinedOutput(); err != nil {
+				t.Errorf("qpdf parse check failed: %v\n%s", err, out)
+			}
+		}
 
 		// Case B: crafted /Outlines pointing to /Pages must not corrupt /Pages or /E.
 		pdfCraft := buildClassicPDF(t, map[int]string{
