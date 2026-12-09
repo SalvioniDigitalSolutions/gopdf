@@ -2890,13 +2890,29 @@ func emitDigitalEmbeddedImageOverlay(doc *Document, p *Page, words []OCRLayoutWo
 		if len(runs) == 0 {
 			continue
 		}
+		// The engine's point-size hint is untrusted (NaN/Inf would write
+		// "NaN Tf"/"+Inf Tf" operands) and is measured in the OCR crop's own
+		// pixel space, not in page points, so fall back to the box height
+		// when it is unusable or cannot fit the box, and stretch the
+		// invisible run to the word box like emitConvertedLineFull.
 		sz := w.PointSize
-		if sz <= 0 {
+		if !(sz > 0) || sz > 2*float64(w.H) {
 			sz = math.Max(6, float64(w.H)*0.82)
+		}
+		naturalW := 0.0
+		for _, r := range runs {
+			naturalW += r.font.TextWidth(r.text, sz)
+		}
+		tz := 100.0
+		if naturalW > 1 && w.W > 1 {
+			tz = math.Max(50.0, math.Min(200.0, float64(w.W)/naturalW*100.0))
 		}
 		pdfY := p.flip(float64(w.Y) + float64(w.H)*0.82)
 		var b strings.Builder
 		b.WriteString("q BT 3 Tr ")
+		if math.Abs(tz-100.0) > 0.5 {
+			fmt.Fprintf(&b, "%s Tz ", fl(tz))
+		}
 		fmt.Fprintf(&b, "1 0 0 1 %s %s Tm", fl(float64(w.X)), fl(pdfY))
 		var lastFont *Font
 		for _, r := range runs {
@@ -3946,6 +3962,13 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 // encodeCleanTj encodes text as a single clean Tj operation (hex GIDs for
 // embedded TTF with glyph usage recorded, or WinAnsi literal for Standard 14)
 // so desktop PDF editors and gopdf.Flows() see uninterrupted editable strings.
+//
+// A ToUnicode CMap maps each glyph to exactly one character, so a rune with
+// no glyph in any local font (.notdef, GID 0) or whose glyph already stands
+// for a different rune cannot be recovered from the glyph alone: every
+// missing rune would copy out as whichever missing rune came first. Such
+// runes are wrapped in a /Span with /ActualText carrying the recognized
+// character instead of claiming the shared glyph's ToUnicode entry.
 func encodeCleanTj(doc *Document, f *Font, s string) string {
 	if f.ttf == nil {
 		return "(" + string(escapeString(winAnsiEncode(s))) + ") Tj"
@@ -3954,15 +3977,36 @@ func encodeCleanTj(doc *Document, f *Font, s string) string {
 	usage := doc.glyphUsage(idx)
 	var b strings.Builder
 	b.Grow(len(s)*4 + 6)
-	b.WriteByte('<')
+	open := false
 	for _, r := range s {
 		gid := f.ttf.cmap[r]
-		fmt.Fprintf(&b, "%04X", gid)
-		if _, ok := usage[gid]; !ok {
+		if prev, ok := usage[gid]; gid != 0 && (!ok || prev == r) {
 			usage[gid] = r
+			if !open {
+				if b.Len() > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteByte('<')
+				open = true
+			}
+			fmt.Fprintf(&b, "%04X", gid)
+			continue
 		}
+		if open {
+			b.WriteString("> Tj")
+			open = false
+		}
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		fmt.Fprintf(&b, "/Span << /ActualText %s >> BDC <%04X> Tj EMC", pdfTextString(string(r)), gid)
 	}
-	b.WriteString("> Tj")
+	if open {
+		b.WriteString("> Tj")
+	}
+	if b.Len() == 0 {
+		return "<> Tj"
+	}
 	return b.String()
 }
 

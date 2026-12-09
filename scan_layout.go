@@ -373,21 +373,25 @@ func groupWordsIntoLines(words []analyzedWord, sl *structuralLines, scaleX, scal
 		return nil
 	}
 
-	// Check if OCR provided valid layout IDs (Block/Paragraph/Line).
-	hasLayoutIDs := false
+	// Check if OCR provided valid layout IDs (Block/Paragraph/Line). Words
+	// without IDs (a plain OCREngine's main pass mixed with ID-carrying words
+	// recovered by a secondary pass) are grouped geometrically below instead
+	// of all collapsing into one {0,0,0} "line".
+	var idWords, plainWords []analyzedWord
 	for _, w := range words {
 		if w.raw.Block > 0 || w.raw.Paragraph > 0 || w.raw.Line > 0 {
-			hasLayoutIDs = true
-			break
+			idWords = append(idWords, w)
+		} else {
+			plainWords = append(plainWords, w)
 		}
 	}
 
 	var rawGroups [][]analyzedWord
-	if hasLayoutIDs {
+	if len(idWords) > 0 {
 		type key struct{ b, p, l int }
 		order := make([]key, 0)
 		byKey := make(map[key][]analyzedWord)
-		for _, w := range words {
+		for _, w := range idWords {
 			k := key{w.raw.Block, w.raw.Paragraph, w.raw.Line}
 			if _, ok := byKey[k]; !ok {
 				order = append(order, k)
@@ -399,17 +403,18 @@ func groupWordsIntoLines(words []analyzedWord, sl *structuralLines, scaleX, scal
 			sort.SliceStable(g, func(i, j int) bool { return g[i].inkX0 < g[j].inkX0 })
 			rawGroups = append(rawGroups, g)
 		}
-	} else {
+	}
+	if len(plainWords) > 0 {
 		// Fallback for plain OCREngine without layout hierarchy: union-find by
 		// vertical overlap (same approach as ocrLines, using tight ink bounds).
-		ocrList := make([]OCRWord, len(words))
-		for i, w := range words {
+		ocrList := make([]OCRWord, len(plainWords))
+		for i, w := range plainWords {
 			ocrList[i] = w.raw.OCRWord
 		}
 		for _, idxs := range ocrLines(ocrList) {
 			g := make([]analyzedWord, len(idxs))
 			for k, idx := range idxs {
-				g[k] = words[idx]
+				g[k] = plainWords[idx]
 			}
 			sort.SliceStable(g, func(i, j int) bool { return g[i].inkX0 < g[j].inkX0 })
 			rawGroups = append(rawGroups, g)
