@@ -1724,11 +1724,19 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	// The cross-reference stream indexes every object: those in the file
 	// body by offset, those in the object stream by their index in it.
 	xrefOffset := ow.n
+	// Field 3 of a packed entry is the object's index in the stream, which
+	// outgrows two bytes once more than 65536 objects are packed.
+	w3 := 2
+	for n := len(packedNums) - 1; n > 0xFFFF; n >>= 8 {
+		w3++
+	}
 	var table bytes.Buffer
 	put := func(typ byte, f2, f3 int) {
 		table.Write([]byte{typ,
-			byte(f2 >> 24), byte(f2 >> 16), byte(f2 >> 8), byte(f2),
-			byte(f3 >> 8), byte(f3)})
+			byte(f2 >> 24), byte(f2 >> 16), byte(f2 >> 8), byte(f2)})
+		for i := w3 - 1; i >= 0; i-- {
+			table.WriteByte(byte(f3 >> (8 * i)))
+		}
 	}
 	put(0, 0, 0xFFFF) // the free head of the chain
 	for num := 1; num <= totalObjs; num++ {
@@ -1749,8 +1757,8 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 		filter = "/Filter /FlateDecode "
 	}
 	ow.obj = xrefStmNum
-	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root %d 0 R /Info %d 0 R",
-		xrefStmNum, totalObjs+1, catalogNum, infoNum)
+	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 %d] /Root %d 0 R /Info %d 0 R",
+		xrefStmNum, totalObjs+1, w3, catalogNum, infoNum)
 	if encryptNum != 0 {
 		ow.printf(" /Encrypt %d 0 R", encryptNum)
 		if withMAC {

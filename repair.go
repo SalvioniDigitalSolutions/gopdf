@@ -279,14 +279,18 @@ func (r *Reader) objectIsType(num int, want Name) bool {
 // dictionary. It prefers what a trailer says, and falls back to looking
 // for the catalog among the objects the scan found.
 func (r *Reader) recoverTrailer() {
-	// Later trailers describe the newer state, so search backwards.
+	// Later trailers describe the newer state, so search backwards. A
+	// trailer's dictionary ends before the next "trailer" keyword, so each
+	// is parsed only up to there: parsing on to the end of the file from
+	// every occurrence was quadratic in a file of "trailer(" repeated.
 	for pos := len(r.data); pos > 0; {
 		i := bytes.LastIndex(r.data[:pos], []byte("trailer"))
 		if i < 0 {
 			break
 		}
+		end := pos
 		pos = i
-		p := &parser{data: r.data, pos: i + len("trailer"), r: r}
+		p := &parser{data: r.data[:end], pos: i + len("trailer"), r: r}
 		d, err := p.next()
 		if t, ok := d.(Dict); ok && err == nil {
 			r.mergeTrailer(t)
