@@ -43,14 +43,15 @@ func decodeBMP(data []byte) (*image.NRGBA, float64, error) {
 		return nil, 0, errors.New("bmp: invalid signature (expected BM)")
 	}
 
-	pixelOff := int(binary.LittleEndian.Uint32(data[10:14]))
-	dibSize := int(binary.LittleEndian.Uint32(data[14:18]))
-	if dibSize < 40 {
-		return nil, 0, fmt.Errorf("bmp: unsupported DIB header size %d (expected >= 40)", dibSize)
+	pixelOffU := binary.LittleEndian.Uint32(data[10:14])
+	dibSizeU := binary.LittleEndian.Uint32(data[14:18])
+	if dibSizeU < 40 {
+		return nil, 0, fmt.Errorf("bmp: unsupported DIB header size %d (expected >= 40)", dibSizeU)
 	}
-	if 14+dibSize > len(data) {
+	if uint64(14)+uint64(dibSizeU) > uint64(len(data)) {
 		return nil, 0, errors.New("bmp: truncated DIB header")
 	}
+	dibSize := int(dibSizeU)
 
 	rawW := int32(binary.LittleEndian.Uint32(data[18:22]))
 	rawH := int32(binary.LittleEndian.Uint32(data[22:26]))
@@ -93,9 +94,10 @@ func decodeBMP(data []byte) (*image.NRGBA, float64, error) {
 		return nil, 0, fmt.Errorf("bmp: unsupported compression method %d", compression)
 	}
 
-	if pixelOff < 14+dibSize || pixelOff > len(data) {
-		return nil, 0, fmt.Errorf("bmp: invalid pixel data offset %d", pixelOff)
+	if uint64(pixelOffU) < uint64(14)+uint64(dibSizeU) || uint64(pixelOffU) > uint64(len(data)) {
+		return nil, 0, fmt.Errorf("bmp: invalid pixel data offset %d", pixelOffU)
 	}
+	pixelOff := int(pixelOffU)
 
 	// Extract DPI from pixels-per-meter metadata (1 inch = 0.0254 m).
 	var dpi float64
@@ -142,13 +144,15 @@ func decodeBMP(data []byte) (*image.NRGBA, float64, error) {
 	var palette []color.NRGBA
 	if bpp <= 8 {
 		palStart := 14 + dibSize
-		numColors := int(clrUsed)
-		if numColors == 0 {
-			numColors = 1 << uint(bpp)
-		}
 		maxAvail := (pixelOff - palStart) / 4
-		if numColors > maxAvail {
-			numColors = maxAvail
+		numColors := maxAvail
+		if clrUsed == 0 {
+			defColors := 1 << uint(bpp)
+			if defColors < numColors {
+				numColors = defColors
+			}
+		} else if uint64(clrUsed) < uint64(numColors) {
+			numColors = int(clrUsed)
 		}
 		if numColors > 0 {
 			palette = make([]color.NRGBA, numColors)
@@ -167,12 +171,13 @@ func decodeBMP(data []byte) (*image.NRGBA, float64, error) {
 	}
 
 	// Each BMP scanline is padded to a 4-byte boundary.
-	minRowBytes := (width*bpp + 7) / 8
-	rowBytes := ((width*bpp + 31) / 32) * 4
-	needed := pixelOff + (height-1)*rowBytes + minRowBytes
-	if needed > len(data) {
+	minRowBytesU := (uint64(width)*uint64(bpp) + 7) / 8
+	rowBytesU := ((uint64(width)*uint64(bpp) + 31) / 32) * 4
+	neededU := uint64(pixelOff) + uint64(height-1)*rowBytesU + minRowBytesU
+	if neededU > uint64(len(data)) {
 		return nil, 0, errors.New("bmp: truncated pixel data")
 	}
+	rowBytes := int(rowBytesU)
 
 	img := image.NewNRGBA(image.Rect(0, 0, width, height))
 	anyNonZeroAlpha := false
@@ -305,17 +310,127 @@ func extractBitfieldChannel(v, mask uint32) uint8 {
 // Pure-Go GIF Decoder (Single & Multi-Frame Disposal Compositing)
 // ============================================================================
 
+const maxGIFFrames = 256
+
+// prescanGIFBounds inspects the GIF logical screen and frame descriptors before
+// gif.DecodeAll allocates frame buffers, rejecting frame-count and aggregate
+// pixel bombs upfront.
+func prescanGIFBounds(data []byte, canvasW, canvasH uint64) error {
+	if len(data) < 13 {
+		return errors.New("gif decode: truncated header")
+	}
+	pos := 13
+	packed := data[10]
+	if packed&0x80 != 0 {
+		gctBytes := 3 << uint((packed&7)+1)
+		if gctBytes > len(data)-pos {
+			return errors.New("gif decode: truncated global color table")
+		}
+		pos += gctBytes
+	}
+	skipSubBlocks := func() bool {
+		for pos < len(data) {
+			sz := int(data[pos])
+			pos++
+			if sz == 0 {
+				return true
+			}
+			if sz > len(data)-pos {
+				return false
+			}
+			pos += sz
+		}
+		return false
+	}
+	var frames int
+	var totalCanvasPix, totalFramePix uint64
+	for pos < len(data) {
+		b := data[pos]
+		pos++
+		switch b {
+		case 0x3B: // Trailer
+			return nil
+		case 0x21: // Extension
+			if pos >= len(data) {
+				return nil
+			}
+			pos++ // extension label
+			if !skipSubBlocks() {
+				return nil
+			}
+		case 0x2C: // Image Descriptor
+			if 9 > len(data)-pos {
+				return nil
+			}
+			left := uint64(binary.LittleEndian.Uint16(data[pos : pos+2]))
+			top := uint64(binary.LittleEndian.Uint16(data[pos+2 : pos+4]))
+			fw := uint64(binary.LittleEndian.Uint16(data[pos+4 : pos+6]))
+			fh := uint64(binary.LittleEndian.Uint16(data[pos+6 : pos+8]))
+			lpacked := data[pos+8]
+			pos += 9
+			frames++
+			if frames > maxGIFFrames {
+				return fmt.Errorf("gif decode: frame count exceeds safety limit (%d)", maxGIFFrames)
+			}
+			cw, ch := canvasW, canvasH
+			if cw == 0 || ch == 0 {
+				cw, ch = left+fw, top+fh
+			}
+			framePix := fw * fh
+			canvasPix := cw * ch
+			if framePix > maxExtraRasterPixels || canvasPix > maxExtraRasterPixels ||
+				totalFramePix > maxExtraRasterPixels-framePix ||
+				totalCanvasPix > maxExtraRasterPixels-canvasPix {
+				return fmt.Errorf("gif decode: aggregate pixel count exceeds safety limit")
+			}
+			totalFramePix += framePix
+			totalCanvasPix += canvasPix
+			if lpacked&0x80 != 0 {
+				lctBytes := 3 << uint((lpacked&7)+1)
+				if lctBytes > len(data)-pos {
+					return nil
+				}
+				pos += lctBytes
+			}
+			if pos >= len(data) {
+				return nil
+			}
+			pos++ // LZW minimum code size
+			if !skipSubBlocks() {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 // decodeGIFPages decodes single-frame or multi-frame GIF images via stdlib
 // image/gif.DecodeAll, properly compositing sub-frame rects and GIF89a disposal
 // methods (DisposalNone, DisposalBackground, DisposalPrevious) onto full-canvas
 // *image.NRGBA pages.
 func decodeGIFPages(data []byte) ([]*image.NRGBA, []float64, error) {
+	cfg, err := gif.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, nil, fmt.Errorf("gif decode: %w", err)
+	}
+	if cfg.Width < 0 || cfg.Height < 0 || uint64(cfg.Width)*uint64(cfg.Height) > maxExtraRasterPixels {
+		return nil, nil, fmt.Errorf("gif decode: canvas %dx%d exceeds safety limit", cfg.Width, cfg.Height)
+	}
+	if err := prescanGIFBounds(data, uint64(cfg.Width), uint64(cfg.Height)); err != nil {
+		return nil, nil, err
+	}
+
 	g, err := gif.DecodeAll(bytes.NewReader(data))
 	if err != nil {
 		return nil, nil, fmt.Errorf("gif decode: %w", err)
 	}
 	if len(g.Image) == 0 {
 		return nil, nil, errors.New("gif decode: no frames found")
+	}
+	if len(g.Image) > maxGIFFrames {
+		return nil, nil, fmt.Errorf("gif decode: frame count %d exceeds safety limit (%d)", len(g.Image), maxGIFFrames)
 	}
 
 	w, h := g.Config.Width, g.Config.Height
@@ -326,8 +441,9 @@ func decodeGIFPages(data []byte) ([]*image.NRGBA, []float64, error) {
 	if w <= 0 || h <= 0 {
 		return nil, nil, errors.New("gif decode: invalid canvas dimensions")
 	}
-	if uint64(w)*uint64(h) > maxExtraRasterPixels {
-		return nil, nil, fmt.Errorf("gif decode: canvas %dx%d exceeds safety limit", w, h)
+	canvasPix := uint64(w) * uint64(h)
+	if canvasPix > maxExtraRasterPixels || uint64(len(g.Image)) > maxExtraRasterPixels/canvasPix {
+		return nil, nil, fmt.Errorf("gif decode: %d frames of %dx%d exceed safety limit", len(g.Image), w, h)
 	}
 
 	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -522,10 +638,15 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 		}
 	}
 
-	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	npix := uint64(width) * uint64(height)
+	var img *image.NRGBA
 
 	switch magic {
 	case "P1": // ASCII PBM (0 = white, 1 = black; digits may be packed without spaces)
+		if uint64(len(pr.data)-pr.pos) < npix {
+			return nil, errors.New("pnm: truncated P1 bitmap")
+		}
+		img = image.NewNRGBA(image.Rect(0, 0, width, height))
 		for y := 0; y < height; y++ {
 			for x := 0; x < width; x++ {
 				pr.skipSpaceAndComments()
@@ -550,13 +671,18 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 
 	case "P4": // Binary PBM (MSB-first packed bits, padded per row; 1 = black, 0 = white)
 		rowBytes := (width + 7) / 8
-		needed := rowBytes * height
+		neededU := uint64(rowBytes) * uint64(height)
+		if neededU > uint64(len(pr.data)-pr.pos) {
+			return nil, errors.New("pnm: truncated P4 bitmap")
+		}
+		needed := int(neededU)
 		if err := pr.consumeSingleBinaryDelimiter(needed); err != nil {
 			return nil, err
 		}
 		if len(pr.data)-pr.pos < needed {
 			return nil, errors.New("pnm: truncated P4 bitmap")
 		}
+		img = image.NewNRGBA(image.Rect(0, 0, width, height))
 		for y := 0; y < height; y++ {
 			rowOff := pr.pos + y*rowBytes
 			for x := 0; x < width; x++ {
@@ -571,6 +697,10 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 		}
 
 	case "P2": // ASCII PGM (0 = black, maxVal = white)
+		if uint64(len(pr.data)-pr.pos) < 2*npix-1 {
+			return nil, errors.New("pnm: truncated P2 graymap")
+		}
+		img = image.NewNRGBA(image.Rect(0, 0, width, height))
 		for y := 0; y < height; y++ {
 			for x := 0; x < width; x++ {
 				v, err := pr.nextInt()
@@ -588,13 +718,18 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 		if maxVal >= 256 {
 			bps = 2
 		}
-		needed := width * height * bps
+		neededU := npix * uint64(bps)
+		if neededU > uint64(len(pr.data)-pr.pos) {
+			return nil, errors.New("pnm: truncated P5 graymap")
+		}
+		needed := int(neededU)
 		if err := pr.consumeSingleBinaryDelimiter(needed); err != nil {
 			return nil, err
 		}
 		if len(pr.data)-pr.pos < needed {
 			return nil, errors.New("pnm: truncated P5 graymap")
 		}
+		img = image.NewNRGBA(image.Rect(0, 0, width, height))
 		off := pr.pos
 		for y := 0; y < height; y++ {
 			for x := 0; x < width; x++ {
@@ -613,6 +748,10 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 		}
 
 	case "P3": // ASCII PPM (R G B triples)
+		if uint64(len(pr.data)-pr.pos) < 6*npix-1 {
+			return nil, errors.New("pnm: truncated P3 pixmap")
+		}
+		img = image.NewNRGBA(image.Rect(0, 0, width, height))
 		for y := 0; y < height; y++ {
 			for x := 0; x < width; x++ {
 				rv, err := pr.nextInt()
@@ -640,13 +779,18 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 		if maxVal >= 256 {
 			bps = 2
 		}
-		needed := width * height * 3 * bps
+		neededU := npix * 3 * uint64(bps)
+		if neededU > uint64(len(pr.data)-pr.pos) {
+			return nil, errors.New("pnm: truncated P6 pixmap")
+		}
+		needed := int(neededU)
 		if err := pr.consumeSingleBinaryDelimiter(needed); err != nil {
 			return nil, err
 		}
 		if len(pr.data)-pr.pos < needed {
 			return nil, errors.New("pnm: truncated P6 pixmap")
 		}
+		img = image.NewNRGBA(image.Rect(0, 0, width, height))
 		off := pr.pos
 		for y := 0; y < height; y++ {
 			for x := 0; x < width; x++ {

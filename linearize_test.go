@@ -44,7 +44,8 @@ func assertLinearizedHeaderAndDict(t *testing.T, out []byte, wantPages int) {
 	if idx < 0 {
 		t.Fatalf("/Linearized 1 not found within first 1024 bytes:\n%s", string(prefix))
 	}
-	// Parse object 1 directly to verify exact /L == len(out) and /N == wantPages.
+	// Parse the first indirect object (Annex F Part 2 linearization dict, object M)
+	// directly to verify exact /L == len(out), /N == wantPages, and Page 2 = obj 1.
 	r := NewReaderOrFail(t, out)
 	if r.Repaired() {
 		t.Errorf("linearized PDF required xref repair on read-back")
@@ -52,9 +53,23 @@ func assertLinearizedHeaderAndDict(t *testing.T, out []byte, wantPages int) {
 	if r.NumPages() != wantPages {
 		t.Fatalf("NumPages = %d, want %d", r.NumPages(), wantPages)
 	}
-	linObj, ok := r.Object(Ref{Num: 1}).(Dict)
+	p := &parser{data: prefix, pos: bytes.Index(prefix, []byte("%PDF-"))}
+	for p.pos < len(p.data) && p.data[p.pos] != '\n' && p.data[p.pos] != '\r' {
+		p.pos++
+	}
+	p.skipWS()
+	linObjNum, err := p.expectInt()
+	if err != nil || linObjNum <= 0 {
+		t.Fatalf("could not read linearization object number: %v (%d)", err, linObjNum)
+	}
+	linObj, ok := r.Object(Ref{Num: int(linObjNum)}).(Dict)
 	if !ok {
-		t.Fatalf("object 1 is not a dictionary: %#v", r.Object(Ref{Num: 1}))
+		t.Fatalf("linearization object %d is not a dictionary: %#v", linObjNum, r.Object(Ref{Num: int(linObjNum)}))
+	}
+	if wantPages >= 2 {
+		if p2Num, ok := r.pageObjectNumber(1); !ok || p2Num != 1 {
+			t.Errorf("ISO 32000-1 Annex F requires Page 2 to be object 1, got %d (ok=%v)", p2Num, ok)
+		}
 	}
 	lVal, ok := toInt(linObj["L"])
 	if !ok || lVal != len(out) {

@@ -4,6 +4,7 @@ import (
 	"io"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // Predefined CJK CMaps (ISO 32000-1 §9.7.5, Table 118), custom encoding
@@ -152,7 +153,7 @@ func parseEncodingCMapStream(data []byte, spec *cmapSpec) {
 				if err2 != nil {
 					break
 				}
-				if s, ok := src.(String); ok {
+				if s, ok := src.(String); ok && len(s) > 0 && len(s) <= 4 {
 					if cid, ok := toInt(dst); ok && cid >= 0 && cid <= 65535 {
 						spec.cidMap[beCode(s)] = uint16(cid)
 					}
@@ -178,17 +179,17 @@ func parseEncodingCMapStream(data []byte, spec *cmapSpec) {
 				loS, ok1 := lo.(String)
 				hiS, ok2 := hi.(String)
 				cidStart, ok3 := toInt(dst)
-				if !ok1 || !ok2 || !ok3 {
+				if !ok1 || !ok2 || !ok3 || len(loS) == 0 || len(loS) != len(hiS) || len(loS) > 4 {
 					continue
 				}
-				start, end := beCode(loS), beCode(hiS)
+				start, end := uint64(beCode(loS)), uint64(beCode(hiS))
 				if end < start || end-start > 1<<16 {
 					continue
 				}
 				for c := start; c <= end; c++ {
 					cid := cidStart + int(c-start)
 					if cid >= 0 && cid <= 65535 {
-						spec.cidMap[c] = uint16(cid)
+						spec.cidMap[uint32(c)] = uint16(cid)
 					}
 					if budget--; budget < 0 {
 						return
@@ -256,15 +257,27 @@ func decodePredefinedUTF16(s []byte) (string, []int) {
 	for i := 0; i+1 < len(s); {
 		u1 := uint16(s[i])<<8 | uint16(s[i+1])
 		before := sb.Len()
-		if utf16.IsSurrogate(rune(u1)) && i+3 < len(s) {
+		if u1 >= 0xD800 && u1 <= 0xDBFF && i+3 < len(s) {
 			u2 := uint16(s[i+2])<<8 | uint16(s[i+3])
-			r := utf16.DecodeRune(rune(u1), rune(u2))
-			sb.WriteRune(r)
-			spans = append(spans, sb.Len()-before)
-			i += 4
-			continue
+			if u2 >= 0xDC00 && u2 <= 0xDFFF {
+				r := utf16.DecodeRune(rune(u1), rune(u2))
+				sb.WriteRune(r)
+				// Emit one span entry per 2-byte code unit so edit/redact's
+				// codeStep=2 stays aligned for every following glyph, splitting
+				// the 4-byte UTF-8 rune evenly (2, 2) so neither half appears
+				// as an unmapped 0-byte hole or gets orphaned by codeSlice.
+				n := sb.Len() - before
+				half := n / 2
+				spans = append(spans, half, n-half)
+				i += 4
+				continue
+			}
 		}
-		sb.WriteRune(rune(u1))
+		if u1 >= 0xD800 && u1 <= 0xDFFF {
+			sb.WriteRune(utf8.RuneError)
+		} else {
+			sb.WriteRune(rune(u1))
+		}
 		spans = append(spans, sb.Len()-before)
 		i += 2
 	}

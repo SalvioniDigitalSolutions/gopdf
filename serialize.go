@@ -75,14 +75,29 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
+	// Snapshot d.raw before transient serialization objects (attachments,
+	// page labels, layers, XMP, PDF/A output intents) are appended, so
+	// repeated WriteTo/Save calls remain idempotent.
+	origRawLen := len(d.raw)
+	defer func() {
+		d.raw = d.raw[:origRawLen]
+	}()
+
+	isPDFA4 := d.pdfa == PDFA4 || d.pdfa == PDFA4f || d.pdfa == PDFA4e
+	isPDFA123 := d.pdfa != "" && !isPDFA4
+
 	// Assign every object number up front so objects can reference each
 	// other while being written in a single pass.
-	const catalogNum, pagesNum, infoNum = 1, 2, 3
-	next := 4
+	const catalogNum, pagesNum = 1, 2
+	next := 3
 	alloc := func() int {
 		n := next
 		next++
 		return n
+	}
+	infoNum := 0
+	if !isPDFA4 || !d.CreationDate.IsZero() {
+		infoNum = alloc()
 	}
 
 	docID := d.documentID()
@@ -390,19 +405,37 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	ow.printf("] /Count %d >>\n", len(d.pages))
 	endObj()
 
-	beginObj(infoNum)
-	ow.str("<<")
-	writeInfoEntry(ow, "Title", d.info.Title)
-	writeInfoEntry(ow, "Author", d.info.Author)
-	writeInfoEntry(ow, "Subject", d.info.Subject)
-	writeInfoEntry(ow, "Keywords", d.info.Keywords)
-	writeInfoEntry(ow, "Creator", d.info.Creator)
-	writeInfoEntry(ow, "Producer", d.info.Producer)
-	if !d.CreationDate.IsZero() {
-		ow.printf(" /CreationDate %s", pdfDate(d.CreationDate))
+	if infoNum != 0 {
+		beginObj(infoNum)
+		ow.str("<<")
+		if isPDFA4 {
+			// ISO 19005-4 §6.1.3: a PDF/A-4 /Info dictionary may contain only /ModDate.
+			ow.str(" /ModDate ")
+			ow.pdfString(strings.Trim(pdfDate(d.CreationDate), "()"))
+		} else {
+			writeInfoEntry(ow, "Title", d.info.Title)
+			writeInfoEntry(ow, "Author", d.info.Author)
+			writeInfoEntry(ow, "Subject", d.info.Subject)
+			writeInfoEntry(ow, "Keywords", d.info.Keywords)
+			writeInfoEntry(ow, "Creator", d.info.Creator)
+			producer := d.info.Producer
+			if isPDFA123 && producer == "" {
+				producer = "gopdf"
+			}
+			writeInfoEntry(ow, "Producer", producer)
+			if !d.CreationDate.IsZero() {
+				dateStr := strings.Trim(pdfDate(d.CreationDate), "()")
+				ow.str(" /CreationDate ")
+				ow.pdfString(dateStr)
+				if isPDFA123 {
+					ow.str(" /ModDate ")
+					ow.pdfString(dateStr)
+				}
+			}
+		}
+		ow.str(" >>\n")
+		endObj()
 	}
-	ow.str(" >>\n")
-	endObj()
 
 	if err := rs.write(ow, ctx, beginObj, endObj); err != nil {
 		return ow.n, err
@@ -773,8 +806,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	for num := 1; num <= totalObjs; num++ {
 		ow.printf("%010d 00000 n \n", offsets[num])
 	}
-	ow.printf("trailer\n<< /Size %d /Root %d 0 R /Info %d 0 R",
-		totalObjs+1, catalogNum, infoNum)
+	ow.printf("trailer\n<< /Size %d /Root %d 0 R",
+		totalObjs+1, catalogNum)
+	if infoNum != 0 {
+		ow.printf(" /Info %d 0 R", infoNum)
+	}
 	// The file identifier is not encrypted, even in a protected document.
 	ow.printf(" /ID [<%X> <%X>]", docID, docID)
 	if crypt != nil {
@@ -995,22 +1031,44 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	// The cross-reference stream indexes every object: those in the file
 	// body by offset, those in the object stream by their index in it.
 	xrefOffset := ow.n
+	maxF2 := xrefOffset
+	if int64(objStmNum) > maxF2 {
+		maxF2 = int64(objStmNum)
+	}
+	for num := 1; num <= totalObjs; num++ {
+		if offsets[num] > maxF2 {
+			maxF2 = offsets[num]
+		}
+	}
+	w2 := 4
+	if maxF2 > 0xFFFFFFFF {
+		w2 = 8
+	}
+	w3 := 2
+	if len(packedNums) > 0xFFFF {
+		w3 = 4
+	}
 	var table bytes.Buffer
-	put := func(typ byte, f2, f3 int) {
-		table.Write([]byte{typ,
-			byte(f2 >> 24), byte(f2 >> 16), byte(f2 >> 8), byte(f2),
-			byte(f3 >> 8), byte(f3)})
+	writeBE := func(v uint64, width int) {
+		for shift := (width - 1) * 8; shift >= 0; shift -= 8 {
+			table.WriteByte(byte(v >> uint(shift)))
+		}
+	}
+	put := func(typ byte, f2, f3 int64) {
+		table.WriteByte(typ)
+		writeBE(uint64(f2), w2)
+		writeBE(uint64(f3), w3)
 	}
 	put(0, 0, 0xFFFF) // the free head of the chain
 	for num := 1; num <= totalObjs; num++ {
 		idx, isPacked := packed[num]
 		switch {
 		case num == xrefStmNum:
-			put(1, int(xrefOffset), 0)
+			put(1, xrefOffset, 0)
 		case isPacked:
-			put(2, objStmNum, idx)
+			put(2, int64(objStmNum), int64(idx))
 		default:
-			put(1, int(offsets[num]), 0)
+			put(1, offsets[num], 0)
 		}
 	}
 	data := table.Bytes()
@@ -1020,8 +1078,11 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 		filter = "/Filter /FlateDecode "
 	}
 	ow.obj = xrefStmNum
-	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root %d 0 R /Info %d 0 R",
-		xrefStmNum, totalObjs+1, catalogNum, infoNum)
+	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 %d %d] /Root %d 0 R",
+		xrefStmNum, totalObjs+1, w2, w3, catalogNum)
+	if infoNum != 0 {
+		ow.printf(" /Info %d 0 R", infoNum)
+	}
 	ow.printf(" /ID [<%X> <%X>] %s/Length %d >>\nstream\n", docID, docID, filter, len(data))
 	ow.Write(data)
 	ow.str("\nendstream\nendobj\n")

@@ -14,7 +14,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -36,6 +35,8 @@ const (
 	clangPath      = "/usr/bin/clang"
 	defaultTimeout = 2 * time.Minute
 	cacheSubdir    = "gopdf-vision"
+	maxStdoutBytes = 64 << 20 // 64 MiB safety cap on helper JSON stdout
+	maxStderrBytes = 1 << 20  // 1 MiB safety cap on helper/compiler stderr
 )
 
 // Options configures the Apple Vision OCR engine.
@@ -54,16 +55,18 @@ type Options struct {
 	MinimumTextHeight float32
 	// Timeout bounds a single recognition call. Zero defaults to two minutes.
 	Timeout time.Duration
-	// CacheDir overrides the directory where the compiled Swift helper binary
-	// is cached. Empty uses os.UserCacheDir()/gopdf-vision, falling back to
-	// os.TempDir()/gopdf-vision.
+	// CacheDir overrides the directory where the compiled Objective-C helper
+	// binary is cached. Empty uses os.UserCacheDir()/gopdf-vision, falling back
+	// to a private ephemeral 0700 temp directory cleaned up by Engine.Close.
 	CacheDir string
 }
 
 // Engine reads text from images locally using macOS Apple Vision.
 type Engine struct {
-	opts       Options
-	helperPath string
+	opts         Options
+	helperPath   string
+	closeMu      sync.Mutex
+	ephemeralDir string
 }
 
 var (
@@ -86,28 +89,45 @@ func Available() bool {
 	}
 	binName := helperBinaryName()
 	for _, dir := range defaultCacheDirs() {
-		if isExecutableFile(filepath.Join(dir, binName)) {
+		if validateSecureBinary(filepath.Join(dir, binName)) == nil {
 			return true
 		}
 	}
 	return false
 }
 
-// New verifies macOS support and ensures the embedded Swift Vision helper is
-// compiled and cached on disk.
+// New verifies macOS support and ensures the embedded Objective-C Vision helper
+// is compiled and cached on disk.
 func New(opts Options) (*Engine, error) {
 	if runtime.GOOS != "darwin" {
 		return nil, fmt.Errorf("vision: Apple Vision OCR is only supported on macOS (current OS: %s)", runtime.GOOS)
 	}
 	norm := normalizeOptions(opts)
-	helperPath, err := ensureHelperBinary(norm.CacheDir)
+	helperPath, ephemeralDir, err := ensureHelperBinary(norm.CacheDir)
 	if err != nil {
 		return nil, err
 	}
 	return &Engine{
-		opts:       norm,
-		helperPath: helperPath,
+		opts:         norm,
+		helperPath:   helperPath,
+		ephemeralDir: ephemeralDir,
 	}, nil
+}
+
+// Close releases any ephemeral cache directory created when no persistent user
+// cache directory was writable. It is safe to call multiple times.
+func (e *Engine) Close() error {
+	if e == nil {
+		return nil
+	}
+	e.closeMu.Lock()
+	dir := e.ephemeralDir
+	e.ephemeralDir = ""
+	e.closeMu.Unlock()
+	if dir == "" {
+		return nil
+	}
+	return os.RemoveAll(dir)
 }
 
 func normalizeOptions(opts Options) Options {
@@ -193,9 +213,10 @@ func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (g
 	args := e.buildArgs(in)
 	cmd := exec.CommandContext(runCtx, e.helperPath, args...)
 	cmd.WaitDelay = 5 * time.Second
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := newLimitedBuffer(maxStdoutBytes)
+	stderr := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -209,6 +230,9 @@ func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (g
 			return gopdf.OCRPageLayout{}, fmt.Errorf("vision: %w: %s", err, msg)
 		}
 		return gopdf.OCRPageLayout{}, fmt.Errorf("vision: %w", err)
+	}
+	if stdout.Truncated() {
+		return gopdf.OCRPageLayout{}, fmt.Errorf("vision: helper output exceeded %d bytes", maxStdoutBytes)
 	}
 
 	words, err := parseVisionJSON(stdout.Bytes(), imgW, imgH)
@@ -285,7 +309,7 @@ type lineGroup struct {
 	medH    int
 }
 
-// parseVisionJSON decodes the JSON payload emitted by the Swift helper,
+// parseVisionJSON decodes the JSON payload emitted by the Objective-C helper,
 // clamps word coordinates to [0, imgW) x [0, imgH), and organizes words into
 // reading-order Block / Paragraph / Line / WordNum hierarchy.
 func parseVisionJSON(data []byte, imgW, imgH int) ([]gopdf.OCRLayoutWord, error) {
@@ -570,16 +594,66 @@ func helperBinaryName() string {
 	return fmt.Sprintf("gopdf-vision-%s-%s", runtime.GOARCH, hex.EncodeToString(sum[:8]))
 }
 
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Bytes()
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *limitedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
+}
+
 func defaultCacheDirs() []string {
-	var dirs []string
-	if userCache, err := os.UserCacheDir(); err == nil && userCache != "" {
-		dirs = append(dirs, filepath.Join(userCache, cacheSubdir))
+	userCache, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(userCache) == "" {
+		return nil
 	}
-	tmpDir := filepath.Join(os.TempDir(), cacheSubdir)
-	if len(dirs) == 0 || dirs[0] != tmpDir {
-		dirs = append(dirs, tmpDir)
-	}
-	return dirs
+	return []string{filepath.Join(userCache, cacheSubdir)}
 }
 
 func isExecutableFile(path string) bool {
@@ -590,74 +664,192 @@ func isExecutableFile(path string) bool {
 	return info.Mode()&0o111 != 0
 }
 
-func ensureHelperBinary(explicitCacheDir string) (string, error) {
+func validateSecureDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("vision: refusing symlink cache directory %q", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("vision: cache path %q is not a directory", dir)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("vision: cache directory %q is group/world-writable (mode %#o)", dir, info.Mode().Perm())
+	}
+	if err := verifyFileOwner(info); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateSecureBinary(binPath string) error {
+	if err := validateSecureDir(filepath.Dir(binPath)); err != nil {
+		return err
+	}
+	info, err := os.Lstat(binPath)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("vision: refusing symlink helper binary %q", binPath)
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return fmt.Errorf("vision: helper binary %q is not a non-empty regular file", binPath)
+	}
+	if info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("vision: helper binary %q is not executable", binPath)
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("vision: helper binary %q is group/world-writable (mode %#o)", binPath, info.Mode().Perm())
+	}
+	if err := verifyFileOwner(info); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureHelperBinary(explicitCacheDir string) (string, string, error) {
 	compileMu.Lock()
 	defer compileMu.Unlock()
 
 	binName := helperBinaryName()
-	var candidates []string
-	if strings.TrimSpace(explicitCacheDir) != "" {
-		candidates = []string{explicitCacheDir}
-	} else {
-		candidates = defaultCacheDirs()
-	}
+	explicit := strings.TrimSpace(explicitCacheDir)
 
-	// Fast path: reuse an already cached helper binary.
-	for _, dir := range candidates {
-		binPath := filepath.Join(dir, binName)
-		if isExecutableFile(binPath) {
-			return binPath, nil
+	if explicit != "" {
+		if _, err := os.Lstat(explicit); err == nil {
+			if verr := validateSecureDir(explicit); verr != nil {
+				return "", "", verr
+			}
+			binPath := filepath.Join(explicit, binName)
+			if _, berr := os.Lstat(binPath); berr == nil {
+				if verr := validateSecureBinary(binPath); verr != nil {
+					return "", "", verr
+				}
+				return binPath, "", nil
+			}
+		}
+	} else {
+		// Fast path: reuse an already cached, validated helper binary.
+		for _, dir := range defaultCacheDirs() {
+			binPath := filepath.Join(dir, binName)
+			if validateSecureBinary(binPath) == nil {
+				return binPath, "", nil
+			}
 		}
 	}
 
 	if !isExecutableFile(clangPath) {
-		return "", fmt.Errorf("vision: %s not found; install Xcode Command Line Tools (xcode-select --install)", clangPath)
+		return "", "", fmt.Errorf("vision: %s not found; install Xcode Command Line Tools (xcode-select --install)", clangPath)
 	}
 
-	// Pick the first writable cache directory.
-	var cacheDir string
-	var dirErr error
-	for _, dir := range candidates {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			dirErr = err
-			continue
+	var (
+		cacheDir     string
+		ephemeralDir string
+		dirErr       error
+	)
+
+	if explicit != "" {
+		if err := os.MkdirAll(explicit, 0o700); err != nil {
+			return "", "", fmt.Errorf("vision: preparing cache directory: %w", err)
 		}
-		probe, err := os.CreateTemp(dir, ".gopdf-vision-probe-*")
+		if err := validateSecureDir(explicit); err != nil {
+			return "", "", err
+		}
+		probe, err := os.CreateTemp(explicit, ".gopdf-vision-probe-*")
 		if err != nil {
-			dirErr = err
-			continue
+			return "", "", fmt.Errorf("vision: preparing cache directory: %w", err)
 		}
 		probePath := probe.Name()
 		_ = probe.Close()
 		_ = os.Remove(probePath)
-		cacheDir = dir
-		break
+		cacheDir = explicit
+	} else {
+		for _, dir := range defaultCacheDirs() {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				dirErr = err
+				continue
+			}
+			if err := validateSecureDir(dir); err != nil {
+				dirErr = err
+				continue
+			}
+			binPath := filepath.Join(dir, binName)
+			if _, berr := os.Lstat(binPath); berr == nil {
+				if verr := validateSecureBinary(binPath); verr == nil {
+					return binPath, "", nil
+				} else {
+					dirErr = verr
+					continue
+				}
+			}
+			probe, err := os.CreateTemp(dir, ".gopdf-vision-probe-*")
+			if err != nil {
+				dirErr = err
+				continue
+			}
+			probePath := probe.Name()
+			_ = probe.Close()
+			_ = os.Remove(probePath)
+			cacheDir = dir
+			break
+		}
+		if cacheDir == "" {
+			tmpDir, err := os.MkdirTemp("", "gopdf-vision-*")
+			if err != nil {
+				if dirErr != nil {
+					return "", "", fmt.Errorf("vision: preparing cache directory (%v) and ephemeral fallback: %w", dirErr, err)
+				}
+				return "", "", fmt.Errorf("vision: creating ephemeral cache directory: %w", err)
+			}
+			if err := os.Chmod(tmpDir, 0o700); err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return "", "", fmt.Errorf("vision: securing ephemeral cache directory: %w", err)
+			}
+			if err := validateSecureDir(tmpDir); err != nil {
+				_ = os.RemoveAll(tmpDir)
+				return "", "", err
+			}
+			cacheDir = tmpDir
+			ephemeralDir = tmpDir
+		}
 	}
-	if cacheDir == "" {
-		return "", fmt.Errorf("vision: preparing cache directory: %w", dirErr)
+
+	cleanupEphemeralOnErr := func() {
+		if ephemeralDir != "" {
+			_ = os.RemoveAll(ephemeralDir)
+		}
 	}
 
 	binPath := filepath.Join(cacheDir, binName)
-	if isExecutableFile(binPath) {
-		return binPath, nil
+	if _, err := os.Lstat(binPath); err == nil {
+		if verr := validateSecureBinary(binPath); verr != nil {
+			cleanupEphemeralOnErr()
+			return "", "", verr
+		}
+		return binPath, ephemeralDir, nil
 	}
 
 	buildDir, err := os.MkdirTemp("", "gopdf-vision-build-")
 	if err != nil {
-		return "", fmt.Errorf("vision: creating temp build dir: %w", err)
+		cleanupEphemeralOnErr()
+		return "", "", fmt.Errorf("vision: creating temp build dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(buildDir) }()
 
 	srcPath := filepath.Join(buildDir, "vision_ocr.m")
 	if err := os.WriteFile(srcPath, []byte(visionObjCSource), 0o600); err != nil {
-		return "", fmt.Errorf("vision: writing Vision helper source: %w", err)
+		cleanupEphemeralOnErr()
+		return "", "", fmt.Errorf("vision: writing Vision helper source: %w", err)
 	}
 
 	// Create temporary output file inside cacheDir so os.Rename is atomic on
 	// the same filesystem.
 	tmpOut, err := os.CreateTemp(cacheDir, ".gopdf-vision-bin-*")
 	if err != nil {
-		return "", fmt.Errorf("vision: creating temp binary path: %w", err)
+		cleanupEphemeralOnErr()
+		return "", "", fmt.Errorf("vision: creating temp binary path: %w", err)
 	}
 	tmpBinPath := tmpOut.Name()
 	_ = tmpOut.Close()
@@ -676,29 +868,36 @@ func ensureHelperBinary(explicitCacheDir string) (string, error) {
 		srcPath,
 		"-o", tmpBinPath,
 	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
+	cmd.WaitDelay = 5 * time.Second
+	clangOut := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = clangOut
+	cmd.Stderr = clangOut
+	if err := cmd.Run(); err != nil {
+		cleanupEphemeralOnErr()
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("vision: clang compilation timed out: %w", ctx.Err())
+			return "", "", fmt.Errorf("vision: clang compilation timed out: %w", ctx.Err())
 		}
-		return "", fmt.Errorf("vision: compiling Apple Vision helper failed: %w: %s",
-			err, strings.TrimSpace(string(out)))
+		return "", "", fmt.Errorf("vision: compiling Apple Vision helper failed: %w: %s",
+			err, strings.TrimSpace(clangOut.String()))
 	}
 
-	if err := os.Chmod(tmpBinPath, 0o755); err != nil {
-		return "", fmt.Errorf("vision: chmod helper binary: %w", err)
+	if err := os.Chmod(tmpBinPath, 0o700); err != nil {
+		cleanupEphemeralOnErr()
+		return "", "", fmt.Errorf("vision: chmod helper binary: %w", err)
 	}
 	if err := os.Rename(tmpBinPath, binPath); err != nil {
 		// Another process may have raced and installed the exact same binary.
-		if isExecutableFile(binPath) {
-			return binPath, nil
+		if validateSecureBinary(binPath) == nil {
+			return binPath, ephemeralDir, nil
 		}
-		return "", fmt.Errorf("vision: installing helper binary: %w", err)
+		cleanupEphemeralOnErr()
+		return "", "", fmt.Errorf("vision: installing helper binary: %w", err)
 	}
-	if !isExecutableFile(binPath) {
-		return "", errors.New("vision: compiled helper binary is missing or not executable")
+	if err := validateSecureBinary(binPath); err != nil {
+		cleanupEphemeralOnErr()
+		return "", "", fmt.Errorf("vision: compiled helper binary failed security verification: %w", err)
 	}
-	return binPath, nil
+	return binPath, ephemeralDir, nil
 }
 
 const visionObjCSource = `#import <Foundation/Foundation.h>

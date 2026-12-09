@@ -19,31 +19,43 @@ import (
 // Shared Helpers (XML Safety, Artifact Detection, Page Numbering)
 // ===========================================================================
 
-// sanitizeXMLText removes characters that are illegal in XML 1.0 (control
-// bytes < 0x20 other than \t, \n, \r, plus U+FFFE and U+FFFF).
+// sanitizeXMLText removes invalid UTF-8 bytes and characters that are illegal
+// in XML 1.0 (control bytes < 0x20 other than \t, \n, \r, plus U+FFFE and U+FFFF).
 func sanitizeXMLText(s string) string {
 	if s == "" {
 		return ""
 	}
-	clean := true
-	for _, r := range s {
-		if !isValidXML10Rune(r) {
-			clean = false
-			break
-		}
-	}
+	clean := utf8.ValidString(s)
 	if clean {
-		return s
+		for _, r := range s {
+			if !isValidXML10Rune(r) {
+				clean = false
+				break
+			}
+		}
+		if clean {
+			return s
+		}
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for _, r := range s {
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
 		if isValidXML10Rune(r) {
 			b.WriteRune(r)
 		}
+		i += size
 	}
 	return b.String()
 }
+
+// maxTableSpanCells caps the total grid cells (nRows * nCols) allocated when
+// materializing explicit TableCellSpan grids across DOCX, XLSX, and HTML/EPUB.
+const maxTableSpanCells = 1_000_000
 
 func isValidXML10Rune(r rune) bool {
 	return r == 0x09 || r == 0x0A || r == 0x0D ||
@@ -447,8 +459,17 @@ func buildDOCXDocumentXMLFull(r *ScanConvertReport) (string, []docxMediaItem, []
 				return -1
 			}
 
+			linkedFigCapBlock := make(map[int]bool)
+			for _, cp := range pg.Captions {
+				if cp.Kind == "figure" && cp.TargetIndex >= 0 && cp.TargetIndex < len(pg.FiguresDetail) &&
+					len(pg.FiguresDetail[cp.TargetIndex].PNG) > 0 &&
+					strings.TrimSpace(pg.FiguresDetail[cp.TargetIndex].Caption) != "" {
+					linkedFigCapBlock[cp.BlockIndex] = true
+				}
+			}
+
 			for bIdx, b := range pg.Blocks {
-				if isOfficeSkippedBlock(pIdx, bIdx, b, hf) {
+				if isOfficeSkippedBlock(pIdx, bIdx, b, hf) || linkedFigCapBlock[bIdx] {
 					continue
 				}
 				if fnBlockSet[bIdx] {
@@ -796,11 +817,14 @@ func computeDOCXColWidths(tb ConvertedTable, nCols, totalDxa int) []int {
 func planDOCXTableGrid(tb ConvertedTable) (nRows, nCols int, grid [][]docxCellPlan, headerRows []bool) {
 	if len(tb.Spans) > 0 {
 		for _, s := range tb.Spans {
-			if s.Row < 0 || s.Col < 0 {
+			if s.Row < 0 || s.Col < 0 || s.Row > maxTableSpanCells || s.Col > maxTableSpanCells {
 				continue
 			}
 			rs := max(1, s.RowSpan)
 			cs := max(1, s.ColSpan)
+			if rs > maxTableSpanCells || cs > maxTableSpanCells {
+				continue
+			}
 			if endR := s.Row + rs; endR > nRows {
 				nRows = endR
 			}
@@ -814,7 +838,7 @@ func planDOCXTableGrid(tb ConvertedTable) (nRows, nCols int, grid [][]docxCellPl
 		if ec := effectiveTableCols(tb); ec > nCols {
 			nCols = ec
 		}
-		if nRows == 0 || nCols == 0 {
+		if nRows <= 0 || nCols <= 0 || nRows > maxTableSpanCells || nCols > maxTableSpanCells || nRows > maxTableSpanCells/nCols {
 			return 0, 0, nil, nil
 		}
 
@@ -955,7 +979,7 @@ func planDOCXTableGrid(tb ConvertedTable) (nRows, nCols int, grid [][]docxCellPl
 	// Plain Rows-based table (no explicit spans).
 	nRows = len(tb.Rows)
 	nCols = effectiveTableCols(tb)
-	if nRows == 0 || nCols == 0 {
+	if nRows <= 0 || nCols <= 0 || nRows > maxTableSpanCells || nCols > maxTableSpanCells || nRows > maxTableSpanCells/nCols {
 		return 0, 0, nil, nil
 	}
 	grid = make([][]docxCellPlan, nRows)
@@ -1447,6 +1471,12 @@ func writeXLSXNumericCell(b *strings.Builder, row0, col0 int, num float64, isHea
 	if isHeader {
 		styleAttr = ` s="1"`
 	}
+	if math.IsNaN(num) || math.IsInf(num, 0) {
+		if isHeader {
+			fmt.Fprintf(b, `<c r="%s"%s/>`, ref, styleAttr)
+		}
+		return
+	}
 	fmt.Fprintf(b, `<c r="%s"%s t="n"><v>%s</v></c>`, ref, styleAttr, strconv.FormatFloat(num, 'f', -1, 64))
 }
 
@@ -1837,14 +1867,17 @@ func buildXLSXTableSheetXML(spec xlsxTableSpec, sst *xlsxSharedStrings) string {
 	maxCols := spec.numCols
 
 	if len(spec.spans) > 0 {
-		// Determine span grid bounds.
+		// Determine span grid bounds (rejecting out-of-range or oversized grids).
 		spanRows := 0
 		for _, s := range spec.spans {
-			if s.Row < 0 || s.Col < 0 {
+			if s.Row < 0 || s.Col < 0 || s.Row > maxTableSpanCells || s.Col > maxTableSpanCells {
 				continue
 			}
 			rs := max(1, s.RowSpan)
 			cs := max(1, s.ColSpan)
+			if rs > maxTableSpanCells || cs > maxTableSpanCells {
+				continue
+			}
 			if endR := s.Row + rs; endR > spanRows {
 				spanRows = endR
 			}
@@ -1857,7 +1890,7 @@ func buildXLSXTableSheetXML(spec xlsxTableSpec, sst *xlsxSharedStrings) string {
 				maxCols = len(er)
 			}
 		}
-		if spanRows == 0 || maxCols == 0 {
+		if spanRows <= 0 || maxCols <= 0 || spanRows > maxTableSpanCells || maxCols > maxTableSpanCells || spanRows > maxTableSpanCells/maxCols {
 			return wrapXLSXWorksheetXML("A1", "", nil)
 		}
 
@@ -1896,6 +1929,27 @@ func buildXLSXTableSheetXML(spec xlsxTableSpec, sst *xlsxSharedStrings) string {
 			}
 			if s.Col+cs > maxCols {
 				cs = maxCols - s.Col
+			}
+			// Trim span if it would collide with an already assigned/covered cell,
+			// ensuring emitted <mergeCell> ranges never overlap.
+			for dc := 1; dc < cs; dc++ {
+				if grid[s.Row][s.Col+dc].hasValue || grid[s.Row][s.Col+dc].covered {
+					cs = dc
+					break
+				}
+			}
+			for dr := 1; dr < rs; dr++ {
+				collision := false
+				for dc := 0; dc < cs; dc++ {
+					if grid[s.Row+dr][s.Col+dc].hasValue || grid[s.Row+dr][s.Col+dc].covered {
+						collision = true
+						break
+					}
+				}
+				if collision {
+					rs = dr
+					break
+				}
 			}
 			if s.IsHeader {
 				anyHeader = true
@@ -2467,8 +2521,8 @@ func (r *ScanConvertReport) RAGChunks(opts RAGChunkOptions) []RAGChunk {
 				SectionPath: currentSectionPath(),
 				Role:        "barcode",
 				Text:        txt,
-				Markdown:    fmt.Sprintf("**%s**: `%s`", bc.Format, bc.Value),
-				BBox:        [4]float64{bc.X, bc.Y, bc.X + bc.W, bc.Y + bc.H},
+				Markdown:    fmt.Sprintf("**%s**: %s", bc.Format, markdownCodeSpan(bc.Value)),
+				BBox:        [4]float64{bc.X, bc.Y, bc.W, bc.H},
 				Metadata: map[string]string{
 					"format": bc.Format,
 					"value":  bc.Value,
@@ -2496,7 +2550,7 @@ func (r *ScanConvertReport) RAGChunks(opts RAGChunkOptions) []RAGChunk {
 				Role:        "formula",
 				Text:        fmItem.Text,
 				Markdown:    md,
-				BBox:        [4]float64{fmItem.X, fmItem.Y, fmItem.X + fmItem.W, fmItem.Y + fmItem.H},
+				BBox:        [4]float64{fmItem.X, fmItem.Y, fmItem.W, fmItem.H},
 				Metadata:    meta,
 			})
 		}

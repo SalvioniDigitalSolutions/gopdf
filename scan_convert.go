@@ -11,6 +11,7 @@ import (
 	"image/jpeg"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -507,40 +508,51 @@ func ConvertScannedPDF(r *Reader, opts ScanConvertOptions) (*Document, *ScanConv
 // cancellation and deadlines on ctx across batch loops, parallel workers, and
 // ContextOCREngine / ContextScriptOCREngine subprocesses.
 func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOptions) (*Document, *ScanConvertReport, error) {
+	doc, report, chk, err := convertScannedPDFContextWithCheckpointer(ctx, r, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if chk != nil {
+		chk.cleanup()
+	}
+	return doc, report, nil
+}
+
+func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, opts ScanConvertOptions) (*Document, *ScanConvertReport, *scanCheckpointer, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if r == nil {
-		return nil, nil, errors.New("gopdf: nil Reader")
+		return nil, nil, nil, errors.New("gopdf: nil Reader")
 	}
 	nPages := r.NumPages()
 	if nPages == 0 {
-		return nil, nil, errors.New("gopdf: source document has no pages")
+		return nil, nil, nil, errors.New("gopdf: source document has no pages")
 	}
 	opts = opts.normalized()
 
 	pageIndices, err := parsePageRanges(opts.PageRange, nPages)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	nSrc := len(pageIndices)
 	if nSrc == 0 {
-		return nil, nil, errors.New("gopdf: page range selected zero pages")
+		return nil, nil, nil, errors.New("gopdf: page range selected zero pages")
 	}
 
 	// Detect cryptographic digital signatures before modifying any bytes.
 	srcSigs := InspectDigitalSignatures(r)
 	if len(srcSigs) > 0 && opts.SkipSigned {
-		return nil, nil, fmt.Errorf("%w: %s", ErrSignedDocument, strings.Join(srcSigs, ", "))
+		return nil, nil, nil, fmt.Errorf("%w: %s", ErrSignedDocument, strings.Join(srcSigs, ", "))
 	}
 
 	// Optional mid-file per-page atomic checkpointer for crash/SIGINT resume.
 	chk, err := newScanCheckpointer(opts.CheckpointDir, r, pageIndices, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Initialize output Document early so each sliding batch can register its
@@ -563,7 +575,7 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 	}
 	if opts.StreamMedia {
 		if err := doc.EnableMediaSpool(opts.SpoolTempDir); err != nil {
-			return nil, nil, fmt.Errorf("gopdf: enabling media spool: %w", err)
+			return nil, nil, nil, fmt.Errorf("gopdf: enabling media spool: %w", err)
 		}
 	}
 	// Clean up any temp spool file if conversion fails or is canceled before return.
@@ -606,11 +618,12 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 	outSrcPages := make([]int, 0, nSrc)
 	outSpreadHalves := make([]int, 0, nSrc)
 	spreadsSplit := 0
+	var chkWarnings []string
 	var progMu sync.Mutex
 
 	for bStart := 0; bStart < nSrc; bStart += opts.BatchSize {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		bEnd := min(nSrc, bStart+opts.BatchSize)
 		bLen := bEnd - bStart
@@ -619,7 +632,7 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 		// Stage 1 (sequential on Reader for this batch only).
 		for k := 0; k < bLen; k++ {
 			if err := ctx.Err(); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			srcPage := pageIndices[bStart+k]
 			// Restore directly from per-page checkpoint if previously completed.
@@ -664,7 +677,7 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 				}
 
 				if info.kind == PageHybrid && !opts.NoPreserveHybridVectors && opts.Mode != ConvertRebuild &&
-					!opts.SplitSpreads && !opts.DewarpPerspective && !opts.DewarpCurve &&
+					!opts.MRC && !opts.SplitSpreads && !opts.DewarpPerspective && !opts.DewarpCurve &&
 					canPreserveHybridVectors(info, 0, 0) {
 					if origContent, cerr := r.pageContent(r.pages[srcPage].dict); cerr == nil {
 						resDict, _ := r.resolve(r.pages[srcPage].resources).(Dict)
@@ -730,7 +743,7 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 					work = append(work, pw)
 					continue
 				}
-				return nil, nil, stage1Err
+				return nil, nil, nil, stage1Err
 			}
 			if len(splitHalves) > 0 {
 				work = append(work, splitHalves...)
@@ -830,37 +843,37 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 		wg.Wait()
 
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 
 		// Stage 2b (sequential): check errors, handle rotated/skewed hybrid
-		// fallback cleanly, save per-page checkpoints, register compressed
-		// backdrop/figure images on doc, and release all large pixel buffers
-		// before starting the next batch.
+		// fallback cleanly, save per-page checkpoints BEFORE clearing pixel
+		// buffers, register compressed backdrop/figure images on doc, and
+		// release all large pixel buffers before starting the next batch.
 		var chkPending map[int][]convertedPageData
+		var chkOrder []int
 		if chk != nil {
 			chkPending = make(map[int][]convertedPageData)
 		}
 		for k := 0; k < wLen; k++ {
 			srcPage := work[k].srcPage
-			spreadHalf := work[k].spreadHalf
 			fromCheckpoint := work[k].preloaded != nil
 			work[k].img = nil
 
 			res := &batchResults[k]
 			if res.err != nil {
 				if errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
-					return nil, nil, res.err
+					return nil, nil, nil, res.err
 				}
-				return nil, nil, fmt.Errorf("gopdf: converting page %d: %w", srcPage+1, res.err)
+				return nil, nil, nil, fmt.Errorf("gopdf: converting page %d: %w", srcPage+1, res.err)
 			}
 			if res.fallbackErr != nil {
 				if chk != nil && !fromCheckpoint {
+					if _, seen := chkPending[srcPage]; !seen {
+						chkOrder = append(chkOrder, srcPage)
+					}
 					chkPending[srcPage] = append(chkPending[srcPage], *res)
 				}
-				results = append(results, *res)
-				outSrcPages = append(outSrcPages, srcPage)
-				outSpreadHalves = append(outSpreadHalves, spreadHalf)
 				continue
 			}
 
@@ -889,7 +902,7 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 				}
 				if rerr != nil {
 					if ctx.Err() != nil {
-						return nil, nil, ctx.Err()
+						return nil, nil, nil, ctx.Err()
 					}
 					if opts.BestEffort {
 						res.fallbackErr = rerr
@@ -900,69 +913,83 @@ func ConvertScannedPDFContext(ctx context.Context, r *Reader, opts ScanConvertOp
 						res.figures = nil
 						res.report.FallbackPreserved = true
 						res.report.Warnings = append(res.report.Warnings, rerr.Error())
-						results = append(results, *res)
-						outSrcPages = append(outSrcPages, srcPage)
-						outSpreadHalves = append(outSpreadHalves, spreadHalf)
 						continue
 					}
-					return nil, nil, fmt.Errorf("gopdf: converting page %d: %w", srcPage+1, rerr)
+					return nil, nil, nil, fmt.Errorf("gopdf: converting page %d: %w", srcPage+1, rerr)
 				}
 			}
 
-			// Save atomic per-page checkpoint BEFORE registerPageMediaOnDoc clears
-			// backdrop pixel buffers.
+			// Snapshot newly completed page BEFORE registerPageMediaOnDoc clears
+			// backdrop and ConvertRebuild figure pixel buffers (deep-copying
+			// res.figures so res.figures[i].img = nil cannot mutate the snapshot).
 			if chk != nil && !fromCheckpoint {
-				chkPending[srcPage] = append(chkPending[srcPage], *res)
-			}
-
-			// Register compressed backdrop/figure images onto doc immediately so
-			// raw pixel arrays are garbage-collected before the next batch.
-			regErr := registerPageMediaOnDoc(doc, res, opts)
-			if regErr != nil {
-				if opts.BestEffort {
-					res.fallbackErr = regErr
-					res.backdropImg = nil
-					res.backdropBitonal = nil
-					res.backdropGray = nil
-					res.backdropJPEG = nil
-					res.backdropRef = nil
-					res.figures = nil
-					res.report.FallbackPreserved = true
-					res.report.Warnings = append(res.report.Warnings, regErr.Error())
-					results = append(results, *res)
-					outSrcPages = append(outSrcPages, srcPage)
-					outSpreadHalves = append(outSpreadHalves, spreadHalf)
-					continue
+				if _, seen := chkPending[srcPage]; !seen {
+					chkOrder = append(chkOrder, srcPage)
 				}
-				return nil, nil, fmt.Errorf("gopdf: encoding page %d backdrop: %w", srcPage+1, regErr)
+				snap := *res
+				if len(res.figures) > 0 {
+					snap.figures = append([]extractedFigure(nil), res.figures...)
+				}
+				chkPending[srcPage] = append(chkPending[srcPage], snap)
+			}
+		}
+
+		// Persist newly completed source pages to CheckpointDir BEFORE
+		// registerPageMediaOnDoc clears backdrop/figure pixel buffers.
+		if chk != nil && len(chkOrder) > 0 {
+			for _, sp := range chkOrder {
+				if serr := chk.save(sp, chkPending[sp]); serr != nil {
+					if !opts.BestEffort {
+						return nil, nil, nil, fmt.Errorf("gopdf: saving checkpoint for page %d: %w", sp+1, serr)
+					}
+					chkWarnings = append(chkWarnings, fmt.Sprintf("checkpoint save for page %d failed: %v", sp+1, serr))
+				}
+			}
+		}
+
+		// Register compressed backdrop/figure images onto doc immediately so
+		// raw pixel arrays are garbage-collected before the next batch.
+		for k := 0; k < wLen; k++ {
+			srcPage := work[k].srcPage
+			spreadHalf := work[k].spreadHalf
+			res := &batchResults[k]
+			if res.fallbackErr == nil {
+				if regErr := registerPageMediaOnDoc(doc, res, opts); regErr != nil {
+					if opts.BestEffort {
+						res.fallbackErr = regErr
+						res.backdropImg = nil
+						res.backdropBitonal = nil
+						res.backdropGray = nil
+						res.backdropJPEG = nil
+						res.backdropRef = nil
+						res.figures = nil
+						res.report.FallbackPreserved = true
+						res.report.Warnings = append(res.report.Warnings, regErr.Error())
+					} else {
+						return nil, nil, nil, fmt.Errorf("gopdf: encoding page %d backdrop: %w", srcPage+1, regErr)
+					}
+				}
 			}
 
 			results = append(results, *res)
 			outSrcPages = append(outSrcPages, srcPage)
 			outSpreadHalves = append(outSpreadHalves, spreadHalf)
 		}
-
-		// Persist newly completed source pages to CheckpointDir before next batch.
-		if chk != nil && len(chkPending) > 0 {
-			for sp, items := range chkPending {
-				_ = chk.save(sp, items)
-			}
-		}
 	}
 
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	report, err := assembleConvertedDocument(doc, r, fm, results, outSrcPages, outSpreadHalves, spreadsSplit, srcSigs, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	if chk != nil {
-		chk.cleanup()
+	if len(chkWarnings) > 0 {
+		report.Warnings = append(report.Warnings, chkWarnings...)
 	}
 	succeeded = true
-	return doc, report, nil
+	return doc, report, chk, nil
 }
 
 // assembleConvertedDocument performs deterministic Stage 3 PDF assembly across
@@ -1113,7 +1140,7 @@ func assembleConvertedDocument(
 				})
 			}
 			if r != nil && ierr == nil && p != nil {
-				applyPreservedPageBoxes(p, res.info.boxes)
+				applyPreservedPageBoxes(p, res.info.boxes, res.info.rotate)
 				outPages[outIdx] = p
 				rep.PreservedDigital = true
 				rep.FallbackPreserved = true
@@ -1150,7 +1177,7 @@ func assembleConvertedDocument(
 				}
 				return nil, fmt.Errorf("gopdf: preserving digital page %d: %w", srcPage+1, err)
 			}
-			applyPreservedPageBoxes(p, res.info.boxes)
+			applyPreservedPageBoxes(p, res.info.boxes, res.info.rotate)
 			if len(res.digitalOverlayWords) > 0 {
 				emitDigitalEmbeddedImageOverlay(doc, p, res.digitalOverlayWords, fm)
 			}
@@ -1162,17 +1189,31 @@ func assembleConvertedDocument(
 		}
 
 		if res.info.kind == PageBlank {
-			p := doc.AddPageSize(PageSize{W: res.pageW, H: res.pageH})
+			bw, bh := res.pageW, res.pageH
+			if mb := res.info.boxes.MediaBox.Normalized(); mb.Width() > 0 && mb.Height() > 0 {
+				bw, bh = mb.Width(), mb.Height()
+				if rot := ((res.info.rotate % 360) + 360) % 360; rot == 90 || rot == 270 {
+					bw, bh = bh, bw
+				}
+			}
+			p := doc.AddPageSize(PageSize{W: bw, H: bh})
 			outPages[outIdx] = p
-			applyPreservedPageBoxes(p, res.info.boxes)
+			applyPreservedPageBoxes(p, res.info.boxes, res.info.rotate)
 			report.Pages[outIdx] = rep
 			continue
 		}
 
 		var p *Page
 		hybridActive := false
-		if r != nil && res.useHybridPreserve && res.backdropRef != nil {
-			hp, ok, herr := emitHybridPreservedPageWithImage(doc, r, srcPage, res.info, res.backdropRef)
+		if r != nil && res.useHybridPreserve {
+			var (
+				hp   *Page
+				ok   bool
+				herr error
+			)
+			if res.backdropRef != nil {
+				hp, ok, herr = emitHybridPreservedPageWithImage(doc, r, srcPage, res.info, res.backdropRef)
+			}
 			if herr != nil && !opts.BestEffort {
 				return nil, fmt.Errorf("gopdf: preserving hybrid page %d: %w", srcPage+1, herr)
 			}
@@ -1180,6 +1221,32 @@ func assembleConvertedDocument(
 				p = hp
 				hybridActive = true
 				rep.HybridPreserved = true
+			} else {
+				// Backdrop was acquired without digital vectors/text; never emit a
+				// digital-stripped raster. Fall back cleanly to ImportPage so all
+				// original content stays intact.
+				ip, ierr := doc.ImportPage(r, srcPage)
+				if ierr != nil {
+					if !opts.BestEffort {
+						return nil, fmt.Errorf("gopdf: hybrid fallback ImportPage on page %d: %w", srcPage+1, ierr)
+					}
+					fw, fh := res.pageW, res.pageH
+					if fw <= 0 || fh <= 0 {
+						fw, fh = Letter.W, Letter.H
+					}
+					ip = doc.AddPageSize(PageSize{W: fw, H: fh})
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("hybrid fallback ImportPage failed: %v", ierr))
+				} else {
+					applyPreservedPageBoxes(ip, res.info.boxes, res.info.rotate)
+					rep.PreservedDigital = true
+				}
+				if herr != nil {
+					rep.Warnings = append(rep.Warnings, fmt.Sprintf("hybrid preservation failed: %v", herr))
+				}
+				rep.FallbackPreserved = true
+				outPages[outIdx] = ip
+				report.Pages[outIdx] = rep
+				continue
 			}
 		}
 
@@ -1382,7 +1449,7 @@ func assembleConvertedDocument(
 		// 3. Emit recognized sideways (90°/270°) vertical margin labels and
 		// any arbitrary-angle diagonal text (rotated stamps, chart labels).
 		if len(res.diagonalTexts) > 0 {
-			emitDiagonalTexts(doc, p, res.diagonalTexts, fm, opts.Mode)
+			emitDiagonalTexts(doc, p, res.diagonalTexts, fm, opts.Mode, !opts.NoTagPDF, res.figures)
 		}
 		for _, mt := range res.marginTexts {
 			emitVerticalMarginText(doc, p, fm, mt, invisible, !opts.NoTagPDF)
@@ -1427,49 +1494,10 @@ func assembleConvertedDocument(
 			}
 		}
 		orderedFields := orderFormFieldsForTabNavigation(res.layout.formFields, res.pageW)
-		if len(orderedFields) > 0 && formFont != nil {
-			_ = emitMultilineAndChoiceFields(doc, p, orderedFields, outIdx, *formFont)
-		}
-		for _, ff := range orderedFields {
-			if ff.kind == "textarea" || ff.kind == "choice" {
-				continue // already emitted above by emitMultilineAndChoiceFields
-			}
-			tooltip := enrichFormFieldTooltip(ff.name, ff.kind, advancedFormFieldFormatHint(ff))
-			switch ff.kind {
-			case "checkbox":
-				sz := math.Min(ff.w, ff.h)
-				if sz < 7 {
-					sz = 10
-				}
-				_ = p.AddCheckbox(ff.name, ff.x, ff.y, sz, FieldOptions{
-					NoBorder: true,
-					Selected: ff.selected,
-					Tooltip:  tooltip,
-				})
-			case "radio":
-				sz := math.Min(ff.w, ff.h)
-				if sz < 7 {
-					sz = 10
-				}
-				grp, optVal := ff.name, "Option"
-				if idx := strings.IndexByte(ff.name, ':'); idx > 0 {
-					grp = ff.name[:idx]
-					if idx+1 < len(ff.name) {
-						optVal = ff.name[idx+1:]
-					}
-				}
-				_ = p.AddRadioButton(grp, optVal, ff.x, ff.y, sz, FieldOptions{
-					NoBorder: true,
-					Selected: ff.selected,
-					Tooltip:  tooltip,
-				})
-			default: // "text" or "signature"
-				_ = p.AddTextField(ff.name, ff.x, ff.y, ff.w, ff.h, FieldOptions{
-					NoBorder: true,
-					Font:     formFont,
-					Tooltip:  tooltip,
-				})
-			}
+		if len(orderedFields) > 0 {
+			emittedDetail := emitOrderedPageFormFields(doc, p, orderedFields, outIdx, formFont)
+			rep.FormFieldsDetail = emittedDetail
+			rep.FormFields = len(emittedDetail)
 		}
 
 		report.TotalWords += rep.WordsConverted
@@ -1588,13 +1616,20 @@ func ConvertScannedBytesContext(ctx context.Context, pdfBytes []byte, opts ScanC
 	if err != nil {
 		return nil, nil, fmt.Errorf("gopdf: opening source PDF: %w", err)
 	}
-	doc, report, err := ConvertScannedPDFContext(ctx, r, opts)
+	doc, report, chk, err := convertScannedPDFContextWithCheckpointer(ctx, r, opts)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = doc.Close() }()
 
-	return finalizeConvertedPDFBytes(doc, report, opts)
+	out, rep, err := finalizeConvertedPDFBytes(doc, report, opts)
+	if err != nil {
+		return out, rep, err
+	}
+	if chk != nil {
+		chk.cleanup()
+	}
+	return out, rep, nil
 }
 
 // ConvertScannedFile converts a scanned PDF on disk to a PC-editable PDF on
@@ -1626,13 +1661,20 @@ func ConvertScannedFileContext(ctx context.Context, inPath, outPath string, opts
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: opening %s: %w", inPath, err)
 	}
-	doc, report, err := ConvertScannedPDFContext(ctx, r, opts)
+	doc, report, chk, err := convertScannedPDFContextWithCheckpointer(ctx, r, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = doc.Close() }()
 
-	return finalizeConvertedPDFToFile(doc, outPath, report, opts)
+	rep, err := finalizeConvertedPDFToFile(doc, outPath, report, opts)
+	if err != nil {
+		return rep, err
+	}
+	if chk != nil {
+		chk.cleanup()
+	}
+	return rep, nil
 }
 
 func hasPostSerializePasses(opts ScanConvertOptions) bool {
@@ -1672,7 +1714,7 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 		if scrubbed != nil {
 			*report = *scrubbed
 		}
-		if opts.EmbedStructuredData && (nMarks > 0 || opts.RedactPII.StripMetadata) {
+		if opts.EmbedStructuredData {
 			report.StructuredDataEmbedded = true
 			if reattached, aerr := reattachScrubbedReportJSON(out, report); aerr == nil {
 				out = reattached
@@ -1698,7 +1740,7 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 			if scrubbed != nil {
 				*report = *scrubbed
 			}
-			if opts.EmbedStructuredData && (nMarks > 0 || opts.RedactPII.StripMetadata) {
+			if opts.EmbedStructuredData {
 				report.StructuredDataEmbedded = true
 				if reattached, aerr := reattachScrubbedReportJSON(out, report); aerr == nil {
 					out = reattached
@@ -1720,18 +1762,23 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 		if len(tokMap) > 0 {
 			if opts.Mode == ConvertSearchable {
 				if pAreas := collectPIIPseudonymAreasFromReport(report, tokMap); len(pAreas) > 0 {
-					if scrubbedImgPDF, serr := scrubSearchablePDFImageAreas(out, pAreas, White); serr == nil {
-						out = scrubbedImgPDF
+					scrubbedImgPDF, serr := scrubSearchablePDFImageAreas(out, pAreas, White)
+					if serr != nil {
+						return nil, report, fmt.Errorf("gopdf: scrubbing searchable scan pixels after pseudonymization: %w", serr)
 					}
+					out = scrubbedImgPDF
 				}
 			}
 			report.PseudonymMap = tokMap
 			replacePseudonymsInReport(report, tokMap)
 			if opts.EmbedStructuredData {
 				report.StructuredDataEmbedded = true
-				if reattached, aerr := reattachScrubbedReportJSON(out, report); aerr == nil {
-					out = reattached
+				reattached, aerr := reattachScrubbedReportJSON(out, report)
+				if aerr != nil {
+					report.StructuredDataEmbedded = false
+					return nil, report, fmt.Errorf("gopdf: re-attaching pseudonymized report.json: %w", aerr)
 				}
+				out = reattached
 			}
 		}
 	}
@@ -1796,16 +1843,38 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 	return out, report, nil
 }
 
-// finalizeConvertedPDFToFile streams doc directly to outPath when possible
-// (StreamMedia without post-serialization passes), or runs the full
-// post-serialization pipeline and writes outPath atomically.
+// finalizeConvertedPDFToFile streams doc directly to outPath via an atomic
+// temp-file write + verification + rename when possible (StreamMedia without
+// post-serialization passes), or runs the full post-serialization pipeline and
+// commits outPath atomically so unverified/corrupt files never land at outPath.
 func finalizeConvertedPDFToFile(doc *Document, outPath string, report *ScanConvertReport, opts ScanConvertOptions) (*ScanConvertReport, error) {
 	if opts.StreamMedia && !hasPostSerializePasses(opts) {
-		if err := doc.Save(outPath); err != nil {
+		dir := filepath.Dir(outPath)
+		tmpFile, err := os.CreateTemp(dir, ".gopdf-out-*.tmp")
+		if err != nil {
+			return nil, fmt.Errorf("gopdf: creating temp output in %s: %w", dir, err)
+		}
+		tmpPath := tmpFile.Name()
+		committed := false
+		defer func() {
+			if !committed {
+				_ = os.Remove(tmpPath)
+			}
+		}()
+		if _, err := doc.WriteTo(tmpFile); err != nil {
+			_ = tmpFile.Close()
 			return nil, fmt.Errorf("gopdf: writing %s: %w", outPath, err)
 		}
+		if err := tmpFile.Sync(); err != nil {
+			_ = tmpFile.Close()
+			return nil, fmt.Errorf("gopdf: syncing %s: %w", outPath, err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			return nil, fmt.Errorf("gopdf: closing %s: %w", outPath, err)
+		}
+		_ = os.Chmod(tmpPath, 0o644)
 		if !opts.NoVerify {
-			r2, err := Open(outPath)
+			r2, err := Open(tmpPath)
 			if err != nil {
 				return report, fmt.Errorf("gopdf: verification read-back failed: %w", err)
 			}
@@ -1813,6 +1882,10 @@ func finalizeConvertedPDFToFile(doc *Document, outPath string, report *ScanConve
 				return report, err
 			}
 		}
+		if err := os.Rename(tmpPath, outPath); err != nil {
+			return nil, fmt.Errorf("gopdf: committing %s: %w", outPath, err)
+		}
+		committed = true
 		return report, nil
 	}
 
@@ -1820,9 +1893,34 @@ func finalizeConvertedPDFToFile(doc *Document, outPath string, report *ScanConve
 	if err != nil {
 		return rep, err
 	}
-	if err := os.WriteFile(outPath, out, 0o644); err != nil {
+	dir := filepath.Dir(outPath)
+	tmpFile, err := os.CreateTemp(dir, ".gopdf-out-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("gopdf: creating temp output in %s: %w", dir, err)
+	}
+	tmpPath := tmpFile.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(out); err != nil {
+		_ = tmpFile.Close()
 		return nil, fmt.Errorf("gopdf: writing %s: %w", outPath, err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("gopdf: syncing %s: %w", outPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("gopdf: closing %s: %w", outPath, err)
+	}
+	_ = os.Chmod(tmpPath, 0o644)
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		return nil, fmt.Errorf("gopdf: committing %s: %w", outPath, err)
+	}
+	committed = true
 	return rep, nil
 }
 
@@ -1832,9 +1930,13 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 	}
 	type pair struct{ orig, tok string }
 	pairs := make([]pair, 0, len(tokMap))
+	maxWords := maxPIIWordSpan
 	for tok, orig := range tokMap {
 		if orig != "" && tok != "" {
 			pairs = append(pairs, pair{orig: orig, tok: tok})
+			if nw := len(strings.Fields(orig)); nw > maxWords {
+				maxWords = nw
+			}
 		}
 	}
 	for i := 0; i < len(pairs); i++ {
@@ -1852,13 +1954,83 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 		}
 		return s
 	}
+	findTokenPairForWindow := func(joined string, ranges [][2]int) (pair, [2]int, bool) {
+		if len(ranges) == 0 {
+			return pair{}, [2]int{}, false
+		}
+		firstEnd := ranges[0][1]
+		lastStart := ranges[len(ranges)-1][0]
+		for _, pr := range pairs {
+			pos := 0
+			for pos < len(joined) {
+				idx := strings.Index(joined[pos:], pr.orig)
+				if idx < 0 {
+					break
+				}
+				lo := pos + idx
+				hi := lo + len(pr.orig)
+				if lo < firstEnd && hi > lastStart {
+					return pr, [2]int{lo, hi}, true
+				}
+				pos = hi
+			}
+		}
+		return pair{}, [2]int{}, false
+	}
+
 	for pi := range rep.Pages {
 		pg := &rep.Pages[pi]
 		for i := range pg.Blocks {
 			pg.Blocks[i].Text = repStr(pg.Blocks[i].Text)
 		}
-		for i := range pg.Words {
-			pg.Words[i].Text = repStr(pg.Words[i].Text)
+		// Replace multi-word PII spanning adjacent (or line-wrapped / hyphenated)
+		// pg.Words FIRST (longest window downward) so grouped IBANs, credit cards,
+		// and phones split across words are fully replaced before single-word pass.
+		usedWord := make([]bool, len(pg.Words))
+		for start := 0; start < len(pg.Words); start++ {
+			if usedWord[start] {
+				continue
+			}
+			maxEnd := start + 1
+			limit := start + maxWords
+			if limit > len(pg.Words) {
+				limit = len(pg.Words)
+			}
+			for maxEnd < limit {
+				if usedWord[maxEnd] || !wordsCanJoinForPII(pg.Words[maxEnd-1], pg.Words[maxEnd]) {
+					break
+				}
+				maxEnd++
+			}
+			matched := false
+			for end := maxEnd; end >= start+2; end-- {
+				joined, ranges := joinConvertedWordsWindow(pg.Words, start, end, false)
+				pr, sp, ok := findTokenPairForWindow(joined, ranges)
+				if !ok && windowHasTrailingHyphen(pg.Words, start, end) {
+					joined, ranges = joinConvertedWordsWindow(pg.Words, start, end, true)
+					pr, sp, ok = findTokenPairForWindow(joined, ranges)
+				}
+				if ok {
+					prefix := joined[:sp[0]]
+					suffix := joined[sp[1]:]
+					for k := start; k < end; k++ {
+						usedWord[k] = true
+						pg.Words[k].Text = pr.tok
+					}
+					if prefix != "" {
+						pg.Words[start].Text = repStr(prefix) + pr.tok
+					}
+					if suffix != "" {
+						pg.Words[end-1].Text = pr.tok + repStr(suffix)
+					}
+					start = end - 1
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				pg.Words[start].Text = repStr(pg.Words[start].Text)
+			}
 		}
 		for i := range pg.TablesDetail {
 			for r := range pg.TablesDetail[i].Rows {
@@ -1878,6 +2050,7 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 			pg.Footnotes[i].Text = repStr(pg.Footnotes[i].Text)
 		}
 		for i := range pg.Captions {
+			pg.Captions[i].Label = repStr(pg.Captions[i].Label)
 			pg.Captions[i].Text = repStr(pg.Captions[i].Text)
 		}
 		for i := range pg.Barcodes {
@@ -1899,6 +2072,14 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 		}
 		for i := range pg.DiagonalTexts {
 			pg.DiagonalTexts[i].Text = repStr(pg.DiagonalTexts[i].Text)
+		}
+	}
+	for mi := range rep.MergedTables {
+		mt := &rep.MergedTables[mi]
+		for r := range mt.Rows {
+			for c := range mt.Rows[r] {
+				mt.Rows[r][c] = repStr(mt.Rows[r][c])
+			}
 		}
 	}
 }
@@ -2029,6 +2210,20 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	// Optional 4-point projective perspective dewarping for angled phone photos.
 	if opts.DewarpPerspective {
 		if warped, applied := dewarpPerspectivePage(img); applied && warped != nil {
+			wb := warped.Bounds()
+			nw, nh := wb.Dx(), wb.Dy()
+			if nw > 0 && nh > 0 && res.pageW > 0 && res.pageH > 0 {
+				longPt := math.Max(res.pageW, res.pageH)
+				if nw >= nh {
+					res.pageW = longPt
+					res.pageH = longPt * float64(nh) / float64(nw)
+				} else {
+					res.pageH = longPt
+					res.pageW = longPt * float64(nw) / float64(nh)
+				}
+				effDPI = float64(nw) * 72.0 / res.pageW
+				res.report.EffectiveDPI = effDPI
+			}
 			img = warped
 			res.report.Dewarped = true
 			hybridCandidate = false
@@ -2338,7 +2533,7 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 				allLines = append(allLines, pr.lines...)
 			}
 			if adv := detectAdvancedFormFields(img, allLines, sl, layout.formFields, sx, sy, res.pageW, res.pageH); len(adv) > 0 {
-				layout.formFields = append(layout.formFields, adv...)
+				layout.formFields = mergeAdvancedFormFields(layout.formFields, adv)
 			}
 		}
 		layout.formFields = orderFormFieldsForTabNavigation(layout.formFields, res.pageW)
@@ -2599,19 +2794,34 @@ func registerPageMediaOnDoc(doc *Document, res *convertedPageData, opts ScanConv
 	return nil
 }
 
+// packBitonalMaskNRGBA thresholds img into a 1-byte-per-pixel binary mask
+// (1 = ink where lum < threshold, 0 = white paper, length w*h) matching
+// encodeJBIG2GenericMMR's contract.
 func packBitonalMaskNRGBA(img *image.NRGBA, threshold uint8) ([]byte, int, int) {
+	if img == nil {
+		return nil, 0, 0
+	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	rowBytes := (w + 7) / 8
-	mask := make([]byte, rowBytes*h)
+	if w <= 0 || h <= 0 {
+		return nil, w, h
+	}
+	mask := make([]byte, w*h)
 	for y := 0; y < h; y++ {
-		sRow := (b.Min.Y+y-img.Rect.Min.Y)*img.Stride + (b.Min.X-img.Rect.Min.X)*4
-		dRow := y * rowBytes
+		sRow := img.PixOffset(b.Min.X, b.Min.Y+y)
+		dRow := y * w
 		for x := 0; x < w; x++ {
 			o := sRow + x*4
-			lum := uint8((299*int(img.Pix[o]) + 587*int(img.Pix[o+1]) + 114*int(img.Pix[o+2]) + 500) / 1000)
+			r, g, bl, a := img.Pix[o], img.Pix[o+1], img.Pix[o+2], img.Pix[o+3]
+			if a != 255 {
+				ia := uint32(255 - a)
+				r = uint8((uint32(r)*uint32(a) + 255*ia + 127) / 255)
+				g = uint8((uint32(g)*uint32(a) + 255*ia + 127) / 255)
+				bl = uint8((uint32(bl)*uint32(a) + 255*ia + 127) / 255)
+			}
+			lum := uint8((299*int(r) + 587*int(g) + 114*int(bl) + 500) / 1000)
 			if lum < threshold {
-				mask[dRow+(x>>3)] |= 1 << (7 - uint(x&7))
+				mask[dRow+x] = 1
 			}
 		}
 	}
@@ -2702,7 +2912,24 @@ func emitDigitalEmbeddedImageOverlay(doc *Document, p *Page, words []OCRLayoutWo
 	}
 }
 
-func emitDiagonalTexts(doc *Document, p *Page, items []ConvertedDiagonalText, fm *scanFontManager, mode ConvertMode) {
+func diagonalTextOverlapsFigure(it ConvertedDiagonalText, figs []extractedFigure) bool {
+	if len(figs) == 0 || it.W <= 0 || it.H <= 0 {
+		return false
+	}
+	area := it.W * it.H
+	for _, f := range figs {
+		ox0 := math.Max(it.X, f.x)
+		oy0 := math.Max(it.Y, f.y)
+		ox1 := math.Min(it.X+it.W, f.x+f.w)
+		oy1 := math.Min(it.Y+it.H, f.y+f.h)
+		if ox1 > ox0 && oy1 > oy0 && ((ox1-ox0)*(oy1-oy0))/area >= 0.25 {
+			return true
+		}
+	}
+	return false
+}
+
+func emitDiagonalTexts(doc *Document, p *Page, items []ConvertedDiagonalText, fm *scanFontManager, mode ConvertMode, tagPDF bool, figures []extractedFigure) {
 	if doc == nil || p == nil || len(items) == 0 || fm == nil {
 		return
 	}
@@ -2719,19 +2946,46 @@ func emitDiagonalTexts(doc *Document, p *Page, items []ConvertedDiagonalText, fm
 		if sz <= 0 {
 			sz = math.Max(8, math.Min(36, it.H*0.5))
 		}
-		rad := -it.AngleDeg * math.Pi / 180.0
+		textW := 0.0
+		for _, r := range runs {
+			textW += r.font.TextWidth(r.text, sz)
+		}
+		// Mathematical CCW angleDeg maps directly to PDF (+x right, +y up) CCW rotation.
+		rad := it.AngleDeg * math.Pi / 180.0
 		cosA := math.Cos(rad)
 		sinA := math.Sin(rad)
 		cx := it.X + it.W*0.5
 		cyPDF := p.flip(it.Y + it.H*0.5)
+		halfW := 0.5 * textW
+		halfCap := 0.35 * sz
+		tx := cx - halfW*cosA + halfCap*sinA
+		ty := cyPDF - halfW*sinA - halfCap*cosA
+
+		// Diagonal text is not inpainted from raster backdrops in Searchable or
+		// Editable mode (nor from extracted figures in Rebuild mode), so emit
+		// invisible 3 Tr text whenever the backdrop still displays the ink.
+		invisible := mode != ConvertRebuild || diagonalTextOverlapsFigure(it, figures)
+
+		if tagPDF {
+			mcid := p.nextMCID
+			p.nextMCID++
+			p.op("/P << /MCID %d >> BDC", mcid)
+			doc.structElems = append(doc.structElems, docStructElem{
+				role:       "P",
+				page:       p,
+				mcid:       mcid,
+				actualText: txt,
+			})
+		}
+
 		var b strings.Builder
 		b.WriteString("q BT ")
-		if mode == ConvertSearchable {
+		if invisible {
 			b.WriteString("3 Tr ")
 		} else {
 			b.WriteString("0 0 0 rg ")
 		}
-		fmt.Fprintf(&b, "%s %s %s %s %s %s Tm", fl(cosA), fl(sinA), fl(-sinA), fl(cosA), fl(cx), fl(cyPDF))
+		fmt.Fprintf(&b, "%s %s %s %s %s %s Tm", fl(cosA), fl(sinA), fl(-sinA), fl(cosA), fl(tx), fl(ty))
 		var lastFont *Font
 		for _, r := range runs {
 			if r.font != lastFont {
@@ -2741,8 +2995,15 @@ func emitDiagonalTexts(doc *Document, p *Page, items []ConvertedDiagonalText, fm
 			}
 			fmt.Fprintf(&b, " %s", encodeCleanTj(doc, r.font, r.text))
 		}
+		if invisible {
+			b.WriteString(" 0 Tr")
+		}
 		b.WriteString(" ET Q")
 		p.op("%s", b.String())
+
+		if tagPDF {
+			p.op("EMC")
+		}
 	}
 }
 
@@ -3048,7 +3309,7 @@ func prepareBackdropEncodingCached(res *convertedPageData, img *image.NRGBA, eff
 			return
 		}
 	}
-	if !opts.NoBitonalCCITT && quality == 0 && !res.report.WatermarkCleaned {
+	if (!opts.NoBitonalCCITT || opts.JBIG2) && quality == 0 && !res.report.WatermarkCleaned {
 		bitonal := false
 		if cache != nil && !downsampled {
 			bitonal = cache.bitonalOK && cache.highChromaPixels < 64 &&
@@ -3345,7 +3606,16 @@ func emitPageBackdrop(doc *Document, p *Page, res convertedPageData, opts ScanCo
 	case len(res.backdropJPEG) > 0:
 		im, err = doc.AddImageReader(bytes.NewReader(res.backdropJPEG))
 	case res.backdropBitonal != nil:
-		im, err = doc.AddImageBitonalCCITT(res.backdropBitonal, 128)
+		if opts.JBIG2 {
+			mask, mw, mh := packBitonalMaskNRGBA(res.backdropBitonal, 128)
+			if jImg, jerr := addJBIG2MaskImage(doc, mask, mw, mh); jerr == nil {
+				im = &jImg
+			} else {
+				im, err = doc.AddImageBitonalCCITT(res.backdropBitonal, 128)
+			}
+		} else {
+			im, err = doc.AddImageBitonalCCITT(res.backdropBitonal, 128)
+		}
 	case res.backdropGray != nil:
 		im, err = doc.AddImage(res.backdropGray)
 	case res.backdropImg != nil:
@@ -3519,9 +3789,9 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 					naturalW += run.font.TextWidth(run.text, fontSize)
 				}
 			}
-		} else {
-			// Mixed-style RTL line: emit spans right-to-left visually and shape
-			// each RTL span contextually.
+		} else if isRTLBaseDirection(fullLogical) {
+			// Mixed-style RTL-base line: emit spans right-to-left visually and
+			// shape each RTL span contextually.
 			for si := len(line.spans) - 1; si >= 0; si-- {
 				sp := line.spans[si]
 				txt := sp.text
@@ -3530,6 +3800,25 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 				}
 				if si < len(line.spans)-1 {
 					txt = " " + txt
+				}
+				for _, run := range fm.splitByFont(sp.style, txt) {
+					segs = append(segs, seg{font: run.font, text: run.text, color: sp.color, fontSize: fontSize})
+					naturalW += run.font.TextWidth(run.text, fontSize)
+				}
+			}
+		} else {
+			// Mixed-style LTR-base line containing styled RTL spans: keep LTR
+			// span emission order while shaping each embedded RTL span.
+			for si, sp := range line.spans {
+				txt := sp.text
+				if visual, isRTL := shapeVisualRTLText(txt, fontHasGlyph(sp.style)); isRTL && visual != "" {
+					txt = visual
+				}
+				if si > 0 {
+					joined := joinSpanWords(line.spans[si-1].text, sp.text)
+					if strings.HasPrefix(joined, line.spans[si-1].text+" ") {
+						txt = " " + txt
+					}
 				}
 				for _, run := range fm.splitByFont(sp.style, txt) {
 					segs = append(segs, seg{font: run.font, text: run.text, color: sp.color, fontSize: fontSize})
@@ -3677,18 +3966,60 @@ func encodeCleanTj(doc *Document, f *Font, s string) string {
 	return b.String()
 }
 
-func applyPreservedPageBoxes(p *Page, boxes PageBoxes) {
+// isRTLBaseDirection reports whether the first strong directional rune in s
+// (per UAX #9 P2/P3) is right-to-left (Arabic/Hebrew).
+func isRTLBaseDirection(s string) bool {
+	for _, r := range s {
+		switch classifyBidiRune(r) {
+		case bidiL:
+			return false
+		case bidiR, bidiAL:
+			return true
+		}
+	}
+	return false
+}
+
+// transformPreservedPageBox transforms a source PDF page box (CropBox, TrimBox,
+// BleedBox, ArtBox) by (-MediaBox.LLX, -MediaBox.LLY) and source page /Rotate
+// into the normalized upright coordinate space created by Document.ImportPage.
+func transformPreservedPageBox(b, mb Box, rotate int) Box {
+	b = b.Normalized()
+	mb = mb.Normalized()
+	w, h := mb.Width(), mb.Height()
+	if w <= 0 || h <= 0 {
+		return b
+	}
+	ox, oy := mb.LLX, mb.LLY
+	rot := ((rotate % 360) + 360) % 360
+	var m matrix
+	switch rot {
+	case 90:
+		m = matrix{0, -1, 1, 0, -oy, w + ox}
+	case 180:
+		m = matrix{-1, 0, 0, -1, w + ox, h + oy}
+	case 270:
+		m = matrix{0, 1, -1, 0, h + oy, -ox}
+	default:
+		m = matrix{1, 0, 0, 1, -ox, -oy}
+	}
+	x1, y1 := m.apply(b.LLX, b.LLY)
+	x2, y2 := m.apply(b.URX, b.URY)
+	return Box{LLX: x1, LLY: y1, URX: x2, URY: y2}.Normalized()
+}
+
+func applyPreservedPageBoxes(p *Page, boxes PageBoxes, rotate int) {
 	if boxes.CropBox != nil {
-		p.SetCropBox(*boxes.CropBox)
+		p.SetCropBox(transformPreservedPageBox(*boxes.CropBox, boxes.MediaBox, rotate))
 	}
 	if boxes.BleedBox != nil {
-		p.SetBleedBox(*boxes.BleedBox)
+		p.SetBleedBox(transformPreservedPageBox(*boxes.BleedBox, boxes.MediaBox, rotate))
 	}
 	if boxes.TrimBox != nil {
-		p.SetTrimBox(*boxes.TrimBox)
+		p.SetTrimBox(transformPreservedPageBox(*boxes.TrimBox, boxes.MediaBox, rotate))
 	}
 	if boxes.ArtBox != nil {
-		p.SetArtBox(*boxes.ArtBox)
+		p.SetArtBox(transformPreservedPageBox(*boxes.ArtBox, boxes.MediaBox, rotate))
 	}
 	if boxes.UserUnit > 0 && boxes.UserUnit != 1 {
 		p.SetUserUnit(boxes.UserUnit)

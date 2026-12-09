@@ -1237,6 +1237,11 @@ func detectExtraFormFields(img *image.NRGBA, sl *structuralLines, blocks []Conve
 	for _, f := range existing {
 		if f.name != "" {
 			usedNames[f.name]++
+			if f.kind == "radio" {
+				if idx := strings.IndexByte(f.name, ':'); idx > 0 {
+					usedNames[f.name[:idx]]++
+				}
+			}
 		}
 	}
 	uniqueName := func(base, fallback string) string {
@@ -1244,11 +1249,12 @@ func detectExtraFormFields(img *image.NRGBA, sl *structuralLines, blocks []Conve
 		if s == "" {
 			s = fallback
 		}
-		usedNames[s]++
-		if usedNames[s] == 1 {
-			return s
+		cand := s
+		for suffix := 2; usedNames[cand] > 0; suffix++ {
+			cand = fmt.Sprintf("%s_%d", s, suffix)
 		}
-		return fmt.Sprintf("%s_%d", s, usedNames[s])
+		usedNames[cand]++
+		return cand
 	}
 
 	var out []detectedFormField
@@ -1419,6 +1425,7 @@ func detectRadioButtonGroups(img *image.NRGBA, blocks []ConvertedBlock, scaleX, 
 		usedNames[grpName]++
 
 		seenOpt := make(map[string]int, len(grp))
+		hasSelected := false
 		for idx, item := range grp {
 			opt := sanitizeFieldName(item.label)
 			if opt == "" {
@@ -1428,9 +1435,20 @@ func detectRadioButtonGroups(img *image.NRGBA, blocks []ConvertedBlock, scaleX, 
 			if strings.EqualFold(opt, "off") {
 				opt = "option_off"
 			}
+			baseOpt := opt
+			for suffix := 2; seenOpt[opt] > 0; suffix++ {
+				opt = fmt.Sprintf("%s_%d", baseOpt, suffix)
+			}
 			seenOpt[opt]++
-			if seenOpt[opt] > 1 {
-				opt = fmt.Sprintf("%s_%d", opt, seenOpt[opt])
+			fullName := grpName + ":" + opt
+			usedNames[fullName]++
+			sel := item.selected
+			if sel {
+				if hasSelected {
+					sel = false
+				} else {
+					hasSelected = true
+				}
 			}
 			sz := math.Max(item.w, item.h)
 			if sz < 7 {
@@ -1440,13 +1458,13 @@ func detectRadioButtonGroups(img *image.NRGBA, blocks []ConvertedBlock, scaleX, 
 				sz = 20
 			}
 			fields = append(fields, detectedFormField{
-				name:     grpName + ":" + opt,
+				name:     fullName,
 				kind:     "radio",
 				x:        item.x,
 				y:        item.y,
 				w:        sz,
 				h:        sz,
-				selected: item.selected,
+				selected: sel,
 			})
 		}
 	}

@@ -474,7 +474,7 @@ func TestKeepOnlyKeepsWhatIsShown(t *testing.T) {
 			10: "<< /Type /OCG /Name (Visible) >>",
 			11: kstream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceRGB", "\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00"),
 			12: "<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Border [0 0 0] /Dest [3 0 R /Fit] >>",
-			13: "<< /Type /Annot /Subtype /Link /Rect [0 20 10 30] /A << /S /URI /URI (https://celatum.ch/) >> >>",
+			13: "<< /Type /Annot /Subtype /Link /Rect [0 20 10 30] /A << /S /URI /URI (https://example.com/) >> >>",
 		},
 	}
 	src := f.pdf()

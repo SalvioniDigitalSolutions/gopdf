@@ -1810,17 +1810,19 @@ func decodeDataMatrixPayload(data []byte) (string, bool) {
 		case modeEDIFACT:
 			for pos < len(data) {
 				rem := len(data) - pos
-				nBytes := min(4, rem)
+				nBytes := min(3, rem)
 				var bits24 uint32
 				for i := 0; i < nBytes; i++ {
 					bits24 = (bits24 << 8) | uint32(data[pos+i])
 				}
-				bits24 <<= uint(8 * (4 - nBytes))
-				pos += nBytes
+				bits24 <<= uint(8 * (3 - nBytes))
+				nChars := min(4, (nBytes*8)/6)
+				consumed := nBytes
 				unlatched := false
-				for k := 0; k < 4; k++ {
+				for k := 0; k < nChars; k++ {
 					c := byte((bits24 >> uint(18-6*k)) & 0x3F)
 					if c == 31 {
+						consumed = ((k+1)*6 + 7) / 8
 						unlatched = true
 						mode = modeASCII
 						break
@@ -1830,6 +1832,7 @@ func decodeDataMatrixPayload(data []byte) (string, bool) {
 					}
 					out.WriteByte(c)
 				}
+				pos += consumed
 				if unlatched {
 					break
 				}
@@ -2747,8 +2750,7 @@ func decodePDF417DataCodewords(cw []int, ecCount int) (string, bool) {
 	mode := compText
 	pos := 0
 
-	decodeTextSub := func(codes []int) {
-		sub := subAlpha
+	decodeTextSub := func(codes []int, sub int) int {
 		shift := -1 // -1 none, subAlpha, or subPunct
 		for _, v := range codes {
 			cur := sub
@@ -2807,6 +2809,7 @@ func decodePDF417DataCodewords(cw []int, ecCount int) (string, bool) {
 				}
 			}
 		}
+		return sub
 	}
 
 	decodeNumericChunk := func(chunk []int) bool {
@@ -2832,6 +2835,7 @@ func decodePDF417DataCodewords(cw []int, ecCount int) (string, bool) {
 	for pos < len(data) {
 		switch mode {
 		case compText:
+			sub := subAlpha
 			var subCodes []int
 			for pos < len(data) {
 				c := data[pos]
@@ -2839,8 +2843,9 @@ func decodePDF417DataCodewords(cw []int, ecCount int) (string, bool) {
 					subCodes = append(subCodes, c/30, c%30)
 					pos++
 				} else if c == 913 {
-					// Byte shift: flush pending text, emit single byte, stay in Text.
-					decodeTextSub(subCodes)
+					// Byte shift: flush pending text while preserving the active
+					// Text sub-mode, emit single byte, stay in Text.
+					sub = decodeTextSub(subCodes, sub)
 					subCodes = subCodes[:0]
 					pos++
 					if pos >= len(data) || data[pos] > 255 {
@@ -2852,7 +2857,7 @@ func decodePDF417DataCodewords(cw []int, ecCount int) (string, bool) {
 					break
 				}
 			}
-			decodeTextSub(subCodes)
+			decodeTextSub(subCodes, sub)
 			if pos < len(data) {
 				c := data[pos]
 				pos++
@@ -2888,8 +2893,15 @@ func decodePDF417DataCodewords(cw []int, ecCount int) (string, bool) {
 				pos++
 			}
 			seg := data[start:pos]
+			limit := len(seg)
+			if mode == compByte && limit >= 5 && limit%5 == 0 {
+				// Latch 901 signals byte length is not a multiple of 6; when
+				// len(seg) is a multiple of 5, the final 5 codewords encode
+				// 5 literal bytes rather than a 6-byte base-900 block.
+				limit -= 5
+			}
 			i := 0
-			for i+5 <= len(seg) {
+			for i+5 <= limit {
 				var v uint64
 				for k := 0; k < 5; k++ {
 					v = v*900 + uint64(seg[i+k])
@@ -3329,7 +3341,7 @@ func assembleAndDecodePDF417(hits []pdf417RowHit, dataCols int) (string, bool) {
 	}
 	ecCount := 1 << uint(ecLevel+1)
 	totalSlots := numRows * dataCols
-	if ecCount >= totalSlots {
+	if totalSlots > 928 || ecCount >= totalSlots {
 		return "", false
 	}
 

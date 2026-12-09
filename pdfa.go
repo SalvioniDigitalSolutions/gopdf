@@ -86,6 +86,140 @@ func (d *Document) pdfaCheck() error {
 				"of using one of the standard fourteen", d.pdfa, name)
 		}
 	}
+	// Also verify fonts on imported/edited pages (p.ownResources) and imported
+	// Form XObjects (d.xobjects), descending recursively into nested forms.
+	seenRaw := make(map[int]bool)
+	seenStreams := make(map[*rawStream]bool)
+	for _, p := range d.pages {
+		if p != nil && p.ownResources != nil {
+			if err := d.checkRawResourcesFontsEmbedded(p.ownResources, seenRaw, seenStreams, 0); err != nil {
+				return err
+			}
+		}
+	}
+	for _, xo := range d.xobjects {
+		if xo != nil && xo.resources != nil {
+			if err := d.checkRawResourcesFontsEmbedded(xo.resources, seenRaw, seenStreams, 0); err != nil {
+				return err
+			}
+		}
+	}
+
+	part, _, _, _ := pdfaExtendedPartConfRev(d.pdfa)
+	if part == "1" {
+		for _, a := range d.alphas {
+			if a.fill < 0.999999 || a.stroke < 0.999999 {
+				return fmt.Errorf("gopdf: a PDF/A-%s document cannot use transparency (opacity < 1)", d.pdfa)
+			}
+		}
+		for _, img := range d.images {
+			if img != nil && img.hasSoftMask() {
+				return fmt.Errorf("gopdf: a PDF/A-%s document cannot embed images with soft masks", d.pdfa)
+			}
+		}
+		if len(d.attachments) > 0 {
+			return fmt.Errorf("gopdf: a PDF/A-%s document cannot contain embedded file attachments", d.pdfa)
+		}
+	}
+	return nil
+}
+
+func (d *Document) resolveRaw(v any) any {
+	for depth := 0; depth < 32; depth++ {
+		rr, ok := v.(rawRef)
+		if !ok {
+			return v
+		}
+		idx := int(rr)
+		if idx < 0 || idx >= len(d.raw) {
+			return nil
+		}
+		v = d.raw[idx]
+	}
+	return nil
+}
+
+func (d *Document) rawFontIsEmbedded(dict Dict) bool {
+	target := dict
+	if d.resolveRaw(dict["Subtype"]) == Name("Type0") {
+		desc, ok := d.resolveRaw(dict["DescendantFonts"]).(Array)
+		if !ok || len(desc) == 0 {
+			return false
+		}
+		if sub, ok := d.resolveRaw(desc[0]).(Dict); ok {
+			target = sub
+		}
+	}
+	if d.resolveRaw(target["Subtype"]) == Name("Type3") {
+		return true
+	}
+	fd, ok := d.resolveRaw(target["FontDescriptor"]).(Dict)
+	if !ok {
+		return false
+	}
+	for _, key := range []Name{"FontFile", "FontFile2", "FontFile3"} {
+		if _, ok := d.resolveRaw(fd[key]).(*rawStream); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Document) checkRawResourcesFontsEmbedded(resObj any, seenRaw map[int]bool, seenStreams map[*rawStream]bool, depth int) error {
+	if depth > 16 || resObj == nil {
+		return nil
+	}
+	res, ok := d.resolveRaw(resObj).(Dict)
+	if !ok {
+		return nil
+	}
+	if fonts, ok := d.resolveRaw(res["Font"]).(Dict); ok {
+		for _, name := range sortedKeys(fonts) {
+			entry := fonts[name]
+			if rr, isRef := entry.(rawRef); isRef {
+				if seenRaw[int(rr)] {
+					continue
+				}
+				seenRaw[int(rr)] = true
+			}
+			fd, ok := d.resolveRaw(entry).(Dict)
+			if !ok {
+				continue
+			}
+			if !d.rawFontIsEmbedded(fd) {
+				base := string(name)
+				if bf, ok := d.resolveRaw(fd["BaseFont"]).(Name); ok && bf != "" {
+					base = string(bf)
+				}
+				return fmt.Errorf("gopdf: a PDF/A-%s document must embed every font, "+
+					"and imported font /%s (%s) is not embedded", d.pdfa, name, base)
+			}
+		}
+	}
+	if xobjs, ok := d.resolveRaw(res["XObject"]).(Dict); ok {
+		for _, xk := range sortedKeys(xobjs) {
+			entry := xobjs[xk]
+			if rr, isRef := entry.(rawRef); isRef {
+				if seenRaw[int(rr)] {
+					continue
+				}
+				seenRaw[int(rr)] = true
+			}
+			stm, ok := d.resolveRaw(entry).(*rawStream)
+			if !ok || stm == nil || seenStreams[stm] {
+				continue
+			}
+			if d.resolveRaw(stm.dict["Subtype"]) != Name("Form") {
+				continue
+			}
+			seenStreams[stm] = true
+			if stm.dict["Resources"] != nil {
+				if err := d.checkRawResourcesFontsEmbedded(stm.dict["Resources"], seenRaw, seenStreams, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -284,12 +418,17 @@ func checkOutputIntentsProfile(r *Reader, add func(page int, rule, detail string
 		add(-1, "the file must declare an output intent", "the catalog has none")
 		return
 	}
+	hasPDFA1Intent := false
 	hasValidProfile := false
 	for _, it := range intents {
 		d, ok := r.resolve(it).(Dict)
 		if !ok {
 			continue
 		}
+		if s, ok := r.resolve(d["S"]).(Name); !ok || s != Name("GTS_PDFA1") {
+			continue
+		}
+		hasPDFA1Intent = true
 		profRef, exists := d["DestOutputProfile"]
 		if !exists {
 			continue
@@ -306,8 +445,12 @@ func checkOutputIntentsProfile(r *Reader, add func(page int, rule, detail string
 		hasValidProfile = true
 		break
 	}
+	if !hasPDFA1Intent {
+		add(-1, "the output intent must declare /S /GTS_PDFA1", "no OutputIntent has /S /GTS_PDFA1")
+		return
+	}
 	if !hasValidProfile {
-		add(-1, "the output intent must embed a /DestOutputProfile ICC profile", "no OutputIntent carries a valid /DestOutputProfile stream")
+		add(-1, "the output intent must embed a /DestOutputProfile ICC profile", "no GTS_PDFA1 OutputIntent carries a valid /DestOutputProfile stream")
 	}
 }
 
@@ -331,13 +474,14 @@ func pdfaXMP(level PDFAConformance) string {
 	if level == "" {
 		return ""
 	}
-	switch level {
-	case PDFA1b, PDFA4, PDFA4f, PDFA4e:
+	part, conf, _, _ := pdfaExtendedPartConfRev(level)
+	if part == "1" || part == "4" {
 		return pdfaExtendedXMP(level)
 	}
-	part, conf := pdfaPartConformance(level)
 	if part == "" {
 		part, conf = "2", "B"
+	} else if conf == "" {
+		conf = "B"
 	}
 	return fmt.Sprintf(
 		"   <pdfaid:part xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\">%s"+
@@ -407,8 +551,8 @@ func (i PDFAIssue) String() string {
 // the things that actually go wrong — a font that is not embedded, an
 // encrypted file, a reference to something outside the document.
 func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
-	switch level {
-	case PDFA1b, PDFA4, PDFA4f, PDFA4e:
+	wantPart, wantConf, _, _ := pdfaExtendedPartConfRev(level)
+	if wantPart == "1" || wantPart == "4" {
 		return checkPDFAExtended(r, level)
 	}
 	var out []PDFAIssue
@@ -416,9 +560,8 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 		out = append(out, PDFAIssue{Rule: rule, Detail: detail, Page: page})
 	}
 
-	wantPart, wantConf := pdfaPartConformance(level)
-	requireToUnicode := level == PDFA2u || level == PDFA3u || level == PDFA2a || level == PDFA3a || wantConf == "U" || wantConf == "A"
-	requireAccessible := level == PDFA2a || level == PDFA3a || wantConf == "A"
+	requireToUnicode := wantConf == "U" || wantConf == "A"
+	requireAccessible := wantConf == "A"
 
 	if r.IsEncrypted() {
 		add(-1, "the file must not be encrypted", "it is")
@@ -462,48 +605,12 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 			add(-1, "PDF/A Level A requires a primary document /Lang", "catalog has no /Lang")
 		}
 	}
-	// An action that reaches outside the document is exactly what the
-	// profile is for keeping out.
-	if r.Catalog()["OpenAction"] != nil {
-		if d, ok := r.resolve(r.Catalog()["OpenAction"]).(Dict); ok {
-			if s := r.resolve(d["S"]); s == Name("Launch") || s == Name("JavaScript") ||
-				s == Name("URI") {
-				add(-1, "the file must not act on being opened", fmt.Sprint(s))
-			}
-		}
-	}
-	if names, ok := r.resolve(r.Catalog()["Names"]).(Dict); ok {
-		if names["JavaScript"] != nil {
-			add(-1, "the file must not carry scripts", "it has a JavaScript tree")
-		}
-	}
+	// Disallowed actions & scripts across Catalog, Pages, and Annotations.
+	checkPDFAActions(r, add)
 
-	// Every font on every page has to travel with the file.
-	seen := map[string]bool{}
-	for page := 0; page < len(r.pages); page++ {
-		res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
-		fonts, _ := r.resolve(res["Font"]).(Dict)
-		for name, v := range fonts {
-			d, ok := r.resolve(v).(Dict)
-			if !ok {
-				continue
-			}
-			base := baseFontName(r, d)
-			key := fmt.Sprint(page, name, base)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if !fontIsEmbedded(r, d) {
-				add(page, "every font must be embedded",
-					fmt.Sprintf("/%s is %s, which the file does not carry", name, base))
-			}
-			if requireToUnicode && !fontHasToUnicode(r, d) {
-				add(page, "every font must map its glyphs to characters",
-					fmt.Sprintf("/%s has no ToUnicode map", name))
-			}
-		}
-	}
+	// Every font on every page (including nested Form XObjects) must travel
+	// with the file.
+	checkPageFontsExtended(r, requireToUnicode, add)
 
 	// PDF/A-3 (ISO 19005-3): every associated file in /AF must declare
 	// /AFRelationship on its /Filespec and a MIME /Subtype on its

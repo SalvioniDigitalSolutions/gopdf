@@ -1028,3 +1028,159 @@ func TestRecognizeCrop(t *testing.T) {
 		}
 	})
 }
+
+func TestParseTSVQuotesAndWordLevelFiltering(t *testing.T) {
+	// Words starting with quotes or containing unpaired quotes must NEVER swallow
+	// subsequent TSV rows, and non-word rows (level != 5) must be skipped even
+	// if column 12 is non-empty.
+	const tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\r\n" +
+		"4\t1\t1\t1\t1\t0\t0\t0\t500\t30\t-1\tLINE_SHOULD_SKIP\r\n" +
+		"5\t1\t1\t1\t1\t1\t10\t20\t90\t18\t95.0\t\"Confidential\"\r\n" +
+		"5\t1\t1\t1\t1\t2\t110\t20\t45\t18\t92.0\t\"Ada\r\n" +
+		"5\t1\t1\t1\t1\t3\t165\t20\t12\t18\t88.0\t\"\r\n" +
+		"5\t1\t1\t1\t2\t1\t10\t50\t75\t18\t97.5\tLovelace\r\n" +
+		"5\t1\t1\t1\t2\t2\t95\t50\t60\t18\t91.0\tEnd\"\r\n"
+
+	got, err := parseTSVLayout(strings.NewReader(tsv))
+	if err != nil {
+		t.Fatalf("parseTSVLayout: %v", err)
+	}
+	want := []string{`"Confidential"`, `"Ada`, `"`, `Lovelace`, `End"`}
+	if len(got) != len(want) {
+		t.Fatalf("got %d words (%+v), want %d", len(got), got, len(want))
+	}
+	for i, w := range want {
+		if got[i].Text != w {
+			t.Errorf("word[%d].Text = %q, want %q", i, got[i].Text, w)
+		}
+	}
+	if got[3].Line != 2 || got[3].WordNum != 1 {
+		t.Errorf("subsequent row hierarchy corrupted: %+v", got[3])
+	}
+}
+
+func TestLanguageValidation(t *testing.T) {
+	valid := []string{"eng", "deu", "chi_sim", "chi_tra", "en-US", "auto", "deu_frak", "lang2"}
+	for _, tok := range valid {
+		if err := validateLanguageToken(tok); err != nil {
+			t.Errorf("validateLanguageToken(%q) unexpectedly failed: %v", tok, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"-l",
+		"--psm",
+		"-c",
+		"../eng",
+		"..",
+		"eng/foo",
+		`eng\foo`,
+		"eng deu",
+		" eng",
+		"eng\nfoo",
+		"eng+deu",
+		"eng;id",
+	}
+	for _, tok := range invalid {
+		if err := validateLanguageToken(tok); err == nil {
+			t.Errorf("validateLanguageToken(%q) unexpectedly succeeded", tok)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		bin := filepath.Join(t.TempDir(), "fake-tess.sh")
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{"-c", "../evil", "eng deu", "a/b"} {
+			if _, err := New(Options{Binary: bin, Languages: []string{bad}}); err == nil {
+				t.Errorf("New with invalid language %q succeeded, want error", bad)
+			}
+		}
+
+		eng, err := New(Options{Binary: bin, Languages: []string{"eng"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		img := image.NewRGBA(image.Rect(0, 0, 20, 20))
+		if _, err := eng.RecognizeWithLanguagesContext(context.Background(), img, []string{"-c"}); err == nil {
+			t.Error("RecognizeWithLanguagesContext accepted invalid '-c' language")
+		}
+	}
+}
+
+func TestSafeInputPath(t *testing.T) {
+	got := safeInputPath("-leading-dash.png")
+	if strings.HasPrefix(got, "-") {
+		t.Errorf("safeInputPath returned leading-dash path: %q", got)
+	}
+	if !filepath.IsAbs(got) && !strings.HasPrefix(got, "."+string(filepath.Separator)) {
+		t.Errorf("safeInputPath expected absolute or ./-prefixed path, got: %q", got)
+	}
+}
+
+func TestInstalledLanguagesRetriesAfterTransientErrorAndRespectsContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock binary test")
+	}
+
+	dir := t.TempDir()
+	stamp := filepath.Join(dir, "ran_once")
+	script := filepath.Join(dir, "flaky-tess.sh")
+	body := "#!/bin/sh\n" +
+		"if [ ! -f \"" + stamp + "\" ]; then\n" +
+		"  touch \"" + stamp + "\"\n" +
+		"  echo 'transient error' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"printf 'List of available languages (2):\\neng\\ndeu\\n'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(Options{Binary: script, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// First call fails transiently; error must NOT be permanently cached.
+	if _, err := eng.InstalledLanguages(); err == nil {
+		t.Fatal("expected transient error on first InstalledLanguages call")
+	}
+
+	// Second call retries and succeeds.
+	langs, err := eng.InstalledLanguages()
+	if err != nil {
+		t.Fatalf("second InstalledLanguages call failed: %v", err)
+	}
+	if !reflect.DeepEqual(langs, []string{"eng", "deu"}) {
+		t.Fatalf("InstalledLanguages = %v, want [eng deu]", langs)
+	}
+
+	// Once cached, removing the binary still serves cached languages cleanly.
+	_ = os.Remove(script)
+	langs2, err := eng.InstalledLanguages()
+	if err != nil || !reflect.DeepEqual(langs2, []string{"eng", "deu"}) {
+		t.Fatalf("cached InstalledLanguages = (%v, %v), want ([eng deu], nil)", langs2, err)
+	}
+
+	// Context cancellation in installedLanguagesContext must be respected.
+	slowScript := filepath.Join(dir, "slow-list-langs.sh")
+	if err := os.WriteFile(slowScript, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	slowEng, err := New(Options{Binary: slowScript, Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	t0 := time.Now()
+	if _, err := slowEng.installedLanguagesContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("installedLanguagesContext err = %v, want context.DeadlineExceeded", err)
+	}
+	if time.Since(t0) > 3*time.Second {
+		t.Fatalf("installedLanguagesContext cancellation took too long: %s", time.Since(t0))
+	}
+}

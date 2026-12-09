@@ -110,20 +110,24 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 					var v int32
 					if ints[ci] != nil {
 						v = ints[ci][i]
-					} else if floats[ci] != nil {
-						f := floats[ci][i]
-						if f >= 0 {
-							v = int32(f + 0.5)
-						} else {
-							v = -int32(0.5 - f)
+						v64 := int64(v) + int64(shift)
+						if v64 < int64(lo) {
+							v64 = int64(lo)
+						} else if v64 > int64(hi) {
+							v64 = int64(hi)
 						}
+						g.data[gy*g.w+gx] = int32(v64)
+					} else if floats[ci] != nil {
+						g.data[gy*g.w+gx] = jpxFloatToSample(floats[ci][i], lo, hi, shift)
+					} else {
+						v64 := int64(shift)
+						if v64 < int64(lo) {
+							v64 = int64(lo)
+						} else if v64 > int64(hi) {
+							v64 = int64(hi)
+						}
+						g.data[gy*g.w+gx] = int32(v64)
 					}
-					if v += shift; v < lo {
-						v = lo
-					} else if v > hi {
-						v = hi
-					}
-					g.data[gy*g.w+gx] = v
 				}
 			}
 		}
@@ -151,6 +155,34 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 	return img, nil
 }
 
+// jpxFloatToSample rounds a 9/7 DWT floating-point sample, shifts it into the
+// component's unsigned/signed range, and clamps NaN/out-of-range values before
+// converting to int32 so extreme values never wrap.
+func jpxFloatToSample(f float32, lo, hi, shift int32) int32 {
+	fLo := float32(lo - shift)
+	fHi := float32(hi - shift)
+	var v int32
+	switch {
+	case f != f: // NaN
+		v = 0
+	case f <= fLo:
+		v = lo - shift
+	case f >= fHi:
+		v = hi - shift
+	case f >= 0:
+		v = int32(f + 0.5)
+	default:
+		v = -int32(0.5 - f)
+	}
+	v64 := int64(v) + int64(shift)
+	if v64 < int64(lo) {
+		v64 = int64(lo)
+	} else if v64 > int64(hi) {
+		v64 = int64(hi)
+	}
+	return int32(v64)
+}
+
 // hasData reports whether any code-block of the component was sent
 // anything.
 func (tc *jpxTileComp) hasData() bool {
@@ -171,7 +203,7 @@ func (tc *jpxTileComp) hasData() bool {
 // jpxDecodeInto decodes one code-block and writes its coefficients into
 // its sub-band.
 func jpxDecodeInto(t1 *jpxT1, b *jpxBand, blk *jpxBlock, style, roi int) {
-	if !blk.included || len(blk.segs) == 0 || blk.numbps+roi < 1 || blk.numbps+roi > 30 {
+	if !blk.included || len(blk.segs) == 0 || blk.numbps < 1 || roi < 0 || blk.numbps+roi > 30 {
 		return
 	}
 	t1.decodeBlock(blk, b.orient, style, roi)

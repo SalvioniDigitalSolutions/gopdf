@@ -46,15 +46,66 @@ func evalScalarFunction(fn pdfFunction, x float64) float64 {
 	return x
 }
 
+// maxFunctionDepth caps nested function definitions (arrays and stitching
+// sub-functions) so cyclic or deeply nested objects cannot overflow the stack.
+const maxFunctionDepth = 24
+
 // loadFunction reads whatever function an object describes, or an array
 // of them, one per output component.
 func loadFunction(r *Reader, v any) pdfFunction {
-	switch t := r.resolve(v).(type) {
+	return loadFunctionDepth(r, v, 0, nil)
+}
+
+func loadFunctionDepth(r *Reader, v any, depth int, visited map[int]bool) pdfFunction {
+	if depth >= maxFunctionDepth {
+		return nil
+	}
+	var seenRefs []int
+	cur := v
+	for i := 0; i < 32; i++ {
+		ref, ok := cur.(Ref)
+		if !ok {
+			break
+		}
+		if r == nil {
+			return nil
+		}
+		if ref.Num != 0 {
+			if visited[ref.Num] {
+				for _, num := range seenRefs {
+					delete(visited, num)
+				}
+				return nil
+			}
+			if visited == nil {
+				visited = make(map[int]bool)
+			}
+			visited[ref.Num] = true
+			seenRefs = append(seenRefs, ref.Num)
+		}
+		obj, err := r.object(ref.Num)
+		if err != nil {
+			for _, num := range seenRefs {
+				delete(visited, num)
+			}
+			return nil
+		}
+		cur = obj
+	}
+	defer func() {
+		for _, num := range seenRefs {
+			delete(visited, num)
+		}
+	}()
+	if _, stillRef := cur.(Ref); stillRef {
+		return nil
+	}
+	switch t := cur.(type) {
 	case Array:
 		// An array of functions, each giving one component.
 		var parts []pdfFunction
 		for _, e := range t {
-			f := loadFunction(r, e)
+			f := loadFunctionDepth(r, e, depth+1, visited)
 			if f == nil {
 				return nil
 			}
@@ -65,14 +116,21 @@ func loadFunction(r *Reader, v any) pdfFunction {
 		}
 		return &sideBySide{parts: parts}
 	case Dict:
-		return loadFunctionDict(r, t, nil)
+		return loadFunctionDictDepth(r, t, nil, depth, visited)
 	case *rawStream:
-		return loadFunctionDict(r, t.dict, t)
+		return loadFunctionDictDepth(r, t.dict, t, depth, visited)
 	}
 	return nil
 }
 
 func loadFunctionDict(r *Reader, d Dict, stm *rawStream) pdfFunction {
+	return loadFunctionDictDepth(r, d, stm, 0, nil)
+}
+
+func loadFunctionDictDepth(r *Reader, d Dict, stm *rawStream, depth int, visited map[int]bool) pdfFunction {
+	if depth >= maxFunctionDepth {
+		return nil
+	}
 	kind, _ := toInt(r.resolve(d["FunctionType"]))
 	domain := floatArray(r, d["Domain"])
 	switch kind {
@@ -81,7 +139,7 @@ func loadFunctionDict(r *Reader, d Dict, stm *rawStream) pdfFunction {
 	case 2:
 		return loadExponential(r, d, domain)
 	case 3:
-		return loadStitching(r, d, domain)
+		return loadStitching(r, d, domain, depth, visited)
 	case 4:
 		return loadCalculator(r, d, stm, domain)
 	}
@@ -139,13 +197,20 @@ func (f *exponential) eval(t float64) []float64 {
 	if f.n != 1 {
 		x = math.Pow(t, f.n)
 	}
+	if math.IsNaN(x) || math.IsInf(x, 0) {
+		x = 0
+	}
 	n := len(f.c0)
 	if len(f.c1) < n {
 		n = len(f.c1)
 	}
 	out := make([]float64, n)
 	for i := 0; i < n; i++ {
-		out[i] = f.c0[i] + x*(f.c1[i]-f.c0[i])
+		v := f.c0[i] + x*(f.c1[i]-f.c0[i])
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			v = 0
+		}
+		out[i] = v
 	}
 	return out
 }
@@ -159,7 +224,10 @@ type stitching struct {
 	fallback []float64
 }
 
-func loadStitching(r *Reader, d Dict, domain []float64) pdfFunction {
+func loadStitching(r *Reader, d Dict, domain []float64, depth int, visited map[int]bool) pdfFunction {
+	if depth >= maxFunctionDepth {
+		return nil
+	}
 	arr, ok := r.resolve(d["Functions"]).(Array)
 	if !ok || len(arr) == 0 {
 		return nil
@@ -169,7 +237,7 @@ func loadStitching(r *Reader, d Dict, domain []float64) pdfFunction {
 		encode: floatArray(r, d["Encode"]),
 	}
 	for _, e := range arr {
-		sub := loadFunction(r, e)
+		sub := loadFunctionDepth(r, e, depth+1, visited)
 		if sub == nil {
 			return nil
 		}
@@ -181,7 +249,7 @@ func loadStitching(r *Reader, d Dict, domain []float64) pdfFunction {
 
 func (f *stitching) eval(t float64) []float64 {
 	lo, hi := f.d0, f.d1
-	if t < lo {
+	if math.IsNaN(t) || t < lo {
 		t = lo
 	}
 	if t > hi {
@@ -243,22 +311,37 @@ func loadSampled(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunctio
 	sizes := floatArray(r, d["Size"])
 	bps, _ := toInt(r.resolve(d["BitsPerSample"]))
 	rng := floatArray(r, d["Range"])
-	if len(sizes) < 1 || len(sizes) > sampledMaxInputs || bps <= 0 || len(rng) < 2 {
+	if len(sizes) < 1 || len(sizes) > sampledMaxInputs || len(rng) < 2 {
+		return nil
+	}
+	switch bps {
+	case 1, 2, 4, 8, 12, 16, 24, 32:
+	default:
 		return nil
 	}
 	nOut := len(rng) / 2
+	const maxSampledTotal int64 = 1 << 24
+	if int64(nOut) > maxSampledTotal {
+		return nil
+	}
 	f := &sampled{nOut: nOut, rng: rng[:2*nOut]}
-	total := nOut
+	total := int64(nOut)
 	for _, s := range sizes {
+		if math.IsNaN(s) || math.IsInf(s, 0) || s < 1 || s > 1<<20 {
+			return nil
+		}
 		n := int(s)
 		if n <= 0 || n > 1<<20 {
 			return nil
 		}
 		f.sizes = append(f.sizes, n)
-		total *= n
-		if total > 1<<24 {
+		if total > maxSampledTotal/int64(n) {
 			return nil
 		}
+		total *= int64(n)
+	}
+	if uint64(len(data))*8 < uint64(total)*uint64(bps) {
+		return nil
 	}
 	m := len(f.sizes)
 	for i := 0; i < m; i++ {
@@ -282,8 +365,9 @@ func loadSampled(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunctio
 	}
 	max := float64(uint64(1)<<uint(bps) - 1)
 	br := &sampleBits{data: data}
-	f.samples = make([]float64, 0, total)
-	for i := 0; i < total; i++ {
+	totalInt := int(total)
+	f.samples = make([]float64, 0, totalInt)
+	for i := 0; i < totalInt; i++ {
 		v, ok := br.read(bps)
 		if !ok {
 			return nil
@@ -312,17 +396,26 @@ func (f *sampled) evalN(in []float64) []float64 {
 		t := normalize(in[i], f.domain[2*i], f.domain[2*i+1])
 		pos := f.encode[2*i] + t*(f.encode[2*i+1]-f.encode[2*i])
 		last := float64(f.sizes[i] - 1)
-		if pos < 0 {
+		if math.IsNaN(pos) || math.IsInf(pos, -1) || pos < 0 {
 			pos = 0
 		}
-		if pos > last {
+		if math.IsInf(pos, 1) || pos > last {
 			pos = last
 		}
-		lower[i] = int(pos)
-		if lower[i] >= f.sizes[i]-1 && f.sizes[i] > 1 {
-			lower[i] = f.sizes[i] - 2
+		lo := int(pos)
+		if lo < 0 {
+			lo = 0
 		}
-		frac[i] = pos - float64(lower[i])
+		if lo >= f.sizes[i]-1 && f.sizes[i] > 1 {
+			lo = f.sizes[i] - 2
+		} else if lo > f.sizes[i]-1 {
+			lo = f.sizes[i] - 1
+		}
+		lower[i] = lo
+		frac[i] = pos - float64(lo)
+		if math.IsNaN(frac[i]) || math.IsInf(frac[i], 0) {
+			frac[i] = 0
+		}
 	}
 	// The corners of the cell around the point, each weighted by how near
 	// the point is to it.
@@ -342,11 +435,15 @@ func (f *sampled) evalN(in []float64) []float64 {
 			index += at * stride
 			stride *= f.sizes[i]
 		}
-		if weight == 0 {
+		if weight == 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+			continue
+		}
+		base := index * f.nOut
+		if base < 0 || base+f.nOut > len(f.samples) {
 			continue
 		}
 		for c := 0; c < f.nOut; c++ {
-			out[c] += weight * f.samples[index*f.nOut+c]
+			out[c] += weight * f.samples[base+c]
 		}
 	}
 	for c := 0; c < f.nOut; c++ {
@@ -358,11 +455,11 @@ func (f *sampled) evalN(in []float64) []float64 {
 
 // normalize maps a value in a domain onto 0..1, clamped.
 func normalize(t, lo, hi float64) float64 {
-	if hi == lo {
+	if math.IsNaN(t) || math.IsNaN(lo) || math.IsNaN(hi) || hi == lo {
 		return 0
 	}
 	v := (t - lo) / (hi - lo)
-	if v < 0 {
+	if math.IsNaN(v) || v < 0 {
 		return 0
 	}
 	if v > 1 {

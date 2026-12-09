@@ -1,7 +1,6 @@
 package gopdf
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
@@ -91,13 +90,14 @@ func (u *Updater) prepareSignature() error {
 	if !ok {
 		return fmt.Errorf("gopdf: the catalog is not an indirect object")
 	}
-	root, ok := u.r.resolve(rootRef).(Dict)
+	origRoot, ok := u.r.resolve(rootRef).(Dict)
 	if !ok {
 		return fmt.Errorf("gopdf: document has no catalog")
 	}
-	acro, _ := u.r.resolve(root["AcroForm"]).(Dict)
+	root := u.workingDict(rootRef.Num, origRoot)
+	acro, _ := u.r.resolve(u.pendingValue(root["AcroForm"])).(Dict)
 	newAcro := cloneDict(acro)
-	fields, _ := u.r.resolve(newAcro["Fields"]).(Array)
+	fields, _ := u.r.resolve(u.pendingValue(newAcro["Fields"])).(Array)
 	newAcro["Fields"] = append(append(Array{}, fields...), Ref{Num: u.sigFieldNum})
 	// SigFlags 3 tells a viewer the form holds signatures and must be
 	// saved incrementally.
@@ -119,7 +119,8 @@ func (u *Updater) prepareSignature() error {
 }
 
 // writeSignatureValue emits the signature dictionary with placeholders in
-// place of the byte range and the blob.
+// place of the byte range and the blob, recording their exact byte offsets
+// so signBuffer patches them directly without scanning the update bytes.
 func (u *Updater) writeSignatureValue(ow *offsetWriter, ctx *writeCtx, sig Dict) {
 	ow.str("<<")
 	for _, k := range sortedKeys(sig) {
@@ -128,8 +129,17 @@ func (u *Updater) writeSignatureValue(ow *offsetWriter, ctx *writeCtx, sig Dict)
 		ow.str(" ")
 		writeValue(ow, sig[k], ctx)
 	}
-	ow.printf(" %s%s", sigByteRangeKey, sigByteRangePlaceholder)
-	ow.printf(" %s<%s> >>\n", sigContentsKey, strings.Repeat("0", u.signing.ReservedBytes*2))
+	ow.str(" " + sigByteRangeKey)
+	u.sigByteRangePos = ow.n
+	ow.str(sigByteRangePlaceholder)
+	ow.str(" " + sigContentsKey)
+	u.sigContentsOpen = ow.n
+	ow.str("<")
+	ow.str(strings.Repeat("0", u.signing.ReservedBytes*2))
+	ow.str(">")
+	u.sigContentsEnd = ow.n
+	u.sigOffsetsSet = true
+	ow.str(" >>\n")
 }
 
 // signBuffer measures the span around the placeholder, computes the
@@ -139,31 +149,24 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	opts := u.signing
 	reserved := opts.ReservedBytes * 2
 
-	// Only the appended region is searched. An earlier signature in the
-	// original bytes has placeholders of its own, and patching those
-	// would corrupt the very bytes that signature covers.
-	region := file[updateStart:]
-	marker := []byte(sigContentsKey + "<" + strings.Repeat("0", 32))
-	start := bytes.Index(region, marker)
-	if start < 0 {
+	if !u.sigOffsetsSet {
 		return nil, fmt.Errorf("gopdf: the signature placeholder was not written")
 	}
-	start += updateStart
-	open := start + len(sigContentsKey) // the '<'
-	contentsEnd := open + 1 + reserved + 1
-	if contentsEnd > len(file) || file[contentsEnd-1] != '>' {
+	open := int(u.sigContentsOpen)
+	contentsEnd := int(u.sigContentsEnd)
+	brPos := int(u.sigByteRangePos)
+	if open < updateStart || contentsEnd > len(file) || open >= contentsEnd ||
+		contentsEnd-open != reserved+2 || file[open] != '<' || file[contentsEnd-1] != '>' {
 		return nil, fmt.Errorf("gopdf: the signature placeholder is malformed")
+	}
+	if brPos < updateStart || brPos+len(sigByteRangePlaceholder) > len(file) || file[brPos] != '[' {
+		return nil, fmt.Errorf("gopdf: the byte range placeholder was not written")
 	}
 
 	// The signature covers everything except the blob between the
 	// brackets, brackets included.
 	ranges := []int{0, open, contentsEnd, len(file) - contentsEnd}
 
-	at := bytes.Index(region, []byte(sigByteRangeKey+"["))
-	if at < 0 {
-		return nil, fmt.Errorf("gopdf: the byte range placeholder was not written")
-	}
-	at += updateStart
 	var text strings.Builder
 	text.WriteString("[")
 	for i, v := range ranges {
@@ -176,7 +179,7 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	if text.Len() != len(sigByteRangePlaceholder) {
 		return nil, fmt.Errorf("gopdf: a byte range value is too large for its placeholder")
 	}
-	copy(file[at+len(sigByteRangeKey):], text.String())
+	copy(file[brPos:], text.String())
 
 	var digest hash.Hash = sha256.New()
 	if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {

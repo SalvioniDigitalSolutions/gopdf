@@ -248,6 +248,9 @@ type iccCurve struct {
 }
 
 func (c *iccCurve) eval(x float64) float64 {
+	if math.IsNaN(x) {
+		x = 0
+	}
 	x = clamp01(x)
 	if c == nil {
 		return x
@@ -256,7 +259,7 @@ func (c *iccCurve) eval(x float64) float64 {
 	case iccCurveIdentity:
 		return x
 	case iccCurveGamma:
-		return math.Pow(x, c.gamma)
+		return clamp01(math.Pow(x, c.gamma))
 	case iccCurveTable:
 		n := len(c.table)
 		if n == 0 {
@@ -266,7 +269,13 @@ func (c *iccCurve) eval(x float64) float64 {
 			return c.table[0]
 		}
 		pos := x * float64(n-1)
+		if math.IsNaN(pos) || pos <= 0 {
+			return c.table[0]
+		}
 		lo := int(pos)
+		if lo < 0 {
+			return c.table[0]
+		}
 		if lo >= n-1 {
 			return c.table[n-1]
 		}
@@ -598,8 +607,8 @@ func parseICCMFT(b []byte, is8 bool) (*iccLUT, error) {
 		sampleBytes = 1
 		div = 255.0
 	}
-	need := pos + (inCh*inEnt+clutSamples+outCh*outEnt)*sampleBytes
-	if need > len(b) {
+	need := int64(pos) + int64(inCh*inEnt+clutSamples+outCh*outEnt)*int64(sampleBytes)
+	if need > int64(len(b)) {
 		return nil, errInvalidICC
 	}
 
@@ -650,11 +659,11 @@ func parseICCMAB(b []byte) (*iccLUT, error) {
 	if inCh < 1 || inCh > 4 || outCh != 3 {
 		return nil, errInvalidICC
 	}
-	bOff := int(binary.BigEndian.Uint32(b[12:16]))
-	matOff := int(binary.BigEndian.Uint32(b[16:20]))
-	mOff := int(binary.BigEndian.Uint32(b[20:24]))
-	clutOff := int(binary.BigEndian.Uint32(b[24:28]))
-	aOff := int(binary.BigEndian.Uint32(b[28:32]))
+	bOffU := binary.BigEndian.Uint32(b[12:16])
+	matOffU := binary.BigEndian.Uint32(b[16:20])
+	mOffU := binary.BigEndian.Uint32(b[20:24])
+	clutOffU := binary.BigEndian.Uint32(b[24:28])
+	aOffU := binary.BigEndian.Uint32(b[28:32])
 
 	lut := &iccLUT{
 		inCh:  inCh,
@@ -662,17 +671,17 @@ func parseICCMAB(b []byte) (*iccLUT, error) {
 		isMAB: true,
 	}
 
-	readCurves := func(off, count int) ([]*iccCurve, error) {
-		if off == 0 {
+	readCurves := func(offU uint32, count int) ([]*iccCurve, error) {
+		if offU == 0 {
 			return nil, nil
 		}
-		if off < 32 || off >= len(b) {
+		if offU < 32 || uint64(offU) >= uint64(len(b)) {
 			return nil, errInvalidICC
 		}
 		curves := make([]*iccCurve, count)
-		pos := off
+		pos := int(offU)
 		for i := 0; i < count; i++ {
-			if pos+12 > len(b) {
+			if pos < 0 || pos > len(b) || 12 > len(b)-pos {
 				return nil, errInvalidICC
 			}
 			c, err := parseICCCurve(b[pos:])
@@ -685,24 +694,36 @@ func parseICCMAB(b []byte) (*iccLUT, error) {
 				return nil, err
 			}
 			// Curves in mAB are 4-byte aligned.
-			pos += (step + 3) &^ 3
+			aligned := (step + 3) &^ 3
+			if aligned < 0 || aligned > len(b)-pos {
+				if i+1 < count {
+					return nil, errInvalidICC
+				}
+				pos = len(b)
+			} else {
+				pos += aligned
+			}
 		}
 		return curves, nil
 	}
 
 	var err error
-	if lut.aCurves, err = readCurves(aOff, inCh); err != nil {
+	if lut.aCurves, err = readCurves(aOffU, inCh); err != nil {
 		return nil, err
 	}
-	if lut.mCurves, err = readCurves(mOff, outCh); err != nil {
+	if lut.mCurves, err = readCurves(mOffU, outCh); err != nil {
 		return nil, err
 	}
-	if lut.bCurves, err = readCurves(bOff, outCh); err != nil {
+	if lut.bCurves, err = readCurves(bOffU, outCh); err != nil {
 		return nil, err
 	}
 
-	if matOff != 0 {
-		if matOff < 32 || matOff+48 > len(b) {
+	if matOffU != 0 {
+		if matOffU < 32 || uint64(matOffU) > uint64(len(b)) {
+			return nil, errInvalidICC
+		}
+		matOff := int(matOffU)
+		if 48 > len(b)-matOff {
 			return nil, errInvalidICC
 		}
 		lut.hasMatrix = true
@@ -714,8 +735,12 @@ func parseICCMAB(b []byte) (*iccLUT, error) {
 		}
 	}
 
-	if clutOff != 0 {
-		if clutOff < 32 || clutOff+20 > len(b) {
+	if clutOffU != 0 {
+		if clutOffU < 32 || uint64(clutOffU) > uint64(len(b)) {
+			return nil, errInvalidICC
+		}
+		clutOff := int(clutOffU)
+		if 20 > len(b)-clutOff {
 			return nil, errInvalidICC
 		}
 		lut.grid = make([]int, inCh)
@@ -737,7 +762,7 @@ func parseICCMAB(b []byte) (*iccLUT, error) {
 			return nil, errInvalidICC
 		}
 		dataStart := clutOff + 20
-		if dataStart+clutSamples*int(prec) > len(b) {
+		if clutSamples*int(prec) > len(b)-dataStart {
 			return nil, errInvalidICC
 		}
 		lut.clut = make([]float64, clutSamples)
@@ -763,6 +788,9 @@ func iccCurveByteLen(b []byte) (int, error) {
 	switch string(b[0:4]) {
 	case "curv":
 		count := binary.BigEndian.Uint32(b[8:12])
+		if count > 65536 {
+			return 0, errInvalidICC
+		}
 		return 12 + int(count)*2, nil
 	case "para":
 		fn := int(binary.BigEndian.Uint16(b[8:10]))
@@ -838,8 +866,14 @@ func (l *iccLUT) interpCLUT(coords []float64) [3]float64 {
 	for d := 0; d < l.inCh; d++ {
 		maxIdx := l.grid[d] - 1
 		pos := clamp01(coords[d]) * float64(maxIdx)
+		if math.IsNaN(pos) || pos <= 0 {
+			lo[d], hi[d], frac[d] = 0, 0, 0
+			continue
+		}
 		i0 := int(pos)
-		if i0 >= maxIdx {
+		if i0 < 0 {
+			lo[d], hi[d], frac[d] = 0, 0, 0
+		} else if i0 >= maxIdx {
 			lo[d], hi[d], frac[d] = maxIdx, maxIdx, 0
 		} else {
 			lo[d], hi[d], frac[d] = i0, i0+1, pos-float64(i0)

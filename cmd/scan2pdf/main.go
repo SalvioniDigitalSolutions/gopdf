@@ -1,7 +1,7 @@
 // Command scan2pdf converts scanned PDFs and scanned images (multi-page TIFF,
-// PNG, JPEG) into live, PC-editable PDFs 100% locally — preserving the original
-// visual look, templates, logos, colors, tables, borders, annotations, and
-// paragraph flows using pure Go and local OCR.
+// PNG, JPEG, WebP, JP2, BMP, GIF, PNM) into live, PC-editable PDFs 100% locally
+// — preserving the original visual look, templates, logos, colors, tables,
+// borders, annotations, and paragraph flows using pure Go and local OCR.
 //
 // Usage:
 //
@@ -17,6 +17,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -112,7 +113,7 @@ func run(args []string) int {
 
 func runContext(ctx context.Context, args []string) int {
 	fs := flag.NewFlagSet("scan2pdf", flag.ContinueOnError)
-	inPath := fs.String("in", "", "input scanned PDF, TIFF/PNG/JPEG image, or directory")
+	inPath := fs.String("in", "", "input scanned PDF, TIFF/PNG/JPEG/WebP/JP2/BMP/GIF/PNM image, or directory")
 	outPath := fs.String("out", "", "output editable PDF file or directory (default: <input>_editable.pdf)")
 	modeStr := fs.String("mode", "editable", "conversion mode: editable | searchable | rebuild")
 	ocrBackend := fs.String("ocr", "tesseract", "local OCR backend: tesseract | vision | winocr | localcmd | consensus | auto")
@@ -223,7 +224,7 @@ func runContext(ctx context.Context, args []string) int {
 
 	fs.Usage = func() {
 		fmt.Fprintf(os.Stderr, "scan2pdf — 100%% local Scanned PDF & Image to PC Editable PDF converter\n\n")
-		fmt.Fprintf(os.Stderr, "Usage:\n  scan2pdf [flags] [input.pdf|input.tif|input.png|input.jpg|dir [output.pdf|dir]]\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage:\n  scan2pdf [flags] [input.pdf|input.tif|input.png|input.jpg|input.webp|input.jp2|input.bmp|input.gif|input.pnm|dir [output.pdf|dir]]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 
@@ -239,89 +240,45 @@ func runContext(ctx context.Context, args []string) int {
 	explicitFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { explicitFlags[f.Name] = true })
 
-	// Load optional JSON config file first (can also declare a preset).
+	// Load optional JSON config file first so it may declare a preset, then
+	// apply defaults in strict precedence order:
+	//   built-in defaults < -preset < -config < explicit CLI flags.
+	var cfg *cliConfigFile
 	if strings.TrimSpace(*configPath) != "" {
 		rawCfg, cerr := os.ReadFile(*configPath)
 		if cerr != nil {
 			fmt.Fprintf(os.Stderr, "error reading -config %s: %v\n", *configPath, cerr)
 			return 2
 		}
-		var cfg cliConfigFile
-		if jerr := json.Unmarshal(rawCfg, &cfg); jerr != nil {
+		var parsed cliConfigFile
+		if jerr := json.Unmarshal(rawCfg, &parsed); jerr != nil {
 			fmt.Fprintf(os.Stderr, "error parsing -config %s: %v\n", *configPath, jerr)
 			return 2
 		}
+		cfg = &parsed
 		if !explicitFlags["preset"] && cfg.Preset != "" {
 			*presetName = cfg.Preset
 		}
-		applyCLIConfigDefaults(&cfg, explicitFlags,
+	}
+
+	// Apply named preset defaults BEFORE -config defaults so -config values
+	// override -preset, while explicit CLI flags override both.
+	if err := applyPresetDefaults(*presetName, cfg, explicitFlags,
+		dpi, backdropDPI, pdfaStr, pdfua, pdfua2,
+		embedJSON, autoBookmarks, linearize, cleanBorders,
+		extractFigures, dropBlank, dropDuplicates, reocrWeak, skipSigned); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 2
+	}
+
+	if cfg != nil {
+		applyCLIConfigDefaults(cfg, explicitFlags,
 			modeStr, ocrBackend, langStr, dpi, backdropDPI, pdfaStr, pdfua, pdfua2,
 			linearize, mrc, jbig2, embedJSON, extractFigures, dropBlank, dropDuplicates,
 			reocrWeak, normalizeLight, suppressBleed, descreen, ocrDigitalImages, diagonalText,
 			dewarp, dewarpCurve, cleanBorders, splitSpreads, autoBookmarks, streamMedia,
 			redactPII, pseudonymizePII, metaTitle, metaAuthor, metaSubject, metaKeywords,
 			workers, watchWorkers, doneDir, errorDir)
-	}
-
-	// Apply named preset defaults for any flags not explicitly overridden.
-	if pName := strings.ToLower(strings.TrimSpace(*presetName)); pName != "" {
-		switch pName {
-		case "archive":
-			if !explicitFlags["pdfa"] && *pdfaStr == "" {
-				*pdfaStr = "3u"
-			}
-			if !explicitFlags["pdfua"] {
-				*pdfua = true
-			}
-			if !explicitFlags["embed-json"] {
-				*embedJSON = true
-			}
-			if !explicitFlags["auto-bookmarks"] {
-				*autoBookmarks = true
-			}
-			if !explicitFlags["linearize"] {
-				*linearize = true
-			}
-			if !explicitFlags["clean-borders"] {
-				*cleanBorders = true
-			}
-		case "fast":
-			if !explicitFlags["dpi"] {
-				*dpi = 200
-			}
-			if !explicitFlags["backdrop-dpi"] {
-				*backdropDPI = 120
-			}
-		case "rag":
-			if !explicitFlags["extract-figures"] {
-				*extractFigures = true
-			}
-			if !explicitFlags["drop-blank"] {
-				*dropBlank = true
-			}
-			if !explicitFlags["drop-duplicates"] {
-				*dropDuplicates = true
-			}
-			if !explicitFlags["reocr-weak"] {
-				*reocrWeak = true
-			}
-		case "legal":
-			if !explicitFlags["pdfa"] && *pdfaStr == "" {
-				*pdfaStr = "2u"
-			}
-			if !explicitFlags["skip-signed"] {
-				*skipSigned = true
-			}
-			if !explicitFlags["auto-bookmarks"] {
-				*autoBookmarks = true
-			}
-			if !explicitFlags["reocr-weak"] {
-				*reocrWeak = true
-			}
-		default:
-			fmt.Fprintf(os.Stderr, "error: unknown -preset %q (want archive, fast, rag, or legal)\n", *presetName)
-			return 2
-		}
 	}
 
 	// Support simple positional arguments: scan2pdf input [output].
@@ -455,6 +412,9 @@ func runContext(ctx context.Context, args []string) int {
 	if ocrEngine == nil && *ocrBackend != "tesseract" && *ocrBackend != "auto" {
 		fmt.Fprintf(os.Stderr, "error: %v\n", ocrErr)
 		return 2
+	}
+	if closer, ok := ocrEngine.(io.Closer); ok {
+		defer closer.Close()
 	}
 
 	opts := gopdf.ScanConvertOptions{
@@ -682,23 +642,110 @@ func perFileExports(base exportTargets, dstPDF, baseNoExt string) exportTargets 
 	return out
 }
 
-func moveProcessedInput(src, targetDir string) {
+func moveProcessedInput(src, targetDir string) error {
 	if targetDir == "" {
-		return
+		return nil
 	}
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return
+		return fmt.Errorf("creating directory %s: %w", targetDir, err)
 	}
 	dst := filepath.Join(targetDir, filepath.Base(src))
 	if err := os.Rename(src, dst); err == nil {
-		return
+		return nil
 	}
-	// Fallback for cross-device moves: copy + remove.
-	if data, err := os.ReadFile(src); err == nil {
-		if err := os.WriteFile(dst, data, 0o644); err == nil {
-			_ = os.Remove(src)
+	// Fallback for cross-device moves: stream copy to temp file in destination
+	// dir, preserve mode, sync, atomic rename, then remove source.
+	return copyFileAtomicAndRemove(src, dst)
+}
+
+func copyFileAtomicAndRemove(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	fi, err := in.Stat()
+	if err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".scan2pdf-move-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, fi.Mode().Perm()); err != nil {
+		return err
+	}
+	if err := in.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	if err := os.Remove(src); err != nil {
+		return fmt.Errorf("copied to %s but failed to remove source %s: %w", dst, src, err)
+	}
+	return nil
+}
+
+func resolveBatchOutput(outDir, filename string, stemCounts map[string]int, usedDst map[string]bool) (string, string) {
+	ext := filepath.Ext(filename)
+	baseNoExt := strings.TrimSuffix(filename, ext)
+	stem := baseNoExt
+	if stemCounts[strings.ToLower(baseNoExt)] > 1 {
+		extTag := strings.ToLower(strings.TrimPrefix(ext, "."))
+		if extTag != "" {
+			stem = baseNoExt + "_" + extTag
 		}
 	}
+	candidate := filepath.Join(outDir, stem+".pdf")
+	if usedDst != nil {
+		key := strings.ToLower(candidate)
+		if usedDst[key] {
+			origStem := stem
+			for n := 2; ; n++ {
+				stem = fmt.Sprintf("%s_%d", origStem, n)
+				candidate = filepath.Join(outDir, stem+".pdf")
+				key = strings.ToLower(candidate)
+				if !usedDst[key] {
+					break
+				}
+			}
+		}
+		usedDst[key] = true
+	}
+	return candidate, stem
+}
+
+func outputPasswordFor(opts gopdf.ScanConvertOptions) string {
+	if opts.OutputEncryption == nil {
+		return ""
+	}
+	if opts.OutputEncryption.UserPassword != "" {
+		return opts.OutputEncryption.UserPassword
+	}
+	return opts.OutputEncryption.OwnerPassword
 }
 
 func runBatchDir(ctx context.Context, inDir, outDir, password string, opts gopdf.ScanConvertOptions,
@@ -709,6 +756,18 @@ func runBatchDir(ctx context.Context, inDir, outDir, password string, opts gopdf
 		fmt.Fprintf(os.Stderr, "error reading directory: %v\n", err)
 		return 1
 	}
+
+	stemCounts := make(map[string]int)
+	for _, e := range entries {
+		if e.IsDir() || !isSupportedBatchInput(e.Name()) {
+			continue
+		}
+		baseNoExt := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		stemCounts[strings.ToLower(baseNoExt)]++
+	}
+	usedDst := make(map[string]bool)
+	outPass := outputPasswordFor(opts)
+
 	converted, skipped, failed := 0, 0, 0
 	for _, e := range entries {
 		if ctx.Err() != nil {
@@ -719,22 +778,29 @@ func runBatchDir(ctx context.Context, inDir, outDir, password string, opts gopdf
 			continue
 		}
 		src := filepath.Join(inDir, e.Name())
-		baseNoExt := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-		dst := filepath.Join(outDir, baseNoExt+".pdf")
-		if wOpts.resume && isValidConvertedOutput(dst) {
+		dst, outStem := resolveBatchOutput(outDir, e.Name(), stemCounts, usedDst)
+		if wOpts.resume && isValidConvertedOutput(dst, outPass) {
 			skipped++
 			if !wOpts.quiet {
 				fmt.Fprintf(os.Stderr, "  skipping already-converted %s\n", dst)
 			}
 			continue
 		}
-		exp := perFileExports(baseExports, dst, baseNoExt)
+		exp := perFileExports(baseExports, dst, outStem)
 		if err := convertOne(ctx, src, dst, password, opts, ocrErr, exp, wOpts.quiet); err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				fmt.Fprintf(os.Stderr, "interrupted: %v\n", err)
+				return 130
+			}
 			fmt.Fprintf(os.Stderr, "error converting %s: %v\n", src, err)
-			moveProcessedInput(src, wOpts.errorDir)
+			if merr := moveProcessedInput(src, wOpts.errorDir); merr != nil {
+				fmt.Fprintf(os.Stderr, "warning: moving %s to error-dir: %v\n", src, merr)
+			}
 			failed++
 		} else {
-			moveProcessedInput(src, wOpts.doneDir)
+			if merr := moveProcessedInput(src, wOpts.doneDir); merr != nil {
+				fmt.Fprintf(os.Stderr, "warning: moving %s to done-dir: %v\n", src, merr)
+			}
 			converted++
 		}
 	}
@@ -774,10 +840,13 @@ func runWatchDir(ctx context.Context, inDir, outDir, password string, opts gopdf
 	if !wOpts.quiet {
 		fmt.Fprintf(os.Stderr, "watching %s -> %s (interval %s, workers %d; Ctrl+C to stop)\n", inDir, outDir, interval, maxConc)
 	}
+	outPass := outputPasswordFor(opts)
+
 	var mu sync.Mutex
 	seenPending := make(map[string]fileFingerprint)
 	processed := make(map[string]fileFingerprint)
-	inFlight := make(map[string]bool)
+	inFlightSrc := make(map[string]bool)
+	inFlightDst := make(map[string]bool)
 	sem := make(chan struct{}, maxConc)
 	var wg sync.WaitGroup
 
@@ -789,6 +858,14 @@ func runWatchDir(ctx context.Context, inDir, outDir, password string, opts gopdf
 			}
 			return
 		}
+		stemCounts := make(map[string]int)
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !isSupportedBatchInput(e.Name()) {
+				continue
+			}
+			baseNoExt := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+			stemCounts[strings.ToLower(baseNoExt)]++
+		}
 		for _, e := range entries {
 			if ctx.Err() != nil {
 				return
@@ -796,59 +873,112 @@ func runWatchDir(ctx context.Context, inDir, outDir, password string, opts gopdf
 			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !isSupportedBatchInput(e.Name()) {
 				continue
 			}
-			src := filepath.Join(inDir, e.Name())
+			name := e.Name()
+			src := filepath.Join(inDir, name)
 			info, err := e.Info()
 			if err != nil || info.Size() == 0 {
 				continue
 			}
 			fp := fileFingerprint{size: info.Size(), modUnix: info.ModTime().UnixNano()}
 			mu.Lock()
-			if inFlight[e.Name()] {
+			if inFlightSrc[name] {
 				mu.Unlock()
 				continue
 			}
-			if prev, ok := processed[e.Name()]; ok && prev == fp {
+			if prev, ok := processed[name]; ok && prev == fp {
 				mu.Unlock()
 				continue
 			}
-			if prevPend, ok := seenPending[e.Name()]; !ok || prevPend != fp {
-				seenPending[e.Name()] = fp
+			if prevPend, ok := seenPending[name]; !ok || prevPend != fp {
+				seenPending[name] = fp
 				mu.Unlock()
 				continue
 			}
-			delete(seenPending, e.Name())
-			baseNoExt := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-			dst := filepath.Join(outDir, baseNoExt+".pdf")
-			if wOpts.resume && isValidConvertedOutput(dst) {
-				processed[e.Name()] = fp
+			dst, outStem := resolveBatchOutput(outDir, name, stemCounts, nil)
+			dstKey := strings.ToLower(dst)
+			if inFlightDst[dstKey] {
+				// Another file with the same output destination is currently in flight.
+				// Disambiguate non-PDF extensions if possible; otherwise defer to next poll.
+				ext := filepath.Ext(name)
+				if !strings.EqualFold(ext, ".pdf") {
+					extTag := strings.ToLower(strings.TrimPrefix(ext, "."))
+					baseNoExt := strings.TrimSuffix(name, ext)
+					if extTag != "" {
+						altStem := baseNoExt + "_" + extTag
+						altDst := filepath.Join(outDir, altStem+".pdf")
+						altKey := strings.ToLower(altDst)
+						if !inFlightDst[altKey] {
+							dst = altDst
+							outStem = altStem
+							dstKey = altKey
+						}
+					}
+				}
+				if inFlightDst[dstKey] {
+					mu.Unlock()
+					continue
+				}
+			}
+			delete(seenPending, name)
+			if wOpts.resume && isValidConvertedOutput(dst, outPass) {
+				processed[name] = fp
 				mu.Unlock()
 				if !wOpts.quiet {
 					fmt.Fprintf(os.Stderr, "  [watch] skipping already-converted %s\n", dst)
 				}
 				continue
 			}
-			inFlight[e.Name()] = true
+			inFlightSrc[name] = true
+			inFlightDst[dstKey] = true
 			mu.Unlock()
 
-			name := e.Name()
-			exp := perFileExports(baseExports, dst, baseNoExt)
+			exp := perFileExports(baseExports, dst, outStem)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				sem <- struct{}{}
+				var acquired bool
+				var recordProcessed bool
 				defer func() {
-					<-sem
+					if acquired {
+						<-sem
+					}
 					mu.Lock()
-					delete(inFlight, name)
-					processed[name] = fp
+					delete(inFlightSrc, name)
+					delete(inFlightDst, dstKey)
+					if recordProcessed {
+						processed[name] = fp
+					}
 					mu.Unlock()
 				}()
-				if err := convertOne(ctx, src, dst, password, opts, ocrErr, exp, wOpts.quiet); err != nil {
-					fmt.Fprintf(os.Stderr, "[watch] error converting %s: %v\n", src, err)
-					moveProcessedInput(src, wOpts.errorDir)
-				} else {
-					moveProcessedInput(src, wOpts.doneDir)
+
+				if ctx.Err() != nil {
+					return
 				}
+				select {
+				case sem <- struct{}{}:
+					acquired = true
+				case <-ctx.Done():
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+
+				if err := convertOne(ctx, src, dst, password, opts, ocrErr, exp, wOpts.quiet); err != nil {
+					if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+						return
+					}
+					fmt.Fprintf(os.Stderr, "[watch] error converting %s: %v\n", src, err)
+					if merr := moveProcessedInput(src, wOpts.errorDir); merr != nil {
+						fmt.Fprintf(os.Stderr, "[watch] warning: moving %s to error-dir: %v\n", src, merr)
+					}
+					recordProcessed = true
+					return
+				}
+				if merr := moveProcessedInput(src, wOpts.doneDir); merr != nil {
+					fmt.Fprintf(os.Stderr, "[watch] warning: moving %s to done-dir: %v\n", src, merr)
+				}
+				recordProcessed = true
 			}()
 		}
 	}
@@ -899,7 +1029,11 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 	newLocalCmd := func() (*localcmd.Engine, error) {
 		var cmdSlice []string
 		if strings.TrimSpace(cmdStr) != "" {
-			cmdSlice = strings.Fields(cmdStr)
+			var err error
+			cmdSlice, err = splitCommandArgs(cmdStr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid -ocr-cmd: %w", err)
+			}
 		}
 		return localcmd.New(localcmd.Options{
 			Command:   cmdSlice,
@@ -934,9 +1068,10 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 		}
 		if secErr == nil && sec != nil && tErr == nil {
 			return consensus.New(consensus.Options{
-				Primary:   tEng,
-				Secondary: sec,
-				Parallel:  true,
+				Primary:            tEng,
+				Secondary:          sec,
+				Parallel:           true,
+				PreferPrimaryOnTie: true,
 			})
 		}
 		if tErr == nil {
@@ -952,9 +1087,10 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 			if vEng, vErr := newVis(); vErr == nil {
 				if tErr == nil {
 					return consensus.New(consensus.Options{
-						Primary:   tEng,
-						Secondary: vEng,
-						Parallel:  true,
+						Primary:            tEng,
+						Secondary:          vEng,
+						Parallel:           true,
+						PreferPrimaryOnTie: true,
 					})
 				}
 				return vEng, nil
@@ -964,9 +1100,10 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 			if wEng, wErr := newWin(); wErr == nil {
 				if tErr == nil {
 					return consensus.New(consensus.Options{
-						Primary:   tEng,
-						Secondary: wEng,
-						Parallel:  true,
+						Primary:            tEng,
+						Secondary:          wEng,
+						Parallel:           true,
+						PreferPrimaryOnTie: true,
 					})
 				}
 				return wEng, nil
@@ -981,12 +1118,71 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 	}
 }
 
-func isValidConvertedOutput(path string) bool {
+func splitCommandArgs(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	inToken := false
+	var quote byte
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			if quote == '"' && c == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+				i++
+				cur.WriteByte(s[i])
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		case '\'', '"':
+			quote = c
+			inToken = true
+		case '\\':
+			inToken = true
+			if runtime.GOOS != "windows" && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+			} else {
+				cur.WriteByte(c)
+			}
+		default:
+			cur.WriteByte(c)
+			inToken = true
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated %c quote", quote)
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
+}
+
+func isValidConvertedOutput(path, outPass string) bool {
 	fi, err := os.Stat(path)
 	if err != nil || fi.IsDir() || fi.Size() < 128 {
 		return false
 	}
-	r, err := gopdf.Open(path)
+	var r *gopdf.Reader
+	if outPass != "" {
+		r, err = gopdf.OpenPassword(path, outPass)
+	} else {
+		r, err = gopdf.Open(path)
+	}
 	return err == nil && r.NumPages() > 0
 }
 
@@ -1095,7 +1291,7 @@ func convertOne(ctx context.Context, inPath, outPath, password string, opts gopd
 	)
 
 	if gopdf.IsSupportedScanImagePath(inPath) {
-		// Direct TIFF (single or multi-page), PNG, JPEG, BMP, GIF, or PNM scan conversion.
+		// Direct TIFF (single or multi-page), PNG, JPEG, WebP, JP2, BMP, GIF, or PNM scan conversion.
 		rep, err = gopdf.ConvertScannedImageFilesContext(ctx, []string{inPath}, outPath, pageOpts)
 	} else {
 		rep, err = gopdf.ConvertScannedFileContext(ctx, inPath, outPath, pageOpts)
@@ -1357,6 +1553,79 @@ func primaryBCP47(langs []string) string {
 		return l
 	}
 	return "en"
+}
+
+func applyPresetDefaults(
+	presetName string,
+	cfg *cliConfigFile,
+	explicitFlags map[string]bool,
+	dpi, backdropDPI *float64,
+	pdfaStr *string,
+	pdfua, pdfua2, embedJSON, autoBookmarks, linearize, cleanBorders *bool,
+	extractFigures, dropBlank, dropDuplicates, reocrWeak, skipSigned *bool,
+) error {
+	pName := strings.ToLower(strings.TrimSpace(presetName))
+	if pName == "" {
+		return nil
+	}
+	effectivePDFUA2 := *pdfua2 || (!explicitFlags["pdfua2"] && cfg != nil && cfg.PDFUA2 != nil && *cfg.PDFUA2)
+	switch pName {
+	case "archive":
+		if !explicitFlags["pdfa"] && *pdfaStr == "" {
+			*pdfaStr = "3u"
+		}
+		if !explicitFlags["pdfua"] && !effectivePDFUA2 {
+			*pdfua = true
+		}
+		if !explicitFlags["embed-json"] {
+			*embedJSON = true
+		}
+		if !explicitFlags["auto-bookmarks"] {
+			*autoBookmarks = true
+		}
+		if !explicitFlags["linearize"] {
+			*linearize = true
+		}
+		if !explicitFlags["clean-borders"] {
+			*cleanBorders = true
+		}
+	case "fast":
+		if !explicitFlags["dpi"] {
+			*dpi = 200
+		}
+		if !explicitFlags["backdrop-dpi"] {
+			*backdropDPI = 120
+		}
+	case "rag":
+		if !explicitFlags["extract-figures"] {
+			*extractFigures = true
+		}
+		if !explicitFlags["drop-blank"] {
+			*dropBlank = true
+		}
+		if !explicitFlags["drop-duplicates"] {
+			*dropDuplicates = true
+		}
+		if !explicitFlags["reocr-weak"] {
+			*reocrWeak = true
+		}
+	case "legal":
+		if !explicitFlags["pdfa"] && *pdfaStr == "" {
+			*pdfaStr = "2u"
+		}
+		if !explicitFlags["skip-signed"] {
+			*skipSigned = true
+		}
+		if !explicitFlags["auto-bookmarks"] {
+			*autoBookmarks = true
+		}
+		if !explicitFlags["reocr-weak"] {
+			*reocrWeak = true
+		}
+	default:
+		return fmt.Errorf("unknown -preset %q (want archive, fast, rag, or legal)", presetName)
+	}
+	return nil
 }
 
 func applyCLIConfigDefaults(

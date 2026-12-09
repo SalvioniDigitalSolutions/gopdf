@@ -192,7 +192,7 @@ func decodeJPXScanImage(data []byte) (*image.NRGBA, float64, error) {
 			return 0
 		}
 		depth := uint(j.palDepth[col])
-		if depth == 0 {
+		if depth == 0 || depth > 24 {
 			return 0
 		}
 		top := (int64(1) << depth) - 1
@@ -1055,6 +1055,20 @@ func vp8lReadLZ77PrefixValue(r *vp8lBitReader, prefixCode int) (int, error) {
 	return offset + int(extra) + 1, nil
 }
 
+func vp8lGroupIsZeroBit(g *vp8lPrefixGroup) bool {
+	if !g.trees[0].isSingle {
+		return false
+	}
+	sym := g.trees[0].singleSym
+	if sym < vp8lNumLiteral {
+		return g.trees[1].isSingle && g.trees[2].isSingle && g.trees[3].isSingle
+	}
+	if sym < vp8lNumLiteral+vp8lNumLengthCodes {
+		return sym-vp8lNumLiteral < 4 && g.trees[4].isSingle && g.trees[4].singleSym < 4
+	}
+	return true
+}
+
 func vp8lDecodeImageData(r *vp8lBitReader, w, h int, isMain bool) ([]uint32, error) {
 	if w <= 0 || h <= 0 || uint64(w)*uint64(h) > maxExtraRasterPixels {
 		return nil, fmt.Errorf("vp8l: invalid sub-image dimensions %dx%d", w, h)
@@ -1112,6 +1126,11 @@ func vp8lDecodeImageData(r *vp8lBitReader, w, h int, isMain bool) ([]uint32, err
 		}
 	}
 
+	const vp8lMaxPrefixGroups = 4096
+	if numGroups > vp8lMaxPrefixGroups || numGroups > len(r.data)+1 {
+		return nil, fmt.Errorf("vp8l: prefix group count %d exceeds safety limit", numGroups)
+	}
+
 	// Read prefix code groups.
 	alphaSizes := [5]int{
 		vp8lNumLiteral + vp8lNumLengthCodes + len(colorCache),
@@ -1131,13 +1150,33 @@ func vp8lDecodeImageData(r *vp8lBitReader, w, h int, isMain bool) ([]uint32, err
 		}
 	}
 
+	const vp8lMaxZeroBitPixels = 1 << 24
+	npixU := uint64(w) * uint64(h)
+	if npixU > vp8lMaxZeroBitPixels {
+		if len(r.data) < 64 || npixU > uint64(len(r.data))*65536 {
+			return nil, fmt.Errorf("vp8l: implausible expansion %dx%d from %d bytes", w, h, len(r.data))
+		}
+		allZeroBit := true
+		for i := range groups {
+			if !vp8lGroupIsZeroBit(&groups[i]) {
+				allZeroBit = false
+				break
+			}
+		}
+		if allZeroBit {
+			return nil, fmt.Errorf("vp8l: zero-bit decompression bomb %dx%d", w, h)
+		}
+	}
+
 	npix := w * h
 	pixels := make([]uint32, npix)
 	cacheShift := uint(32 - colorCacheBits)
 	hasCache := colorCacheBits > 0
 
 	pos := 0
+	zeroBitPixels := 0
 	for pos < npix {
+		prevPos, prevNBits, prevPix := r.pos, r.nbits, pos
 		grpIdx := 0
 		if prefixImg != nil {
 			x := pos % w
@@ -1213,6 +1252,12 @@ func vp8lDecodeImageData(r *vp8lBitReader, w, h int, isMain bool) ([]uint32, err
 			}
 			pixels[pos] = colorCache[cidx]
 			pos++
+		}
+		if r.pos == prevPos && r.nbits == prevNBits {
+			zeroBitPixels += pos - prevPix
+			if zeroBitPixels > vp8lMaxZeroBitPixels {
+				return nil, errors.New("vp8l: zero-bit decompression limit exceeded")
+			}
 		}
 	}
 	return pixels, nil
@@ -1434,6 +1479,9 @@ func vp8lApplyInverseTransform(tr vp8lTransform, pixels []uint32) ([]uint32, err
 func decodeVP8LStream(data []byte, width, height int) ([]uint32, error) {
 	if width <= 0 || height <= 0 || uint64(width)*uint64(height) > maxExtraRasterPixels {
 		return nil, fmt.Errorf("vp8l: invalid dimensions %dx%d", width, height)
+	}
+	if uint64(width)*uint64(height) > 1<<24 && (len(data) < 64 || uint64(width)*uint64(height) > uint64(len(data))*65536) {
+		return nil, fmt.Errorf("vp8l: implausible expansion %dx%d from %d bytes", width, height, len(data))
 	}
 	br := &vp8lBitReader{data: data}
 	var transforms []vp8lTransform
@@ -2150,12 +2198,13 @@ var vp8DefaultCoeffProbs = [4][8][3][11]uint8{
 
 // vp8BoolDecoder implements the RFC 6386 §7.3 boolean arithmetic range decoder.
 type vp8BoolDecoder struct {
-	data []byte
-	pos  int
-	val  uint32
-	rng  uint32
-	bits int
-	eof  bool
+	data    []byte
+	pos     int
+	val     uint32
+	rng     uint32
+	bits    int
+	overrun int
+	eof     bool
 }
 
 func newVP8BoolDecoder(data []byte) vp8BoolDecoder {
@@ -2194,7 +2243,10 @@ func (d *vp8BoolDecoder) readBool(prob uint8) uint32 {
 				d.val |= uint32(d.data[d.pos])
 				d.pos++
 			} else {
-				d.eof = true
+				d.overrun++
+				if d.overrun > 2 {
+					d.eof = true
+				}
 			}
 		}
 	}
@@ -2955,6 +3007,9 @@ func decodeVP8(data []byte) (*image.NRGBA, error) {
 	if uint64(mbW)*uint64(mbH) > maxExtraRasterPixels/256+4096 {
 		return nil, errors.New("vp8: macroblock grid exceeds safety limit")
 	}
+	if uint64(mbW)*uint64(mbH) > uint64(firstPartSize+32)*16 {
+		return nil, errors.New("vp8: first partition too small for macroblock grid")
+	}
 
 	// Decode macroblock prediction modes from Partition 0 (RFC 6386 §11).
 	mbs := make([]vp8MBInfo, mbW*mbH)
@@ -2990,6 +3045,9 @@ func decodeVP8(data []byte) (*image.NRGBA, error) {
 				}
 			}
 			mb.uvMode = uint8(bd.readTree(vp8KFUVModeTree[:], vp8KFUVModeProbs[:]))
+			if bd.eof {
+				return nil, errors.New("vp8: truncated macroblock prediction modes")
+			}
 		}
 	}
 
@@ -3133,6 +3191,9 @@ func decodeVP8(data []byte) (*image.NRGBA, error) {
 						vp8IDCT4x4Add(&block, vPlane, mbX*8+bx*4, mbY*8+by*4, uvStride)
 					}
 				}
+			}
+			if pbd.eof {
+				return nil, errors.New("vp8: truncated token partition bitstream")
 			}
 		}
 	}

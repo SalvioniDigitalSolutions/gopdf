@@ -66,12 +66,13 @@ const (
 
 // stdCrypt implements the PDF standard security handler.
 type stdCrypt struct {
-	key     []byte // file encryption key
-	r       int    // revision
-	stmF    cryptMethod
-	strF    cryptMethod
-	encDict Dict // the /Encrypt dictionary (written verbatim, never encrypted)
-	id      []byte
+	key             []byte // file encryption key
+	r               int    // revision
+	stmF            cryptMethod
+	strF            cryptMethod
+	encryptMetadata bool
+	encDict         Dict // the /Encrypt dictionary (written verbatim, never encrypted)
+	id              []byte
 }
 
 // padBytes is the standard 32-byte password padding string.
@@ -114,7 +115,7 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		encryptMetadata = b
 	}
 
-	c := &stdCrypt{r: rev, encDict: enc}
+	c := &stdCrypt{r: rev, encryptMetadata: encryptMetadata, encDict: enc}
 	if idArr, ok := r.resolve(r.trailer["ID"]).(Array); ok && len(idArr) > 0 {
 		if s, ok := r.resolve(idArr[0]).(String); ok {
 			c.id = []byte(s)
@@ -130,12 +131,15 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		c.stmF, c.strF = cryptRC4, cryptRC4
 	case 4, 5:
 		cf, _ := r.resolve(enc["CF"]).(Dict)
-		lookup := func(key Name) (cryptMethod, int) {
+		lookup := func(key Name) (cryptMethod, int, error) {
 			name, _ := r.resolve(enc[key]).(Name)
 			if name == "" || name == "Identity" {
-				return cryptNone, length
+				return cryptNone, length, nil
 			}
-			f, _ := r.resolve(cf[name]).(Dict)
+			f, ok := r.resolve(cf[name]).(Dict)
+			if !ok {
+				return cryptNone, 0, fmt.Errorf("gopdf: unknown crypt filter /%s", name)
+			}
 			bits := length
 			if l, ok := toInt(r.resolve(f["Length"])); ok && l > 0 {
 				// /Length here may be bytes or bits.
@@ -145,21 +149,35 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 					bits = l
 				}
 			}
-			switch m, _ := r.resolve(f["CFM"]).(Name); m {
+			if f["CFM"] == nil {
+				return cryptNone, bits, nil
+			}
+			m, ok := r.resolve(f["CFM"]).(Name)
+			if !ok {
+				return cryptNone, 0, errors.New("gopdf: malformed crypt filter /CFM")
+			}
+			switch m {
 			case "V2":
-				return cryptRC4, bits
+				return cryptRC4, bits, nil
 			case "AESV2":
-				return cryptAESV2, 128
+				return cryptAESV2, 128, nil
 			case "AESV3":
-				return cryptAESV3, 256
+				return cryptAESV3, 256, nil
 			case "None":
-				return cryptNone, bits
+				return cryptNone, bits, nil
 			default:
-				return cryptNone, bits
+				return cryptNone, 0, fmt.Errorf("gopdf: unsupported crypt filter method /%s", m)
 			}
 		}
-		c.stmF, length = lookup("StmF")
-		c.strF, _ = lookup("StrF")
+		var stmLen, strLen int
+		var err error
+		if c.stmF, stmLen, err = lookup("StmF"); err != nil {
+			return nil, err
+		}
+		if c.strF, strLen, err = lookup("StrF"); err != nil {
+			return nil, err
+		}
+		length = maxInt(stmLen, strLen)
 	default:
 		return nil, fmt.Errorf("gopdf: unsupported encryption version V=%d", v)
 	}
@@ -426,7 +444,16 @@ func aesCBCDecrypt(key, data []byte) ([]byte, error) {
 	out := make([]byte, len(body))
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(out, body)
 	if pad := int(out[len(out)-1]); pad >= 1 && pad <= aes.BlockSize && pad <= len(out) {
-		out = out[:len(out)-pad]
+		valid := true
+		for i := len(out) - pad; i < len(out); i++ {
+			if out[i] != byte(pad) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			out = out[:len(out)-pad]
+		}
 	}
 	return out, nil
 }
@@ -575,7 +602,7 @@ func buildAES128(userPw, ownerPw string, p int32, id []byte) (*stdCrypt, error) 
 	u = append(u, make([]byte, 16)...) // pad to the required 32 bytes
 
 	return &stdCrypt{
-		key: key, r: 4, stmF: cryptAESV2, strF: cryptAESV2, id: id,
+		key: key, r: 4, stmF: cryptAESV2, strF: cryptAESV2, encryptMetadata: true, id: id,
 		encDict: Dict{
 			"Filter": Name("Standard"), "V": int64(4), "R": int64(4),
 			"Length": int64(128), "P": int64(p),
@@ -629,7 +656,7 @@ func buildAES256(userPw, ownerPw string, p int32) (*stdCrypt, error) {
 	block.Encrypt(perms, permsBlock)
 
 	return &stdCrypt{
-		key: key, r: 6, stmF: cryptAESV3, strF: cryptAESV3,
+		key: key, r: 6, stmF: cryptAESV3, strF: cryptAESV3, encryptMetadata: true,
 		encDict: Dict{
 			"Filter": Name("Standard"), "V": int64(5), "R": int64(6),
 			"Length": int64(256), "P": int64(p),

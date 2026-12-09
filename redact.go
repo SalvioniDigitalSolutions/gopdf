@@ -7,8 +7,10 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -348,8 +350,30 @@ func (rd *Redactor) checkRemoved(out []byte) error {
 				"the document draws it in a way this could not reach, and the "+
 				"output has been withheld", m, re)
 		}
+		if m := re.FindString(flat); m != "" {
+			return fmt.Errorf("gopdf: %q still matches %v after redaction; "+
+				"the document draws it in a way this could not reach, and the "+
+				"output has been withheld", m, re)
+		}
+	}
+	if err := findObjectGraphResidue(r, rd.scrubber()); err != nil {
+		return err
 	}
 	return nil
+}
+
+// scrubber returns a pattern- and literal-aware textScrubber matching this
+// Redactor's global text rules.
+func (rd *Redactor) scrubber() textScrubber {
+	subs := make([]Pseudonym, 0, len(rd.literals))
+	for _, lit := range rd.literals {
+		subs = append(subs, Pseudonym{From: lit, To: ""})
+	}
+	return textScrubber{
+		subs:     subs,
+		patterns: rd.patterns,
+		mode:     rd.mode(),
+	}
 }
 
 // checkAttachments looks for the redacted words inside the files the
@@ -380,16 +404,15 @@ func (rd *Redactor) checkAttachments(out []byte) error {
 				continue
 			}
 			return fmt.Errorf("gopdf: %q is still in the attached file %q, which "+
-				"redaction does not reach into; stop keeping the attachments "+
-				"or take that one out yourself, and the output has been "+
-				"withheld", lit, a.Name)
+				"redaction does not reach into; remove that attachment before "+
+				"redacting, and the output has been withheld", lit, a.Name)
 		}
 		for _, re := range rd.patterns {
 			if m := re.FindString(text); m != "" {
 				return fmt.Errorf("gopdf: %q in the attached file %q still matches "+
-					"%v; redaction does not reach into an attachment, so stop "+
-					"keeping them or take that one out yourself, and the output "+
-					"has been withheld", m, a.Name, re)
+					"%v; redaction does not reach into an attachment, so remove "+
+					"that attachment before redacting, and the output has been "+
+					"withheld", m, a.Name, re)
 			}
 		}
 	}
@@ -524,6 +547,9 @@ func dropTree(r *Reader, rw *rewriter, v any, depth int) {
 		return
 	}
 	if num := refNumOr(v); num != 0 {
+		if rw.drop[num] {
+			return
+		}
 		rw.drop[num] = true
 	}
 	node, ok := r.resolve(v).(Dict)
@@ -592,22 +618,22 @@ func (rd *Redactor) buildPlan() error {
 	if rd.stripMeta {
 		rd.stripDocumentMetadata()
 	}
-	// Strings neither the page rewrite nor the object scrub reaches:
-	// the inline dictionaries of marked content (/ActualText, /Alt) and
-	// the XML of an XFA packet. Here they are deleted, since a
-	// redaction has no replacement to offer (pseudonymize_content.go).
-	subs := make([]Pseudonym, 0, len(rd.literals))
-	for _, lit := range rd.literals {
-		subs = append(subs, Pseudonym{From: lit, To: ""})
-	}
-	if len(subs) > 0 {
-		if err := scrubContentStrings(rd.rw, subs); err != nil {
+	// Strings neither the page rewrite nor metadata strip reaches: object-graph
+	// strings (/Outlines, /StructTreeRoot, AcroForm fields, /Link /URI,
+	// annotations), inline marked-content dictionaries (/ActualText, /Alt, /E),
+	// XFA XML packets, and rendered annotation appearances. Both literal and
+	// pattern rules run here.
+	if sc := rd.scrubber(); !sc.empty() {
+		if err := scrubObjectStringsWith(rd.rw, sc); err != nil {
 			return err
 		}
-		if err := scrubXFA(rd.rw, subs); err != nil {
+		if err := scrubContentStringsWith(rd.rw, sc); err != nil {
 			return err
 		}
-		if err := dropTaintedAppearances(rd.rw, subs); err != nil {
+		if err := scrubXFAWith(rd.rw, sc); err != nil {
+			return err
+		}
+		if err := dropTaintedAppearancesWith(rd.rw, sc); err != nil {
 			return err
 		}
 	}
@@ -631,37 +657,39 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	pageTarget := &editTarget{content: content, resources: pi.resources}
 
 	// Form XObjects are claimed so their contents can be redacted too;
-	// each becomes a fresh object in the rewritten file.
+	// modified forms are written as fresh per-page copies so a shared form
+	// redacted differently across pages never clobbers another page.
 	claimed := make(map[Ref]*rawStream)
 	claimedOf := make(map[*rawStream]Ref)
+	adoptForm := func(entry any) *rawStream {
+		ref, ok := entry.(Ref)
+		if !ok {
+			return nil
+		}
+		if s, done := claimed[ref]; done {
+			return s
+		}
+		stm, ok := rd.r.resolve(ref).(*rawStream)
+		if !ok {
+			return nil
+		}
+		data, err := rd.r.decodeStream(stm.dict, stm.data)
+		if err != nil {
+			return nil
+		}
+		copyStm := &rawStream{dict: cloneDict(stm.dict), data: data}
+		claimed[ref] = copyStm
+		claimedOf[copyStm] = ref
+		return copyStm
+	}
 	box := pi.mediaBox
 	sc := &runScanner{
-		r:        rd.r,
-		mediaBox: &box,
-		targets:  []*editTarget{pageTarget},
-		seen:     make(map[Ref]bool),
-		infos:    make(map[any]*fontInfo),
-		adoptForm: func(entry any) *rawStream {
-			ref, ok := entry.(Ref)
-			if !ok {
-				return nil
-			}
-			if s, done := claimed[ref]; done {
-				return s
-			}
-			stm, ok := rd.r.resolve(ref).(*rawStream)
-			if !ok {
-				return nil
-			}
-			data, err := rd.r.decodeStream(stm.dict, stm.data)
-			if err != nil {
-				return nil
-			}
-			copyStm := &rawStream{dict: cloneDict(stm.dict), data: data}
-			claimed[ref] = copyStm
-			claimedOf[copyStm] = ref
-			return copyStm
-		},
+		r:         rd.r,
+		mediaBox:  &box,
+		targets:   []*editTarget{pageTarget},
+		seen:      make(map[Ref]bool),
+		infos:     make(map[any]*fontInfo),
+		adoptForm: adoptForm,
 	}
 	sc.scan(pageTarget, pi.resources, identityMatrix, 0)
 
@@ -684,7 +712,9 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 				var cleared []rect
 				drawn, over := areasOver(img, areas)
 				for _, a := range over {
-					cleared = append(cleared, imageRegion(a, drawn))
+					if reg := imageRegionFor(a, img, drawn); reg.valid() {
+						cleared = append(cleared, reg)
+					}
 				}
 				hits, err := rd.ocrRegions(img, cleared)
 				if err != nil {
@@ -722,7 +752,11 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 					if _, whole := byImage[img.ref]; whole && byImage[img.ref] == nil {
 						break // already marked entirely
 					}
-					byImage[img.ref] = append(byImage[img.ref], imageRegion(a, drawn))
+					reg := imageRegionFor(a, img, drawn)
+					if !reg.valid() {
+						continue
+					}
+					byImage[img.ref] = append(byImage[img.ref], reg)
 					rd.mark(RedactionMark{
 						Kind: RedactImage, Page: page,
 						X: maxF(a.x0, drawn.x0), Y: maxF(a.y0, drawn.y0),
@@ -735,11 +769,42 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		}
 	}
 
-	// Vector artwork and inline images inside the areas.
-	rd.planPaths(page, pageTarget, areas, pi.mediaBox)
+	// Index form/pattern targets discovered on this page so path redaction can
+	// target them too and modified forms get fresh per-page object copies.
+	targetsByRef := make(map[Ref][]*editTarget)
+	var formOrder []Ref
+	for _, target := range sc.targets {
+		if target.stream == nil {
+			continue
+		}
+		ref, ok := claimedOf[target.stream]
+		if !ok {
+			continue
+		}
+		if _, seen := targetsByRef[ref]; !seen {
+			formOrder = append(formOrder, ref)
+		}
+		targetsByRef[ref] = append(targetsByRef[ref], target)
+	}
+	formTarget := func(ref Ref) *editTarget {
+		if list := targetsByRef[ref]; len(list) > 0 {
+			return list[0]
+		}
+		copyStm := adoptForm(ref)
+		if copyStm == nil {
+			return nil
+		}
+		t := &editTarget{content: copyStm.data, resources: copyStm.dict["Resources"], stream: copyStm}
+		formOrder = append(formOrder, ref)
+		targetsByRef[ref] = []*editTarget{t}
+		return t
+	}
+
+	// Vector artwork and inline images inside the areas (page stream and Forms).
+	rd.planPathsWithForms(page, pageTarget, pi.resources, areas, pi.mediaBox, formTarget)
 
 	// Write the redacted content back.
-	newContent, err := applySplices(pageTarget.content, pageTarget.splices)
+	newContent, err := applySplices(pageTarget.content, dedupSplices(pageTarget.splices))
 	if err != nil {
 		return err
 	}
@@ -760,25 +825,73 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	pageDict := cloneDict(pi.dict)
 	delete(pageDict, "AF")
 	pageDict["Contents"] = rd.newObject(compressedStream(newContent))
+	curRes := pi.resources
 	if rd.overlay && needFont {
-		pageDict["Resources"] = rd.withLabelFont(pi.resources)
+		curRes = rd.withLabelFont(curRes)
+		pageDict["Resources"] = curRes
 	}
 
-	// Each form XObject the scan descended into carries its own splices
-	// and becomes a fresh object in the rewritten file.
-	for _, target := range sc.targets {
-		if target.stream == nil {
-			continue // the page's own content, already written above
-		}
-		ref, ok := claimedOf[target.stream]
-		if !ok {
+	// Copy-on-write for every modified Form XObject / tiling Pattern on this
+	// page: allocate fresh object copies via rd.newObject and re-point parent
+	// /Resources dictionaries instead of overwriting shared object numbers.
+	type formState struct {
+		dict Dict
+		data []byte
+	}
+	formStates := make(map[Ref]*formState, len(formOrder))
+	remap := make(map[int]Ref)
+	for _, ref := range formOrder {
+		list := targetsByRef[ref]
+		stm := claimed[ref]
+		if len(list) == 0 || stm == nil {
 			continue
 		}
-		data, err := applySplices(target.content, target.splices)
-		if err != nil {
-			return err
+		var allSplices []splice
+		for _, t := range list {
+			allSplices = append(allSplices, t.splices...)
 		}
-		rd.rw.replace[ref.Num] = compressedStreamWith(target.stream.dict, data)
+		data := list[0].content
+		if len(allSplices) > 0 {
+			var err error
+			data, err = applySplices(data, dedupSplices(allSplices))
+			if err != nil {
+				return err
+			}
+		}
+		st := &formState{dict: cloneDict(stm.dict), data: data}
+		formStates[ref] = st
+		if len(allSplices) > 0 {
+			remap[ref.Num] = rd.newObject(compressedStreamWith(st.dict, st.data))
+		}
+	}
+	// Propagate remapped child form/pattern refs upward into enclosing forms.
+	for pass := 0; pass < len(formOrder) && len(remap) > 0; pass++ {
+		propagated := false
+		for _, ref := range formOrder {
+			st := formStates[ref]
+			if st == nil || st.dict["Resources"] == nil {
+				continue
+			}
+			newRes, ch := remapResources(rd.r, st.dict["Resources"], remap)
+			if !ch {
+				continue
+			}
+			st.dict["Resources"] = newRes
+			if existing, ok := remap[ref.Num]; ok {
+				rd.rw.replace[existing.Num] = compressedStreamWith(st.dict, st.data)
+			} else {
+				remap[ref.Num] = rd.newObject(compressedStreamWith(st.dict, st.data))
+				propagated = true
+			}
+		}
+		if !propagated {
+			break
+		}
+	}
+	if len(remap) > 0 {
+		if newRes, ch := remapResources(rd.r, curRes, remap); ch {
+			pageDict["Resources"] = newRes
+		}
 	}
 
 	if !rd.keepAnnots && len(areas) > 0 {
@@ -1459,6 +1572,175 @@ func imageRegion(area, drawn rect) rect {
 		x1: clamp01((minF(area.x1, drawn.x1) - drawn.x0) / w),
 		y1: clamp01((minF(area.y1, drawn.y1) - drawn.y0) / h),
 	}
+}
+
+// invertMatrix returns the inverse of a 2D affine matrix, or false if singular.
+func invertMatrix(m matrix) (matrix, bool) {
+	det := m[0]*m[3] - m[1]*m[2]
+	if math.Abs(det) < 1e-12 {
+		return matrix{}, false
+	}
+	return matrix{
+		m[3] / det,
+		-m[1] / det,
+		-m[2] / det,
+		m[0] / det,
+		(m[2]*m[5] - m[3]*m[4]) / det,
+		(m[1]*m[4] - m[0]*m[5]) / det,
+	}, true
+}
+
+// imagePageOrigin returns the PDF mediaBox lower-left X and upper-right Y
+// converting between PDF user space and gopdf's top-left page coordinates:
+// x_page = x_pdf - box0, y_page = box3 - y_pdf.
+func imagePageOrigin(img ImageRef) (box0, box3 float64) {
+	if img.r != nil && img.Page >= 0 && img.Page < len(img.r.pages) {
+		mb := img.r.pages[img.Page].mediaBox
+		return mb[0], mb[3]
+	}
+	lo, hi := unitSquareBounds(matrix(img.Matrix))
+	return lo[0] - img.X, img.Y + hi[1]
+}
+
+// imageRegionFor converts a top-left page-space area into the image's own
+// pixel-space fractions [0..1] by inverting img.Matrix, handling rotated,
+// mirrored, and Y-flipped image placements accurately.
+func imageRegionFor(area rect, img ImageRef, drawn rect) rect {
+	if img.Matrix == [6]float64{} {
+		return imageRegion(area, drawn)
+	}
+	inv, ok := invertMatrix(matrix(img.Matrix))
+	if !ok {
+		return imageRegion(area, drawn)
+	}
+	clipped := rect{
+		x0: maxF(area.x0, drawn.x0),
+		y0: maxF(area.y0, drawn.y0),
+		x1: minF(area.x1, drawn.x1),
+		y1: minF(area.y1, drawn.y1),
+	}
+	if !clipped.valid() {
+		return rect{}
+	}
+	box0, box3 := imagePageOrigin(img)
+	corners := [4][2]float64{
+		{clipped.x0, clipped.y0},
+		{clipped.x1, clipped.y0},
+		{clipped.x0, clipped.y1},
+		{clipped.x1, clipped.y1},
+	}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, pt := range corners {
+		px := pt[0] + box0
+		py := box3 - pt[1]
+		u, v := inv.apply(px, py)
+		// PDF image space maps (0,1) to top-left pixel (0,0) and (1,0) to bottom-right (1,1).
+		rx, ry := u, 1-v
+		if rx < minX {
+			minX = rx
+		}
+		if rx > maxX {
+			maxX = rx
+		}
+		if ry < minY {
+			minY = ry
+		}
+		if ry > maxY {
+			maxY = ry
+		}
+	}
+	return rect{
+		x0: clamp01(minX),
+		y0: clamp01(minY),
+		x1: clamp01(maxX),
+		y1: clamp01(maxY),
+	}
+}
+
+// remapResources returns a cloned resource dictionary with any /XObject or
+// /Pattern references listed in remap replaced by their new per-page copies.
+func remapResources(r *Reader, resVal any, remap map[int]Ref) (any, bool) {
+	res, ok := r.resolve(resVal).(Dict)
+	if !ok || len(remap) == 0 {
+		return resVal, false
+	}
+	var outRes Dict
+	for _, cat := range []Name{"XObject", "Pattern"} {
+		sub, ok := r.resolve(res[cat]).(Dict)
+		if !ok {
+			continue
+		}
+		var outSub Dict
+		for k, v := range sub {
+			ref, isRef := v.(Ref)
+			if !isRef {
+				continue
+			}
+			newRef, hit := remap[ref.Num]
+			if !hit || newRef.Num == ref.Num {
+				continue
+			}
+			if outSub == nil {
+				outSub = cloneDict(sub)
+			}
+			outSub[k] = newRef
+		}
+		if outSub != nil {
+			if outRes == nil {
+				outRes = cloneDict(res)
+			}
+			outRes[cat] = outSub
+		}
+	}
+	if outRes == nil {
+		return resVal, false
+	}
+	return outRes, true
+}
+
+// dedupSplices removes duplicate or nested splices produced when a shared
+// Form XObject is scanned multiple times on the same page.
+func dedupSplices(in []splice) []splice {
+	if len(in) <= 1 {
+		return in
+	}
+	sorted := append([]splice(nil), in...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].start != sorted[j].start {
+			return sorted[i].start < sorted[j].start
+		}
+		return sorted[i].end > sorted[j].end
+	})
+	out := make([]splice, 0, len(sorted))
+	for _, s := range sorted {
+		if len(out) == 0 {
+			out = append(out, s)
+			continue
+		}
+		last := &out[len(out)-1]
+		if s.start == last.start && s.end == last.end {
+			// If one splice deletes the span entirely and another replaces
+			// it, prefer the deletion so redacted text never survives.
+			if len(s.repl) == 0 {
+				last.repl = nil
+			}
+			continue
+		}
+		if s.start < last.end {
+			if len(last.repl) == 0 && len(s.repl) == 0 {
+				if s.end > last.end {
+					last.end = s.end
+				}
+				continue
+			}
+			if s.end <= last.end && len(last.repl) == 0 {
+				continue
+			}
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // scrubRegions paints over the marked fractions of an image and returns

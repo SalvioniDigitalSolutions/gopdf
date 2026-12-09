@@ -251,11 +251,15 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 				}
 			}
 		case "\"":
-			translateLine(0, -leading)
 			if len(operands) >= 3 {
+				wordSpacing = num(0)
+				charSpacing = num(1)
+				translateLine(0, -leading)
 				if s, ok := operands[2].(String); ok {
 					show(s)
 				}
+			} else {
+				translateLine(0, -leading)
 			}
 		case "TJ":
 			if len(operands) >= 1 {
@@ -585,8 +589,8 @@ func parseToUnicodeCMap(data []byte) map[uint32]string {
 				switch t := dst.(type) {
 				case String:
 					base := utf16BEUnits(t)
-					for c := start; c <= end; c++ {
-						m[c] = string(utf16.Decode(base))
+					for c := uint64(start); c <= uint64(end); c++ {
+						m[uint32(c)] = string(utf16.Decode(base))
 						if len(base) > 0 {
 							base[len(base)-1]++
 						}
@@ -596,8 +600,12 @@ func parseToUnicodeCMap(data []byte) map[uint32]string {
 					}
 				case Array:
 					for i, e := range t {
+						code := uint64(start) + uint64(i)
+						if code > uint64(end) {
+							break
+						}
 						if s, ok := e.(String); ok {
-							m[start+uint32(i)] = utf16BEString(s)
+							m[uint32(code)] = utf16BEString(s)
 						}
 						if budget--; budget < 0 {
 							return m

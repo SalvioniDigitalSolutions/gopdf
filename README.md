@@ -137,7 +137,8 @@ go get github.com/SalvioniDigitalSolutions/gopdf
   embedded local fonts, automatic deskew & 90°/180°/270° rotation, multi-column
   reading order, table & optional interactive form-field detection, Tagged PDF
   output, lossless preservation of born-digital pages, and read-back verification
-- **OCR-driven redaction**: plug in an engine (a tesseract adapter ships
+- **OCR-driven redaction**: plug in a local engine (`ocr/tesseract`,
+  `ocr/vision`, `ocr/winocr`, `ocr/localcmd`, and `ocr/consensus` all ship
   in the repo) and text rules also reach words inside a scan — pixels
   overwritten, a token drawn in their place, then read again to prove it
 - **Fonts are told apart by identity, not by name**: a form XObject
@@ -322,8 +323,9 @@ Or directly from the command line:
 ```sh
 go run ./cmd/scan2pdf scanned.pdf editable.pdf
 go run ./cmd/scan2pdf multi_page_scan.tiff editable.pdf
-# Archive preset (PDF/A-4f + PDF/UA-2 + Fast Web View linearization + MRC/JBIG2 + scrubbed report.json + all exports):
-go run ./cmd/scan2pdf -preset archive -pdfa 4f -pdfua2 -mrc -jbig2 -reocr-weak -drop-blank -drop-duplicates \
+# Archive preset defaults to PDF/A-3u + PDF/UA-1 + linearization + embedded report.json;
+# override with PDF/A-4f + PDF/UA-2 + MRC/JBIG2 + PII redaction (scrubbing report.json) + all exports:
+go run ./cmd/scan2pdf -preset archive -pdfa 4f -pdfua2 -mrc -jbig2 -redact-pii all -reocr-weak -drop-blank -drop-duplicates \
   -docx out.docx -xlsx out.xlsx -html out.html -epub out.epub -hocr out.hocr -alto out.alto.xml \
   -markdown out.md -txt out.txt -rag-jsonl chunks.jsonl -csv-tables ./tables -json-report report.json \
   scanned.pdf editable.pdf
@@ -356,11 +358,13 @@ formulas (`/Formula`), and linked footnotes (`/Note`) & captions (`/Caption`)
 are extracted automatically, tables and lists emit nested Tagged PDF trees
 (`/Table` → `/TR` → `/TH`/`/TD` with `/ColSpan`/`/RowSpan`/`/BBox`, `/L` → `/LI`),
 every output file is read back and verified (including optional `CheckPDFA` and
-`CheckPDFUA`), and `ScanConvertReport` exposes `Blocks`, `TablesDetail`,
-`KeyValues`, `Barcodes`, `Formulas`, `Footnotes`, `Captions`, `LowConfidenceWords`,
-`FormFieldsDetail`, `CrossPageLinks`, `MergedTables`, `DOCX()`, `XLSX()`,
-`RAGJSONL(...)`, `HTML()`, `Markdown()`, `PlainText()`, and `WriteCSVTables(...)`
-for immediate programmatic downstream use.
+`CheckPDFUA`/`CheckPDFUA2`), `ScanConvertReport` exposes `Pages` (each
+`PageConvertReport` carrying `Blocks`, `TablesDetail`, `KeyValues`, `Barcodes`,
+`Formulas`, `Footnotes`, `Captions`, `LowConfidenceWords`, and
+`FormFieldsDetail`), `CrossPageLinks`, `MergedTables`, `DOCX()`, `XLSX()`,
+`EPUB()`, `HOCR()`, `ALTO()`, `RAGJSONL(...)`, `HTML()`, `Markdown()`,
+`PlainText()`, and `WriteCSVTables(...)` for immediate programmatic downstream
+use.
 
 ### Update a file without rewriting it
 
@@ -395,7 +399,8 @@ under a collision-proof prefix.
 ### Images and restyling
 
 ```go
-for _, im := range r.PageImages(0) {
+imgs, _ := r.PageImages(0)
+for _, im := range imgs {
 	fmt.Printf("%dx%d %s at (%.0f,%.0f)\n", im.Width, im.Height, im.ColorSpace, im.X, im.Y)
 	pixels, err := im.Decode()          // an image.Image
 }
@@ -764,9 +769,10 @@ go run ./examples/redact -in case.pdf -list -text "Ada Lovelace"
 Coordinates are in points (1/72 inch) with the origin at the **top-left**
 of the page; `Mm`, `Cm` and `Inch` convert other units.
 
-- **727 tests** at **85% statement coverage**, covering the writer, the
+- **1,196 tests** across the module, covering the writer, the
   parser, the font subsetter, the filters, encryption, editing, reflow,
-  flow, forms, signatures, redaction, rendering and attachments
+  flow, forms, signatures, redaction, rendering, attachments, and the
+  local scanned-to-editable OCR pipeline
 - **Text extraction measured against `pdftotext`** over 918 real
   documents: agreement rose from 0.773 to 0.849 when word breaks started
   being measured rather than guessed, improving 581 files and regressing
@@ -919,10 +925,10 @@ Stated plainly, because they matter when choosing a library:
 
 **[docs/CONFORMANCE.md](docs/CONFORMANCE.md)** tables what of ISO 32000
 is read, written and drawn, clause by clause, and the order the rest is
-being added in. Next in that order: the predefined CJK character maps,
-vertical writing, the JBIG2 extended template, and public-key security
-handlers. Outside the standard, and still wanted: reflow that carries a
-paragraph onto the next page.
+being added in. Next in that order: the JBIG2 extended template, rendering
+intents/overprint/transfer functions, PAdES timestamps/DSS, and PDF/X.
+Outside the standard, and still wanted: reflow that carries a paragraph
+onto the next page.
 
 ## License
 

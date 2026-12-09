@@ -57,11 +57,13 @@ type detectedTable struct {
 }
 
 type detectedFormField struct {
-	name     string
-	kind     string // "text" or "checkbox"
-	x, y     float64
-	w, h     float64
-	selected bool
+	name       string
+	kind       string // "text", "checkbox", "radio", "signature", "textarea", "choice"
+	x, y       float64
+	w, h       float64
+	selected   bool
+	options    []string
+	formatHint string
 }
 
 type pageLayoutPlan struct {
@@ -2646,11 +2648,12 @@ func detectScannedFormFields(img *image.NRGBA, lines []convLine, sl *structuralL
 		if s == "" {
 			s = prefix
 		}
-		usedNames[s]++
-		if usedNames[s] == 1 {
-			return s
+		cand := s
+		for suffix := 2; usedNames[cand] > 0; suffix++ {
+			cand = fmt.Sprintf("%s_%d", s, suffix)
 		}
-		return fmt.Sprintf("%s_%d", s, usedNames[s])
+		usedNames[cand]++
+		return cand
 	}
 
 	hasTextInRect := func(x0, y0, x1, y1 float64) bool {

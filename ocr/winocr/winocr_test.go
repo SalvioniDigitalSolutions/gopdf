@@ -472,3 +472,69 @@ printf '{"angle":0.75,"words":[{"text":"Straße","x":40,"y":30,"w":80,"h":20,"li
 		}
 	})
 }
+
+func TestFindPowerShellPrefersPinnedAndRejectsPwsh(t *testing.T) {
+	dir := t.TempDir()
+	pathDir := filepath.Join(dir, "pathbin")
+	if err := os.MkdirAll(pathDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put only pwsh and pwsh.exe on PATH, with empty SystemRoot: must NOT match pwsh.
+	for _, name := range []string{"pwsh", "pwsh.exe"} {
+		if err := os.WriteFile(filepath.Join(pathDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("SystemRoot", filepath.Join(dir, "empty-sysroot"))
+	t.Setenv("PATH", pathDir)
+	if got, err := findPowerShell(); err == nil {
+		t.Fatalf("findPowerShell() unexpectedly matched %q when only pwsh is on PATH", got)
+	}
+
+	// Add powershell.exe on PATH: fallback should find it.
+	pathPS := filepath.Join(pathDir, "powershell.exe")
+	if err := os.WriteFile(pathPS, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := findPowerShell()
+	if err != nil {
+		t.Fatalf("findPowerShell() with powershell.exe on PATH failed: %v", err)
+	}
+	if filepath.Clean(got) != filepath.Clean(pathPS) {
+		t.Errorf("findPowerShell() = %q, want %q", got, pathPS)
+	}
+
+	// Create pinned %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe:
+	// must be preferred over PATH.
+	sysRoot := filepath.Join(dir, "Windows")
+	pinnedDir := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0")
+	if err := os.MkdirAll(pinnedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pinnedPS := filepath.Join(pinnedDir, "powershell.exe")
+	if err := os.WriteFile(pinnedPS, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SystemRoot", sysRoot)
+	gotPinned, err := findPowerShell()
+	if err != nil {
+		t.Fatalf("findPowerShell() with pinned SystemRoot failed: %v", err)
+	}
+	if filepath.Clean(gotPinned) != filepath.Clean(pinnedPS) {
+		t.Errorf("findPowerShell() = %q, want pinned %q", gotPinned, pinnedPS)
+	}
+}
+
+func TestLimitedBufferCapsOutput(t *testing.T) {
+	lb := newLimitedBuffer(6)
+	if n, err := lb.Write([]byte("abcd")); err != nil || n != 4 || lb.Truncated() {
+		t.Fatalf("first write: n=%d err=%v trunc=%v", n, err, lb.Truncated())
+	}
+	if n, err := lb.Write([]byte("efghij")); err != nil || n != 6 || !lb.Truncated() {
+		t.Fatalf("second write: n=%d err=%v trunc=%v", n, err, lb.Truncated())
+	}
+	if lb.String() != "abcdef" {
+		t.Fatalf("buffer = %q, want %q", lb.String(), "abcdef")
+	}
+}

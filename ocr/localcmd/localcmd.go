@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -43,6 +44,7 @@ import (
 const (
 	defaultTimeout    = 2 * time.Minute
 	maxResponseBytes  = 64 << 20 // 64 MiB safety cap on HTTP/CLI JSON payloads
+	maxStderrBytes    = 1 << 20  // 1 MiB safety cap on CLI stderr output
 	maxRedirects      = 3
 	defaultFormField  = "file"
 	defaultLanguage   = "eng"
@@ -194,6 +196,9 @@ func isStrictLoopbackHost(host string) bool {
 
 // New validates opts and constructs a local OCR Engine.
 func New(opts Options) (*Engine, error) {
+	if err := validateLanguages(opts.Languages); err != nil {
+		return nil, err
+	}
 	norm := normalizeOptions(opts)
 
 	switch norm.Preset {
@@ -213,7 +218,10 @@ func New(opts Options) (*Engine, error) {
 		if err != nil {
 			return nil, err
 		}
-		client := buildLoopbackHTTPClient(norm.HTTPClient)
+		client, err := buildLoopbackHTTPClient(norm.HTTPClient)
+		if err != nil {
+			return nil, err
+		}
 		return &Engine{
 			opts:       norm,
 			endpoint:   u.String(),
@@ -297,7 +305,43 @@ func normalizeOptions(opts Options) Options {
 	return out
 }
 
-func buildLoopbackHTTPClient(base *http.Client) *http.Client {
+func validateLanguageToken(raw string) error {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return fmt.Errorf("localcmd: invalid language code %q: control characters are not allowed", raw)
+		}
+	}
+	tok := strings.Trim(raw, " ")
+	if tok == "" {
+		return nil
+	}
+	if tok[0] == '-' {
+		return fmt.Errorf("localcmd: invalid language code %q: must not start with '-'", tok)
+	}
+	if strings.Contains(tok, "..") || strings.ContainsAny(tok, `/\`) {
+		return fmt.Errorf("localcmd: invalid language code %q: path characters are not allowed", tok)
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '-' {
+			return fmt.Errorf("localcmd: invalid language code %q: only ASCII letters, digits, '_' and '-' are allowed", tok)
+		}
+	}
+	return nil
+}
+
+func validateLanguages(langs []string) error {
+	for _, l := range langs {
+		if err := validateLanguageToken(l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildLoopbackHTTPClient(base *http.Client) (*http.Client, error) {
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -339,14 +383,17 @@ func buildLoopbackHTTPClient(base *http.Client) *http.Client {
 
 	var transport http.RoundTripper
 	if base != nil && base.Transport != nil {
-		if ht, ok := base.Transport.(*http.Transport); ok {
-			cloned := ht.Clone()
-			cloned.Proxy = nil
-			cloned.DialContext = loopbackDialContext
-			transport = cloned
-		} else {
-			transport = base.Transport
+		ht, ok := base.Transport.(*http.Transport)
+		if !ok {
+			return nil, fmt.Errorf("%w: custom non-*http.Transport RoundTripper is not permitted", ErrNonLoopbackEndpoint)
 		}
+		cloned := ht.Clone()
+		cloned.Proxy = nil
+		cloned.DialContext = loopbackDialContext
+		cloned.DialTLSContext = nil
+		cloned.DialTLS = nil
+		cloned.Dial = nil
+		transport = cloned
 	} else {
 		transport = &http.Transport{
 			Proxy:                 nil, // Never allow HTTP_PROXY/HTTPS_PROXY to divert loopback traffic.
@@ -377,7 +424,7 @@ func buildLoopbackHTTPClient(base *http.Client) *http.Client {
 		client.Jar = base.Jar
 		client.Timeout = base.Timeout
 	}
-	return client
+	return client, nil
 }
 
 func findPython() (string, error) {
@@ -489,18 +536,71 @@ func (e *Engine) buildCommandArgs(imagePath string) (string, []string) {
 	bin := e.command[0]
 	args := make([]string, 0, len(e.command))
 	hasImagePlaceholder := false
+	replacer := strings.NewReplacer("{image}", imagePath, "{lang}", langArg)
 	for _, tmpl := range e.command[1:] {
 		if strings.Contains(tmpl, "{image}") {
 			hasImagePlaceholder = true
 		}
-		arg := strings.ReplaceAll(tmpl, "{image}", imagePath)
-		arg = strings.ReplaceAll(arg, "{lang}", langArg)
-		args = append(args, arg)
+		args = append(args, replacer.Replace(tmpl))
 	}
 	if !hasImagePlaceholder {
 		args = append(args, imagePath)
 	}
 	return bin, args
+}
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Bytes()
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *limitedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
 }
 
 func (e *Engine) runCLI(ctx context.Context, img image.Image) ([]byte, error) {
@@ -529,9 +629,10 @@ func (e *Engine) runCLI(ctx context.Context, img image.Image) ([]byte, error) {
 	if len(e.opts.Env) > 0 {
 		cmd.Env = append(os.Environ(), e.opts.Env...)
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := newLimitedBuffer(maxResponseBytes)
+	stderr := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -545,6 +646,9 @@ func (e *Engine) runCLI(ctx context.Context, img image.Image) ([]byte, error) {
 			return nil, fmt.Errorf("localcmd: %w: %s", err, msg)
 		}
 		return nil, fmt.Errorf("localcmd: %w", err)
+	}
+	if stdout.Truncated() {
+		return nil, fmt.Errorf("localcmd: CLI output exceeded %d bytes", maxResponseBytes)
 	}
 	return stdout.Bytes(), nil
 }
@@ -1636,7 +1740,9 @@ func sameVisualRow(topA, botA, hA, topB, botB, hB int) bool {
 
 // --- Built-in Local Python OCR Bridge Scripts (100% offline/local) ---
 
-const paddleOCRPythonScript = `import contextlib, io, json, sys
+const paddleOCRPythonScript = `import contextlib, io, json, os, sys
+os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 img_path = sys.argv[1]
 raw_lang = (sys.argv[2] if len(sys.argv) > 2 else "en").split(",")[0].strip().lower()
 lang_map = {
@@ -1696,7 +1802,9 @@ if res:
 sys.stdout.write(json.dumps(out, ensure_ascii=False))
 `
 
-const suryaPythonScript = `import contextlib, io, json, sys
+const suryaPythonScript = `import contextlib, io, json, os, sys
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 img_path = sys.argv[1]
 raw_langs = [t.strip().lower() for t in (sys.argv[2] if len(sys.argv) > 2 else "en").split(",") if t.strip()]
 lang_map = {
@@ -1726,10 +1834,12 @@ pages = []
 for p in preds:
     lines = []
     for tl in getattr(p, "text_lines", []):
+        raw_conf = getattr(tl, "confidence", None)
+        conf = 1.0 if raw_conf is None else float(raw_conf)
         lines.append({
             "text": str(getattr(tl, "text", "")),
             "bbox": [float(v) for v in getattr(tl, "bbox", [])],
-            "confidence": float(getattr(tl, "confidence", 1.0) or 1.0),
+            "confidence": conf,
         })
     pages.append({"text_lines": lines})
 sys.stdout.write(json.dumps({"pages": pages}, ensure_ascii=False))
@@ -1748,7 +1858,7 @@ langs = [lang_map.get(l, l.split("-")[0]) for l in raw_langs] or ["en"]
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     import easyocr
-    reader = easyocr.Reader(langs, verbose=False)
+    reader = easyocr.Reader(langs, verbose=False, download_enabled=False)
     res = reader.readtext(img_path)
 out = []
 for item in res:

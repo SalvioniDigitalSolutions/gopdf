@@ -45,6 +45,17 @@ func recognizeCropContext(ctx context.Context, engine OCREngine, img image.Image
 	if cr, ok := engine.(OCRCropRecognizer); ok {
 		return cr.RecognizeCropContext(ctx, img, psm)
 	}
+	if ce, ok := engine.(ContextOCREngine); ok {
+		lay, err := ce.RecognizeLayoutContext(ctx, img)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]OCRWord, len(lay.Words))
+		for i, w := range lay.Words {
+			out[i] = w.OCRWord
+		}
+		return out, nil
+	}
 	return engine.Recognize(img)
 }
 
@@ -377,7 +388,10 @@ func catmullRomWeight(t float64) float64 {
 // upscaleBicubicNRGBA performs separable Catmull-Rom bicubic upscaling on src
 // by factor scale (> 1), preserving sharp stroke edges for 2nd-pass OCR crops.
 func upscaleBicubicNRGBA(src *image.NRGBA, scale float64) *image.NRGBA {
-	if src == nil || scale <= 1.01 {
+	if src == nil {
+		return nil
+	}
+	if scale <= 1.01 {
 		return cloneNRGBA(src)
 	}
 	b := src.Bounds()

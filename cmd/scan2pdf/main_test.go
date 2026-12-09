@@ -5,10 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -586,7 +590,7 @@ func TestCLIV3PDFUAImageInputOfficeAndWatchMode(t *testing.T) {
 	deadline := time.Now().Add(2500 * time.Millisecond)
 	converted := false
 	for time.Now().Before(deadline) {
-		if isValidConvertedOutput(expectedOut) {
+		if isValidConvertedOutput(expectedOut, "") {
 			converted = true
 			break
 		}
@@ -781,4 +785,440 @@ func TestCLIV5PresetConfigExportsLinearizeAndDoneDir(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(doneDir, "spec.png")); err != nil {
 		t.Fatalf("expected source spec.png archived into doneDir: %v", err)
 	}
+}
+
+func TestSplitCommandArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want []string
+	}{
+		{
+			name: "double_quoted_path_with_spaces",
+			in:   `"/Applications/My OCR/bin/ocr" --model "fast v2" {image}`,
+			want: []string{"/Applications/My OCR/bin/ocr", "--model", "fast v2", "{image}"},
+		},
+		{
+			name: "single_quoted_path_with_spaces",
+			in:   `'/opt/my ocr/run.sh' '--lang={lang}' {image}`,
+			want: []string{"/opt/my ocr/run.sh", "--lang={lang}", "{image}"},
+		},
+		{
+			name: "windows_path_in_double_quotes",
+			in:   `"C:\Program Files\My OCR\ocr.exe" --flag "a\"b" {image}`,
+			want: []string{`C:\Program Files\My OCR\ocr.exe`, "--flag", `a"b`, "{image}"},
+		},
+		{
+			name: "empty_quoted_arg",
+			in:   `ocr --prefix "" {image}`,
+			want: []string{"ocr", "--prefix", "", "{image}"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := splitCommandArgs(tc.in)
+			if err != nil {
+				t.Fatalf("splitCommandArgs(%q): %v", tc.in, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("splitCommandArgs(%q) = %#v, want %#v", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" {
+		got, err := splitCommandArgs(`/path/with\ spaces/ocr {image}`)
+		if err != nil {
+			t.Fatalf("escaped space failed: %v", err)
+		}
+		want := []string{"/path/with spaces/ocr", "{image}"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("escaped space = %#v, want %#v", got, want)
+		}
+	}
+
+	if _, err := splitCommandArgs(`"/unterminated/path {image}`); err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+}
+
+func TestPresetAndConfigPrecedence(t *testing.T) {
+	boolPtr := func(b bool) *bool { return &b }
+
+	t.Run("ArchivePresetDoesNotClobberExplicitPDFUA2", func(t *testing.T) {
+		dpi, bdpi := 300.0, 0.0
+		pdfa := "4f"
+		pdfua, pdfua2 := false, true
+		embedJSON, autoBM, lin, clean := false, false, false, false
+		extFig, dropB, dropD, reocr, skipS := false, false, false, false, false
+		explicit := map[string]bool{"pdfa": true, "pdfua2": true}
+
+		if err := applyPresetDefaults("archive", nil, explicit,
+			&dpi, &bdpi, &pdfa, &pdfua, &pdfua2,
+			&embedJSON, &autoBM, &lin, &clean,
+			&extFig, &dropB, &dropD, &reocr, &skipS); err != nil {
+			t.Fatalf("applyPresetDefaults: %v", err)
+		}
+		if pdfua {
+			t.Error("archive preset enabled pdfua=true despite explicit -pdfua2")
+		}
+		if !pdfua2 || pdfa != "4f" {
+			t.Errorf("unexpected pdfa=%q pdfua2=%v", pdfa, pdfua2)
+		}
+		if !embedJSON || !lin {
+			t.Errorf("expected archive preset defaults embedJSON=%v lin=%v", embedJSON, lin)
+		}
+	})
+
+	t.Run("ConfigOverridesPresetAndCLIOverridesBoth", func(t *testing.T) {
+		cfg := &cliConfigFile{
+			Preset:    "archive",
+			PDFA:      "4f",
+			PDFUA2:    boolPtr(true),
+			Linearize: boolPtr(false),
+			DPI:       180,
+		}
+		mode, ocr, lang, pdfa := "editable", "tesseract", "eng", ""
+		dpi, bdpi := 300.0, 0.0
+		pdfua, pdfua2, lin, mrc, jbig2, embedJSON, extFig := false, false, false, false, false, false, false
+		dropB, dropD, reocr, normL, suppB, desc := false, false, false, false, false, false
+		ocrDig, diag, dew, dewC, clean, splitSp := false, false, false, false, false, false
+		autoBM, streamM, skipS := false, false, false
+		redactPII, pseudoPII, title, author, subject, keywords, doneD, errD := "", "", "", "", "", "", "", ""
+		workers, watchWorkers := 4, 1
+
+		// Explicit CLI flag -dpi=240 overrides config (180) and preset.
+		dpi = 240
+		explicit := map[string]bool{"dpi": true}
+
+		if err := applyPresetDefaults(cfg.Preset, cfg, explicit,
+			&dpi, &bdpi, &pdfa, &pdfua, &pdfua2,
+			&embedJSON, &autoBM, &lin, &clean,
+			&extFig, &dropB, &dropD, &reocr, &skipS); err != nil {
+			t.Fatalf("applyPresetDefaults: %v", err)
+		}
+		applyCLIConfigDefaults(cfg, explicit,
+			&mode, &ocr, &lang, &dpi, &bdpi, &pdfa, &pdfua, &pdfua2,
+			&lin, &mrc, &jbig2, &embedJSON, &extFig, &dropB, &dropD,
+			&reocr, &normL, &suppB, &desc, &ocrDig, &diag,
+			&dew, &dewC, &clean, &splitSp, &autoBM, &streamM,
+			&redactPII, &pseudoPII, &title, &author, &subject, &keywords,
+			&workers, &watchWorkers, &doneD, &errD)
+
+		if dpi != 240 {
+			t.Errorf("CLI explicit dpi = %v, want 240", dpi)
+		}
+		if pdfa != "4f" {
+			t.Errorf("config pdfa = %q, want 4f (must override archive preset 3u)", pdfa)
+		}
+		if lin {
+			t.Error("config linearize=false was clobbered by archive preset")
+		}
+		if pdfua {
+			t.Error("archive preset enabled pdfua=true despite config pdfua2=true")
+		}
+		if !pdfua2 {
+			t.Error("expected config pdfua2=true")
+		}
+		if !embedJSON || !autoBM || !clean {
+			t.Errorf("unset archive preset fields lost: embedJSON=%v autoBM=%v clean=%v", embedJSON, autoBM, clean)
+		}
+	})
+}
+
+func TestMoveProcessedInputAndCrossDeviceCopy(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "input.pdf")
+	dst := filepath.Join(dir, "moved.pdf")
+	payload := []byte("%PDF-1.4\nhello cross-device atomic move\n")
+	if err := os.WriteFile(src, payload, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := copyFileAtomicAndRemove(src, dst); err != nil {
+		t.Fatalf("copyFileAtomicAndRemove: %v", err)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) {
+		t.Errorf("source still exists after move: err=%v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("moved content mismatch: err=%v len=%d", err, len(got))
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o640 {
+			t.Errorf("preserved mode = %#o, want 0640", fi.Mode().Perm())
+		}
+	}
+
+	// Missing source must return an error instead of silently succeeding.
+	if err := moveProcessedInput(filepath.Join(dir, "missing.pdf"), filepath.Join(dir, "done")); err == nil {
+		t.Error("moveProcessedInput on missing file returned nil, want error")
+	}
+}
+
+func TestBatchStemCollisionDisambiguation(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Put doc.pdf, doc.png (colliding stem "doc"), and unique.pdf in the same batch dir.
+	makeDigitalPDF := func(path, text string) {
+		doc := gopdf.New()
+		p := doc.AddPage()
+		p.SetFont(gopdf.Helvetica, 12)
+		p.Text(72, 100, text)
+		if err := doc.Save(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeDigitalPDF(filepath.Join(inDir, "doc.pdf"), "PDF source document")
+	makeDigitalPDF(filepath.Join(inDir, "unique.pdf"), "Unique source document")
+
+	img := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+		}
+	}
+	f, err := os.Create(filepath.Join(inDir, "doc.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run batch directly with nil-OCR-safe blank image or stub OCR engine.
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	code := runBatchDir(context.Background(), inDir, outDir, "", gopdf.ScanConvertOptions{
+		Mode:             gopdf.ConvertEditable,
+		OCR:              nopOCREngine{},
+		NoDeskew:         true,
+		NoAutoRotate:     true,
+		NoEmbedFonts:     true,
+		NoDetectBarcodes: true,
+		NoDetectMath:     true,
+	}, nil, exportTargets{}, watchOptions{quiet: true})
+	if code != 0 {
+		t.Fatalf("runBatchDir exited with %d, want 0", code)
+	}
+
+	for _, want := range []string{"doc_pdf.pdf", "doc_png.pdf", "unique.pdf"} {
+		if !isValidConvertedOutput(filepath.Join(outDir, want), "") {
+			t.Errorf("expected valid output %s in %s", want, outDir)
+		}
+	}
+}
+
+type nopOCREngine struct{}
+
+func (nopOCREngine) Recognize(image.Image) ([]gopdf.OCRWord, error) { return nil, nil }
+
+type blockingOCREngine struct {
+	started chan struct{}
+}
+
+func (b *blockingOCREngine) Recognize(image.Image) ([]gopdf.OCRWord, error) { return nil, nil }
+
+func (b *blockingOCREngine) RecognizeLayout(img image.Image) (gopdf.OCRPageLayout, error) {
+	return b.RecognizeLayoutContext(context.Background(), img)
+}
+
+func (b *blockingOCREngine) RecognizeLayoutContext(ctx context.Context, _ image.Image) (gopdf.OCRPageLayout, error) {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return gopdf.OCRPageLayout{}, ctx.Err()
+}
+
+func TestResumeEncryptedOutput(t *testing.T) {
+	dir := t.TempDir()
+	inDir := filepath.Join(dir, "in")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	doc := gopdf.New()
+	p := doc.AddPage()
+	p.SetFont(gopdf.Helvetica, 12)
+	p.Text(72, 100, "Encrypted resume verification")
+	if err := doc.Save(filepath.Join(inDir, "secret.pdf")); err != nil {
+		t.Fatal(err)
+	}
+
+	const pass = "s3cr3t-pass"
+	if code := run([]string{"-quiet", "-out-password", pass, "-in", inDir, "-out", outDir}); code != 0 {
+		t.Fatalf("encrypted batch run 1 exited with %d", code)
+	}
+	outPDF := filepath.Join(outDir, "secret.pdf")
+	if isValidConvertedOutput(outPDF, "") {
+		t.Fatal("encrypted output unexpectedly opened without password")
+	}
+	if !isValidConvertedOutput(outPDF, pass) {
+		t.Fatal("isValidConvertedOutput failed to validate encrypted output with password")
+	}
+	fi1, err := os.Stat(outPDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if code := run([]string{"-quiet", "-resume", "-out-password", pass, "-in", inDir, "-out", outDir}); code != 0 {
+		t.Fatalf("encrypted batch run 2 (-resume) exited with %d", code)
+	}
+	fi2, err := os.Stat(outPDF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !fi2.ModTime().Equal(fi1.ModTime()) {
+		t.Errorf("-resume rewrote already-converted encrypted PDF (%v -> %v)", fi1.ModTime(), fi2.ModTime())
+	}
+}
+
+func TestBatchAndWatchCanceledNeverQuarantines(t *testing.T) {
+	makeScanPNG := func(path string) {
+		img := image.NewRGBA(image.Rect(0, 0, 240, 160))
+		for y := 0; y < 160; y++ {
+			for x := 0; x < 240; x++ {
+				img.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+			}
+		}
+		// Draw dark text-like strokes so the page is not classified as blank.
+		for y := 30; y < 110; y += 20 {
+			for x := 24; x < 210; x++ {
+				if (x/8)%2 == 0 {
+					for dy := 0; dy < 10; dy++ {
+						img.SetRGBA(x, y+dy, color.RGBA{R: 15, G: 15, B: 15, A: 255})
+					}
+				}
+			}
+		}
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("BatchCancel", func(t *testing.T) {
+		dir := t.TempDir()
+		inDir := filepath.Join(dir, "in")
+		outDir := filepath.Join(dir, "out")
+		errDir := filepath.Join(dir, "err")
+		if err := os.MkdirAll(inDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(inDir, "scan.png")
+		makeScanPNG(src)
+
+		eng := &blockingOCREngine{started: make(chan struct{}, 1)}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+		go func() {
+			done <- runBatchDir(ctx, inDir, outDir, "", gopdf.ScanConvertOptions{
+				Mode:             gopdf.ConvertEditable,
+				OCR:              eng,
+				NoDeskew:         true,
+				NoAutoRotate:     true,
+				NoEmbedFonts:     true,
+				NoDetectBarcodes: true,
+				NoDetectMath:     true,
+			}, nil, exportTargets{}, watchOptions{errorDir: errDir, quiet: true})
+		}()
+
+		select {
+		case <-eng.started:
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("blocking OCR never started in batch mode")
+		}
+		cancel()
+		code := <-done
+		if code != 130 {
+			t.Errorf("canceled runBatchDir exit code = %d, want 130", code)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Errorf("canceled batch input should remain in inbox, got err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(errDir, "scan.png")); !os.IsNotExist(err) {
+			t.Errorf("canceled batch input was wrongly quarantined into errorDir")
+		}
+	})
+
+	t.Run("WatchCancel", func(t *testing.T) {
+		dir := t.TempDir()
+		inDir := filepath.Join(dir, "in")
+		outDir := filepath.Join(dir, "out")
+		errDir := filepath.Join(dir, "err")
+		if err := os.MkdirAll(inDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := filepath.Join(inDir, "scan.png")
+		makeScanPNG(src)
+
+		eng := &blockingOCREngine{started: make(chan struct{}, 1)}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan int, 1)
+		go func() {
+			done <- runWatchDir(ctx, inDir, outDir, "", gopdf.ScanConvertOptions{
+				Mode:             gopdf.ConvertEditable,
+				OCR:              eng,
+				NoDeskew:         true,
+				NoAutoRotate:     true,
+				NoEmbedFonts:     true,
+				NoDetectBarcodes: true,
+				NoDetectMath:     true,
+			}, nil, exportTargets{}, watchOptions{
+				interval: 25 * time.Millisecond,
+				errorDir: errDir,
+				workers:  1,
+				quiet:    true,
+			})
+		}()
+
+		select {
+		case <-eng.started:
+		case <-time.After(3 * time.Second):
+			cancel()
+			t.Fatal("blocking OCR never started in watch mode")
+		}
+		cancel()
+		code := <-done
+		if code != 0 {
+			t.Errorf("canceled runWatchDir exit code = %d, want 0", code)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Errorf("canceled watch input should remain in inbox, got err=%v", err)
+		}
+		if _, err := os.Stat(filepath.Join(errDir, "scan.png")); !os.IsNotExist(err) {
+			t.Errorf("canceled watch input was wrongly quarantined into errorDir")
+		}
+	})
 }

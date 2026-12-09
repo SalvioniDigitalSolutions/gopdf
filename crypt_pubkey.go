@@ -192,11 +192,12 @@ func buildPubKeyCrypt(recipients []Recipient, method EncryptionMethod) (*stdCryp
 		},
 	}
 	return &stdCrypt{
-		key:     fileKey,
-		r:       int(r),
-		stmF:    cm,
-		strF:    cm,
-		encDict: encDict,
+		key:             fileKey,
+		r:               int(r),
+		stmF:            cm,
+		strF:            cm,
+		encryptMetadata: true,
+		encDict:         encDict,
 	}, nil
 }
 
@@ -293,31 +294,96 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 	case 1, 2:
 		c.stmF, c.strF = cryptRC4, cryptRC4
 		c.r = 2
-		if l, ok := toInt(r.resolve(enc["Length"])); ok && l > 0 {
-			keyBytes = l / 8
-		} else if v == 1 {
+		if v == 1 {
 			keyBytes = 5
+		}
+		if _, hasLen := enc["Length"]; hasLen {
+			l, ok := toInt(r.resolve(enc["Length"]))
+			if !ok || l < 40 || l > 128 || l%8 != 0 {
+				return nil, fmt.Errorf("gopdf: invalid public-key encryption key length %d", l)
+			}
+			keyBytes = l / 8
 		}
 		recipArr, _ = r.resolve(enc["Recipients"]).(Array)
 	case 4, 5:
 		cf, _ := r.resolve(enc["CF"]).(Dict)
-		stmName, _ := r.resolve(enc["StmF"]).(Name)
-		if stmName == "" {
-			stmName = "DefaultCryptFilter"
+		lookup := func(key Name) (cryptMethod, int, int, Dict, error) {
+			name, _ := r.resolve(enc[key]).(Name)
+			if name == "" {
+				if _, ok := r.resolve(cf["DefaultCryptFilter"]).(Dict); ok {
+					name = "DefaultCryptFilter"
+				} else {
+					return cryptNone, 4, 0, nil, nil
+				}
+			}
+			if name == "Identity" {
+				return cryptNone, 4, 0, nil, nil
+			}
+			dcf, ok := r.resolve(cf[name]).(Dict)
+			if !ok {
+				return cryptNone, 0, 0, nil, fmt.Errorf("gopdf: unknown public-key crypt filter /%s", name)
+			}
+			if dcf["CFM"] == nil {
+				return cryptNone, 4, 0, dcf, nil
+			}
+			cfm, ok := r.resolve(dcf["CFM"]).(Name)
+			if !ok {
+				return cryptNone, 0, 0, nil, errors.New("gopdf: malformed public-key crypt filter /CFM")
+			}
+			switch cfm {
+			case "AESV3":
+				return cryptAESV3, 6, 32, dcf, nil
+			case "AESV2":
+				return cryptAESV2, 4, 16, dcf, nil
+			case "V2":
+				kb := 16
+				if _, hasLen := dcf["Length"]; hasLen {
+					l, ok := toInt(r.resolve(dcf["Length"]))
+					if !ok || l <= 0 {
+						return cryptNone, 0, 0, nil, errors.New("gopdf: invalid public-key crypt filter /Length")
+					}
+					if l <= 32 {
+						if l < 5 || l > 16 {
+							return cryptNone, 0, 0, nil, fmt.Errorf("gopdf: invalid public-key RC4 key length %d bytes", l)
+						}
+						kb = l
+					} else {
+						if l < 40 || l > 128 || l%8 != 0 {
+							return cryptNone, 0, 0, nil, fmt.Errorf("gopdf: invalid public-key RC4 key length %d bits", l)
+						}
+						kb = l / 8
+					}
+				}
+				return cryptRC4, 4, kb, dcf, nil
+			case "None":
+				return cryptNone, 4, 0, dcf, nil
+			default:
+				return cryptNone, 0, 0, nil, fmt.Errorf("gopdf: unsupported public-key crypt filter method /%s", cfm)
+			}
 		}
-		dcf, _ := r.resolve(cf[stmName]).(Dict)
-		if dcf != nil {
+		stmM, stmR, stmKB, stmDCF, err := lookup("StmF")
+		if err != nil {
+			return nil, err
+		}
+		strM, strR, strKB, strDCF, err := lookup("StrF")
+		if err != nil {
+			return nil, err
+		}
+		c.stmF = stmM
+		c.strF = strM
+		c.r = maxInt(stmR, strR)
+		if kb := maxInt(stmKB, strKB); kb > 0 {
+			keyBytes = kb
+		}
+		for _, dcf := range []Dict{stmDCF, strDCF} {
+			if dcf == nil {
+				continue
+			}
 			if b, ok := r.resolve(dcf["EncryptMetadata"]).(bool); ok {
 				encryptMetadata = b
 			}
-			recipArr, _ = r.resolve(dcf["Recipients"]).(Array)
-			switch cfm, _ := r.resolve(dcf["CFM"]).(Name); cfm {
-			case "AESV3":
-				c.stmF, c.strF, c.r, keyBytes = cryptAESV3, cryptAESV3, 6, 32
-			case "AESV2":
-				c.stmF, c.strF, c.r, keyBytes = cryptAESV2, cryptAESV2, 4, 16
-			case "V2":
-				c.stmF, c.strF, c.r, keyBytes = cryptRC4, cryptRC4, 4, 16
+			if len(recipArr) == 0 {
+				recipArr, _ = r.resolve(dcf["Recipients"]).(Array)
 			}
 		}
 		if len(recipArr) == 0 {
@@ -329,6 +395,7 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 	default:
 		return nil, fmt.Errorf("gopdf: unsupported public-key encryption version V=%d", v)
 	}
+	c.encryptMetadata = encryptMetadata
 
 	if len(recipArr) == 0 {
 		return nil, errors.New("gopdf: public-key /Encrypt dictionary has no /Recipients")
@@ -353,7 +420,7 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 		return nil, ErrCertificateRequired
 	}
 
-	if c.stmF == cryptAESV3 || v == 5 {
+	if c.stmF == cryptAESV3 || c.strF == cryptAESV3 || v == 5 {
 		h := sha256.New()
 		h.Write(seed)
 		for _, rec := range rawRecips {

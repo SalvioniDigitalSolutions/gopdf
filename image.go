@@ -38,6 +38,7 @@ type imageData struct {
 	dct             bool   // data is raw JPEG (DCTDecode)
 	ccitt           bool   // data is raw CCITT Group 4 (CCITTFaxDecode, /K -1)
 	ccittBlackIs1   bool   // /BlackIs1 flag in /DecodeParms for CCITTFaxDecode
+	jbig2           bool   // data is raw 1-bit JBIG2 (JBIG2Decode)
 	invert          bool   // Adobe CMYK JPEG: samples are stored inverted
 	data            []byte // JPEG/CCITT bytes, or raw samples row by row (nil when spooled)
 	smask           []byte // optional 8-bit alpha samples (nil when spooled)
@@ -83,6 +84,9 @@ func (d *Document) AddImageReader(r io.Reader) (*Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: decoding image: %w", err)
 	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 65536 || cfg.Height > 65536 || uint64(cfg.Width)*uint64(cfg.Height) > 1<<28 {
+		return nil, fmt.Errorf("gopdf: image dimensions %dx%d exceed safety limits", cfg.Width, cfg.Height)
+	}
 	if format == "jpeg" {
 		cs := "DeviceRGB"
 		switch cfg.ColorModel {
@@ -118,6 +122,9 @@ func (d *Document) AddImage(m image.Image) (*Image, error) {
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
 		return nil, fmt.Errorf("gopdf: image has empty bounds")
+	}
+	if w > 65536 || h > 65536 || uint64(w)*uint64(h) > 1<<28 {
+		return nil, fmt.Errorf("gopdf: image dimensions %dx%d exceed safety limits", w, h)
 	}
 
 	if gray, ok := m.(*image.Gray); ok {
@@ -158,10 +165,17 @@ func (d *Document) AddImage(m image.Image) (*Image, error) {
 						r, g, bl = 0, 0, 0
 					} else {
 						// Un-premultiply so translucent pixels
-						// keep their true color.
-						r = uint8((uint32(r)*255 + uint32(a)/2) / uint32(a))
-						g = uint8((uint32(g)*255 + uint32(a)/2) / uint32(a))
-						bl = uint8((uint32(bl)*255 + uint32(a)/2) / uint32(a))
+						// keep their true color, clamping out-of-gamut samples.
+						unpremul := func(v, a uint8) uint8 {
+							u := (uint32(v)*255 + uint32(a)/2) / uint32(a)
+							if u > 255 {
+								return 255
+							}
+							return uint8(u)
+						}
+						r = unpremul(r, a)
+						g = unpremul(g, a)
+						bl = unpremul(bl, a)
 					}
 				}
 				rgb = append(rgb, r, g, bl)
@@ -247,6 +261,9 @@ func (d *Document) AddImageBitonalCCITT(img image.Image, threshold uint8) (*Imag
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 {
 		return nil, fmt.Errorf("gopdf: image has empty bounds")
+	}
+	if w > 65536 || h > 65536 || uint64(w)*uint64(h) > 1<<28 {
+		return nil, fmt.Errorf("gopdf: image dimensions %dx%d exceed safety limits", w, h)
 	}
 	if threshold == 0 {
 		threshold = 128
@@ -377,7 +394,7 @@ func (d *Document) addImageData(data *imageData) *Image {
 	}
 	if d.mediaSpool != nil && d.mediaSpool.file != nil {
 		if len(data.data) > 0 {
-			if data.dct || data.ccitt {
+			if data.dct || data.ccitt || data.jbig2 {
 				if off, n, err := d.mediaSpool.write(data.data); err == nil {
 					data.spoolOff = off
 					data.spoolLen = n

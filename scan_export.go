@@ -965,7 +965,7 @@ func (r *ScanConvertReport) renderTextDocument(markdown bool) string {
 		if markdown && len(pg.Barcodes) > 0 {
 			for _, bc := range pg.Barcodes {
 				pieces = append(pieces, piece{
-					text:   fmt.Sprintf("- **%s**: `%s`", bc.Format, bc.Value),
+					text:   fmt.Sprintf("- **%s**: %s", bc.Format, markdownCodeSpan(bc.Value)),
 					isList: true,
 				})
 			}
@@ -1054,13 +1054,73 @@ func formatMarkdownTable(rows [][]string, numCols int) string {
 	return b.String()
 }
 
+// markdownCodeSpan wraps s in a CommonMark inline code span using a backtick
+// fence strictly longer than the longest backtick run in s, normalizing line
+// breaks to spaces and adding single-space padding when s begins or ends with
+// a backtick (or has symmetric outer spaces around non-space content).
+func markdownCodeSpan(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+
+	maxRun, curRun := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if len(s) > 0 && (s[0] == '`' || s[len(s)-1] == '`' || (s[0] == ' ' && s[len(s)-1] == ' ' && strings.TrimSpace(s) != "")) {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
+}
+
 func escapeMarkdownTableCell(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, "|", `\|`)
-	return s
+	if !strings.ContainsRune(s, '|') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); {
+		if s[i] == '\\' {
+			j := i
+			for j < len(s) && s[j] == '\\' {
+				j++
+			}
+			if j < len(s) && s[j] == '|' {
+				// Double every backslash in a run immediately preceding '|' so
+				// GFM pairs all original backslashes and still treats '\|' as
+				// an escaped pipe rather than splitting columns.
+				for k := i; k < j; k++ {
+					b.WriteString(`\\`)
+				}
+				b.WriteString(`\|`)
+				i = j + 1
+				continue
+			}
+			b.WriteString(s[i:j])
+			i = j
+			continue
+		}
+		if s[i] == '|' {
+			b.WriteString(`\|`)
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
 }
 
 func formatPlainTextTable(rows [][]string) string {
@@ -1081,8 +1141,60 @@ func formatPlainTextTable(rows [][]string) string {
 	return strings.Join(lines, "\n")
 }
 
+// sanitizeCSVCell neutralizes spreadsheet formula injection (CSV/DDE) for
+// cells starting (raw or after leading whitespace) with '=', '+', '-', '@',
+// '\t', or '\r', while preserving strictly numeric signed literals like
+// "-123.45" or "+42.5".
+func sanitizeCSVCell(cell string) string {
+	if cell == "" {
+		return ""
+	}
+	if cell[0] == '\t' || cell[0] == '\r' {
+		return "'" + cell
+	}
+	trimmed := strings.TrimLeft(cell, " \t\r\n")
+	if trimmed == "" {
+		return cell
+	}
+	switch trimmed[0] {
+	case '=', '@':
+		return "'" + cell
+	case '+', '-':
+		if isStrictSignedNumber(trimmed) {
+			return cell
+		}
+		return "'" + cell
+	}
+	return cell
+}
+
+func isStrictSignedNumber(s string) bool {
+	if len(s) < 2 || (s[0] != '+' && s[0] != '-') {
+		return false
+	}
+	rest := strings.TrimRight(s[1:], " \t\r\n")
+	if rest == "" {
+		return false
+	}
+	digits, dots := 0, 0
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c >= '0' && c <= '9' {
+			digits++
+		} else if c == '.' {
+			dots++
+			if dots > 1 {
+				return false
+			}
+		} else {
+			return false
+		}
+	}
+	return digits > 0
+}
+
 // ToCSV encodes the table's rows using RFC 4180 CSV formatting via the
-// standard encoding/csv package.
+// standard encoding/csv package, neutralizing spreadsheet formula injection.
 func (t ConvertedTable) ToCSV() string {
 	if len(t.Rows) == 0 {
 		return ""
@@ -1090,7 +1202,11 @@ func (t ConvertedTable) ToCSV() string {
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
 	for _, row := range t.Rows {
-		_ = w.Write(row)
+		safe := make([]string, len(row))
+		for i, cell := range row {
+			safe[i] = sanitizeCSVCell(cell)
+		}
+		_ = w.Write(safe)
 	}
 	w.Flush()
 	return buf.String()

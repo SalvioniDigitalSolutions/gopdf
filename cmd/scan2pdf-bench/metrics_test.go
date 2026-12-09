@@ -537,7 +537,7 @@ func buildSmokeCase(t *testing.T, name string, bg, ink color.NRGBA, lines []stri
 func TestBuildSyntheticBenchCasesBitmap(t *testing.T) {
 	// Verify the built-in 5-case synthetic suite renders cleanly via pure-Go
 	// bitmaps (no pdftoppm required) with readable PDF structure and metadata.
-	cases, err := buildSyntheticBenchCases(48, "")
+	cases, err := buildSyntheticBenchCases(context.Background(), 48, "")
 	if err != nil {
 		t.Fatalf("buildSyntheticBenchCases: %v", err)
 	}

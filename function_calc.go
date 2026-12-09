@@ -251,7 +251,7 @@ func clampRange(v, lo, hi float64) float64 {
 	if lo > hi {
 		lo, hi = hi, lo
 	}
-	if v < lo {
+	if math.IsNaN(v) || v < lo {
 		return lo
 	}
 	if v > hi {
@@ -387,7 +387,11 @@ func (m *calcMachine) apply(op string) bool {
 			if b == 0 {
 				return false
 			}
-			return m.push(float64(a/b), calcInt)
+			q := a / b
+			if q < math.MinInt32 || q > math.MaxInt32 {
+				return false
+			}
+			return m.push(float64(q), calcInt)
 		case "mod":
 			if b == 0 {
 				return false
@@ -414,9 +418,19 @@ func (m *calcMachine) apply(op string) bool {
 		}
 		switch op {
 		case "abs":
-			return m.push(math.Abs(a.v), a.kind)
+			v := math.Abs(a.v)
+			kind := a.kind
+			if kind == calcInt && (v < math.MinInt32 || v > math.MaxInt32) {
+				kind = calcReal
+			}
+			return m.push(v, kind)
 		case "neg":
-			return m.push(-a.v, a.kind)
+			v := -a.v
+			kind := a.kind
+			if kind == calcInt && (v < math.MinInt32 || v > math.MaxInt32) {
+				kind = calcReal
+			}
+			return m.push(v, kind)
 		case "ceiling":
 			return m.push(math.Ceil(a.v), a.kind)
 		case "floor":
@@ -534,14 +548,15 @@ func (m *calcMachine) apply(op string) bool {
 		return true
 	case "copy":
 		n, ok := m.integer()
-		if !ok || n < 0 || int(n) > len(m.stack) || len(m.stack)+int(n) > calcStackMax {
+		if !ok || n < 0 || n > int64(len(m.stack)) || int64(len(m.stack))+n > calcStackMax {
 			return false
 		}
-		m.stack = append(m.stack, m.stack[len(m.stack)-int(n):]...)
+		ni := int(n)
+		m.stack = append(m.stack, m.stack[len(m.stack)-ni:]...)
 		return true
 	case "index":
 		n, ok := m.integer()
-		if !ok || n < 0 || int(n) >= len(m.stack) || len(m.stack) >= calcStackMax {
+		if !ok || n < 0 || n >= int64(len(m.stack)) || len(m.stack) >= calcStackMax {
 			return false
 		}
 		m.stack = append(m.stack, m.stack[len(m.stack)-1-int(n)])
@@ -549,7 +564,7 @@ func (m *calcMachine) apply(op string) bool {
 	case "roll":
 		j, ok1 := m.integer()
 		n, ok2 := m.integer()
-		if !ok1 || !ok2 || n < 0 || int(n) > len(m.stack) {
+		if !ok1 || !ok2 || n < 0 || n > int64(len(m.stack)) {
 			return false
 		}
 		if n == 0 {

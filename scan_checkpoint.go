@@ -29,7 +29,7 @@ func newScanCheckpointer(baseDir string, r *Reader, pageIndices []int, opts Scan
 	}
 	fp := computeScanCheckpointFingerprint(r, pageIndices, opts)
 	dir := filepath.Join(baseDir, "gopdf-chk-"+fp[:20])
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("gopdf: creating checkpoint dir %s: %w", dir, err)
 	}
 	return &scanCheckpointer{dir: dir}, nil
@@ -37,22 +37,15 @@ func newScanCheckpointer(baseDir string, r *Reader, pageIndices []int, opts Scan
 
 func computeScanCheckpointFingerprint(r *Reader, pageIndices []int, opts ScanConvertOptions) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v2|npages=%d|", r.NumPages())
+	fmt.Fprintf(h, "v3|npages=%d|", r.NumPages())
 	if len(r.data) > 0 {
 		fmt.Fprintf(h, "len=%d|", len(r.data))
-		head := len(r.data)
-		if head > 65536 {
-			head = 65536
-		}
-		_, _ = h.Write(r.data[:head])
-		if len(r.data) > 65536 {
-			_, _ = h.Write(r.data[len(r.data)-65536:])
-		}
+		_, _ = h.Write(r.data)
 	}
 	for _, idx := range pageIndices {
 		fmt.Fprintf(h, "%d,", idx)
 	}
-	fmt.Fprintf(h, "|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
+	fmt.Fprintf(h, "|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|be=%v|ocr=%T|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
 		opts.Mode, opts.DPI, opts.BackdropDPI, opts.BackgroundQuality,
 		opts.MinConfidence, opts.ReviewConfidence, opts.Language,
 		opts.PDFA, opts.PDFUA, opts.PDFUA2, opts.EmbedStructuredData, opts.ExtractFigures,
@@ -61,6 +54,7 @@ func computeScanCheckpointFingerprint(r *Reader, pageIndices []int, opts ScanCon
 		opts.HighlightLowConfidence, opts.MRC, opts.JBIG2,
 		opts.NormalizeIllumination, opts.SuppressBleedThrough, opts.DescreenHalftone,
 		opts.ReOCRWeakWords, opts.OCRDigitalImages, opts.DetectDiagonalText, opts.NoVerticalCJK,
+		opts.BestEffort, opts.OCR,
 		opts.NoDeskew, opts.NoAutoRotate,
 		opts.NoEmbedFonts, opts.NoPreserveDigital, opts.NoDetectTables,
 		opts.NoTagPDF, opts.NoDetectLinks, opts.NoVerticalMargins,
@@ -154,6 +148,8 @@ type chkFormField struct {
 	Name, Kind string
 	X, Y, W, H float64
 	Selected   bool
+	Options    []string
+	FormatHint string
 }
 
 type chkRule struct {
@@ -398,7 +394,15 @@ func toChkPageItem(res convertedPageData) (chkPageItem, error) {
 	}
 	for _, ff := range res.layout.formFields {
 		item.FormFields = append(item.FormFields, chkFormField{
-			Name: ff.name, Kind: ff.kind, X: ff.x, Y: ff.y, W: ff.w, H: ff.h, Selected: ff.selected,
+			Name:       ff.name,
+			Kind:       ff.kind,
+			X:          ff.x,
+			Y:          ff.y,
+			W:          ff.w,
+			H:          ff.h,
+			Selected:   ff.selected,
+			Options:    append([]string(nil), ff.options...),
+			FormatHint: ff.formatHint,
 		})
 	}
 
@@ -577,7 +581,15 @@ func fromChkPageItem(item chkPageItem) (convertedPageData, error) {
 	}
 	for _, cf := range item.FormFields {
 		res.layout.formFields = append(res.layout.formFields, detectedFormField{
-			name: cf.Name, kind: cf.Kind, x: cf.X, y: cf.Y, w: cf.W, h: cf.H, selected: cf.Selected,
+			name:       cf.Name,
+			kind:       cf.Kind,
+			x:          cf.X,
+			y:          cf.Y,
+			w:          cf.W,
+			h:          cf.H,
+			selected:   cf.Selected,
+			options:    append([]string(nil), cf.Options...),
+			formatHint: cf.FormatHint,
 		})
 	}
 
@@ -626,9 +638,31 @@ func (c *scanCheckpointer) save(srcPage int, items []convertedPageData) error {
 		return err
 	}
 	dst := c.pagePath(srcPage)
-	tmp := dst + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(c.dir, "src-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	tmpPath := tmpFile.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }

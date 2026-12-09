@@ -169,7 +169,7 @@ func (t *jpxT1) decodeBlock(blk *jpxBlock, orient, style, roi int) {
 		seg := &blk.segs[si]
 		// Below the fourth plane a bypassing block sends its first two
 		// passes of each plane raw.
-		raw := style&0x01 != 0 && plane <= blk.numbps-4 && kind < 2
+		raw := style&0x01 != 0 && plane <= blk.numbps+roi-4 && kind < 2
 		if raw {
 			t.raw = jpxRawBits{data: seg.data}
 		} else {
@@ -203,8 +203,9 @@ func (t *jpxT1) decodeBlock(blk *jpxBlock, orient, style, roi int) {
 		// What was shifted up comes back down. Anything that reaches
 		// past the shift was in the region; the rest never moved. The
 		// magnitudes here carry one bit below the binary point.
+		thresh := int64(2) << uint(roi)
 		for i, m := range t.mag {
-			if m >= 2<<uint(roi) {
+			if int64(m) >= thresh {
 				t.mag[i] = m >> uint(roi)
 			}
 		}

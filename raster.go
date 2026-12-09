@@ -117,6 +117,9 @@ func cubicIsFlat(p0, p1, p2, p3 point, tol float64) bool {
 	d1 := math.Abs((p1.x-p3.x)*dy - (p1.y-p3.y)*dx)
 	d2 := math.Abs((p2.x-p3.x)*dy - (p2.y-p3.y)*dx)
 	dd := d1 + d2
+	if math.IsNaN(dd) || math.IsInf(dd, 0) || math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
+		return true
+	}
 	return dd*dd <= tol*(dx*dx+dy*dy)
 }
 
@@ -125,6 +128,9 @@ func (p *rasterPath) bounds() (minX, minY, maxX, maxY float64, ok bool) {
 	first := true
 	for _, s := range p.subs {
 		for _, pt := range s.pts {
+			if math.IsNaN(pt.x) || math.IsInf(pt.x, 0) || math.IsNaN(pt.y) || math.IsInf(pt.y, 0) {
+				continue
+			}
 			if first {
 				minX, minY, maxX, maxY, first = pt.x, pt.y, pt.x, pt.y, false
 				continue
@@ -148,6 +154,10 @@ type edge struct {
 func buildEdges(p *rasterPath) []edge {
 	var out []edge
 	add := func(a, b point) {
+		if math.IsNaN(a.x) || math.IsInf(a.x, 0) || math.IsNaN(a.y) || math.IsInf(a.y, 0) ||
+			math.IsNaN(b.x) || math.IsInf(b.x, 0) || math.IsNaN(b.y) || math.IsInf(b.y, 0) {
+			return
+		}
 		if a.y == b.y {
 			return // horizontal edges never cross a scanline
 		}
@@ -156,6 +166,9 @@ func buildEdges(p *rasterPath) []edge {
 			e = edge{x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1}
 		}
 		e.dxdy = (e.x1 - e.x0) / (e.y1 - e.y0)
+		if math.IsNaN(e.dxdy) || math.IsInf(e.dxdy, 0) {
+			return
+		}
 		out = append(out, e)
 	}
 	for _, s := range p.subs {
@@ -180,13 +193,16 @@ type spanFunc func(y, x0, x1 int, cov []float64)
 // page of many small fills costs no more memory than a page of one.
 func fillPath(p *rasterPath, w, h int, evenOdd bool, fn spanFunc) {
 	minX, minY, maxX, maxY, ok := p.bounds()
-	if !ok {
+	if !ok || w <= 0 || h <= 0 {
 		return
 	}
-	y0 := clampInt(int(math.Floor(minY)), 0, h)
-	y1 := clampInt(int(math.Ceil(maxY))+1, 0, h)
-	x0 := clampInt(int(math.Floor(minX)), 0, w)
-	x1 := clampInt(int(math.Ceil(maxX))+1, 0, w)
+	if maxY < 0 || minY >= float64(h) || maxX < 0 || minX >= float64(w) {
+		return
+	}
+	y0 := clampInt(int(math.Floor(math.Max(0, minY))), 0, h)
+	y1 := clampInt(int(math.Ceil(math.Min(float64(h), maxY)))+1, 0, h)
+	x0 := clampInt(int(math.Floor(math.Max(0, minX))), 0, w)
+	x1 := clampInt(int(math.Ceil(math.Min(float64(w), maxX)))+1, 0, w)
 	if y0 >= y1 || x0 >= x1 {
 		return
 	}
@@ -271,7 +287,7 @@ func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) 
 // addSpan adds coverage over [xa,xb) of one row, giving the two end
 // pixels only the fraction the span actually covers.
 func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
-	if xb <= xa {
+	if w <= 0 || math.IsNaN(xa) || math.IsInf(xa, 0) || math.IsNaN(xb) || math.IsInf(xb, 0) || xb <= xa {
 		return false
 	}
 	if xa < 0 {
@@ -284,6 +300,9 @@ func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
 		return false
 	}
 	ia, ib := int(xa), int(xb)
+	if ia < 0 || ia >= w || ib < ia {
+		return false
+	}
 	if ia == ib {
 		cov[ia] += (xb - xa) * weight
 		return true

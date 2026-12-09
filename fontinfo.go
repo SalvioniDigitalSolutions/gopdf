@@ -460,9 +460,11 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 			}
 		}
 	}
+	const maxCID = 65535
+	budget := 1 << 17
 	if w, ok := r.resolve(desc["W"]).(Array); ok {
 		// /W is a sequence of either "c [w1 w2 ...]" or "cFirst cLast w".
-		for i := 0; i < len(w); {
+		for i := 0; i < len(w) && budget > 0; {
 			start, ok := toInt(r.resolve(w[i]))
 			if !ok || i+1 >= len(w) {
 				break
@@ -470,8 +472,19 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 			switch next := r.resolve(w[i+1]).(type) {
 			case Array:
 				for j, e := range next {
+					if budget <= 0 {
+						break
+					}
+					cid := start + j
+					if cid < 0 {
+						continue
+					}
+					if cid > maxCID {
+						break
+					}
 					if width, ok := toFloat(r.resolve(e)); ok {
-						fi.widths[uint32(start+j)] = width
+						fi.widths[uint32(cid)] = width
+						budget--
 					}
 				}
 				i += 2
@@ -482,9 +495,19 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 					continue
 				}
 				width, ok2 := toFloat(r.resolve(w[i+2]))
-				if ok2 && end >= start && end-start <= 1<<16 {
-					for c := start; c <= end; c++ {
-						fi.widths[uint32(c)] = width
+				if ok2 && end >= start {
+					lo, hi := start, end
+					if lo < 0 {
+						lo = 0
+					}
+					if hi > maxCID {
+						hi = maxCID
+					}
+					if hi >= lo && hi-lo <= maxCID {
+						for c := lo; c <= hi && budget > 0; c++ {
+							fi.widths[uint32(c)] = width
+							budget--
+						}
 					}
 				}
 				i += 3
@@ -492,21 +515,29 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 		}
 	}
 	// /W2 is a sequence of either "c [w1y vx vy ...]" or "cFirst cLast w1y vx vy".
-	if w2, ok := r.resolve(desc["W2"]).(Array); ok {
+	if w2, ok := r.resolve(desc["W2"]).(Array); ok && budget > 0 {
 		fi.w2 = make(map[uint32][3]float64)
-		for i := 0; i < len(w2); {
+		for i := 0; i < len(w2) && budget > 0; {
 			start, ok := toInt(r.resolve(w2[i]))
 			if !ok || i+1 >= len(w2) {
 				break
 			}
 			switch next := r.resolve(w2[i+1]).(type) {
 			case Array:
-				for j := 0; j+2 < len(next); j += 3 {
+				for j := 0; j+2 < len(next) && budget > 0; j += 3 {
+					cid := start + j/3
+					if cid < 0 {
+						continue
+					}
+					if cid > maxCID {
+						break
+					}
 					w1y, ok1 := toFloat(r.resolve(next[j]))
 					vx, ok2 := toFloat(r.resolve(next[j+1]))
 					vy, ok3 := toFloat(r.resolve(next[j+2]))
 					if ok1 && ok2 && ok3 {
-						fi.w2[uint32(start+j/3)] = [3]float64{w1y, vx, vy}
+						fi.w2[uint32(cid)] = [3]float64{w1y, vx, vy}
+						budget--
 					}
 				}
 				i += 2
@@ -519,9 +550,19 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 				w1y, ok2 := toFloat(r.resolve(w2[i+2]))
 				vx, ok3 := toFloat(r.resolve(w2[i+3]))
 				vy, ok4 := toFloat(r.resolve(w2[i+4]))
-				if ok2 && ok3 && ok4 && end >= start && end-start <= 1<<16 {
-					for c := start; c <= end; c++ {
-						fi.w2[uint32(c)] = [3]float64{w1y, vx, vy}
+				if ok2 && ok3 && ok4 && end >= start {
+					lo, hi := start, end
+					if lo < 0 {
+						lo = 0
+					}
+					if hi > maxCID {
+						hi = maxCID
+					}
+					if hi >= lo && hi-lo <= maxCID {
+						for c := lo; c <= hi && budget > 0; c++ {
+							fi.w2[uint32(c)] = [3]float64{w1y, vx, vy}
+							budget--
+						}
 					}
 				}
 				i += 5
@@ -540,7 +581,11 @@ func (fi *fontInfo) verticalMetrics(code uint32) (w1y, vx, vy float64) {
 	if m, ok := fi.w2[cid]; ok {
 		return m[0], m[1], m[2]
 	}
-	return fi.dw2[1], fi.codeWidth(cid) / 2, fi.dw2[0]
+	w0 := fi.defWidth
+	if w, ok := fi.widths[cid]; ok {
+		w0 = w
+	}
+	return fi.dw2[1], w0 / 2, fi.dw2[0]
 }
 
 // codeWidth returns the advance width of one character code, in 1/1000 em.

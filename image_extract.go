@@ -321,6 +321,14 @@ func (im ImageRef) decodeBase() (img image.Image, err error) {
 		if err != nil {
 			return nil, err
 		}
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 65536 || cfg.Height > 65536 ||
+			uint64(cfg.Width)*uint64(cfg.Height) > 1<<28 {
+			return nil, fmt.Errorf("gopdf: JPEG image dimensions %dx%d out of range", cfg.Width, cfg.Height)
+		}
 		decoded, err := jpeg.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, err
@@ -788,6 +796,10 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 
 	// An image mask is a one-bit stencil: mapped values <= 0.5 are painted.
 	if im.ColorSpace == "ImageMask" {
+		needed := ((int64(w) + 7) / 8) * int64(h)
+		if int64(w)*int64(h) > 1<<18 && (len(samples) == 0 || int64(len(samples)) < needed/4) {
+			return nil, fmt.Errorf("gopdf: image mask sample stream truncated (%d < %d bytes)", len(samples), needed)
+		}
 		d0, d1 := 0.0, 1.0
 		if d := floatArray(r, im.stream.dict["Decode"]); len(d) >= 2 {
 			d0, d1 = d[0], d[1]
@@ -817,6 +829,10 @@ func (im ImageRef) fromSamples(samples []byte) (image.Image, error) {
 	}
 	if comps <= 0 {
 		return nil, fmt.Errorf("gopdf: image colour space %q has no components", space)
+	}
+	needed := ((int64(w)*int64(comps)*int64(bpc) + 7) / 8) * int64(h)
+	if int64(w)*int64(h) > 1<<18 && (len(samples) == 0 || int64(len(samples)) < needed/4) {
+		return nil, fmt.Errorf("gopdf: image sample stream truncated (%d < %d bytes)", len(samples), needed)
 	}
 	csObj := readColorSpace(r, im.stream.dict["ColorSpace"], 0)
 	maxVal := float64(int(1)<<uint(bpc) - 1)
@@ -1038,6 +1054,9 @@ func (im ImageRef) colorSpaceInfo() (string, int, []byte, error) {
 		case "DeviceN":
 			if len(t) >= 2 {
 				if names, ok := r.resolve(t[1]).(Array); ok && len(names) > 0 {
+					if len(names) > 32 {
+						return "", 0, nil, fmt.Errorf("gopdf: DeviceN colour space has too many components (%d)", len(names))
+					}
 					return "DeviceN", len(names), nil, nil
 				}
 			}
@@ -1324,6 +1343,12 @@ func applySoftMaskWithMatte(base image.Image, mask *image.Gray, matte []float64,
 	if mb.Dy() > h {
 		h = mb.Dy()
 	}
+	if w > 65536 || h > 65536 || int64(w)*int64(h) > 1<<28 {
+		w, h = b.Dx(), b.Dy()
+	}
+	if w > 65536 || h > 65536 || int64(w)*int64(h) > 1<<28 {
+		return base
+	}
 	out := image.NewNRGBA(image.Rect(0, 0, w, h))
 
 	// Exact CMYK matte un-premultiplication when parent samples remain in CMYK.
@@ -1388,22 +1413,22 @@ func applySoftMaskWithMatte(base image.Image, mask *image.Gray, matte []float64,
 // byte boundary.
 type bitReader struct {
 	data     []byte
-	rowBytes int
+	rowBytes int64
 	bpc      int
-	pos      int // bit position within the current row
-	rowStart int
+	pos      int64 // bit position within the current row
+	rowStart int64
 }
 
 func newBitReader(data []byte, width, comps, bpc int) *bitReader {
 	return &bitReader{
 		data:     data,
-		rowBytes: (width*comps*bpc + 7) / 8,
+		rowBytes: (int64(width)*int64(comps)*int64(bpc) + 7) / 8,
 		bpc:      bpc,
 	}
 }
 
 func (b *bitReader) startRow(y int) {
-	b.rowStart = y * b.rowBytes
+	b.rowStart = int64(y) * b.rowBytes
 	b.pos = 0
 }
 
@@ -1411,11 +1436,11 @@ func (b *bitReader) next() uint32 {
 	var v uint32
 	for i := 0; i < b.bpc; i++ {
 		byteIdx := b.rowStart + (b.pos >> 3)
-		if byteIdx < 0 || byteIdx >= len(b.data) {
+		if byteIdx < 0 || byteIdx >= int64(len(b.data)) {
 			v <<= uint(b.bpc - i)
 			break
 		}
-		bit := (b.data[byteIdx] >> uint(7-(b.pos&7))) & 1
+		bit := (b.data[int(byteIdx)] >> uint(7-(b.pos&7))) & 1
 		v = v<<1 | uint32(bit)
 		b.pos++
 	}

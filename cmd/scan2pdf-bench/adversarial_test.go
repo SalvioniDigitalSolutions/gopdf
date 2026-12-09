@@ -10,8 +10,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"github.com/SalvioniDigitalSolutions/gopdf"
@@ -614,29 +616,29 @@ func TestVerifyExternalConformance(t *testing.T) {
 	_, hasVera := exec.LookPath("verapdf")
 
 	t.Run("ValidPDF", func(t *testing.T) {
-		qpdfOK, veraChecked, detail := verifyExternalConformance(validPath)
+		qpdfOK, veraOK, detail := verifyExternalConformance(context.Background(), validPath)
 		if detail == "" {
 			t.Error("expected non-empty detail string")
 		}
 		if hasQPDF == nil && !qpdfOK {
 			t.Errorf("qpdf is installed in PATH but qpdfOK=false: %s", detail)
 		}
-		if (hasVera == nil) != veraChecked {
-			t.Errorf("verapdfChecked=%v, want %v (detail=%s)", veraChecked, hasVera == nil, detail)
+		if hasVera != nil && veraOK {
+			t.Errorf("verapdf not installed in PATH but veraOK=true (detail=%s)", detail)
 		}
-		t.Logf("verifyExternalConformance(valid): qpdfOK=%v verapdfChecked=%v detail=%s", qpdfOK, veraChecked, detail)
+		t.Logf("verifyExternalConformance(valid): qpdfOK=%v veraOK=%v detail=%s", qpdfOK, veraOK, detail)
 	})
 
 	t.Run("MissingAndCorruptPathsNeverFailOrPanic", func(t *testing.T) {
-		qOK, vChk, detail := verifyExternalConformance(filepath.Join(tmpDir, "does-not-exist.pdf"))
-		if qOK || vChk || detail == "" {
-			t.Errorf("missing file: got (%v, %v, %q), want (false, false, non-empty)", qOK, vChk, detail)
+		qOK, vOK, detail := verifyExternalConformance(context.Background(), filepath.Join(tmpDir, "does-not-exist.pdf"))
+		if qOK || vOK || detail == "" {
+			t.Errorf("missing file: got (%v, %v, %q), want (false, false, non-empty)", qOK, vOK, detail)
 		}
 		corruptPath := filepath.Join(tmpDir, "corrupt.pdf")
 		if err := os.WriteFile(corruptPath, []byte("not a valid pdf"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		qOK2, _, detail2 := verifyExternalConformance(corruptPath)
+		qOK2, _, detail2 := verifyExternalConformance(context.Background(), corruptPath)
 		if qOK2 {
 			t.Errorf("corrupt PDF unexpectedly passed qpdf: %s", detail2)
 		}
@@ -644,12 +646,82 @@ func TestVerifyExternalConformance(t *testing.T) {
 
 	t.Run("AbsentToolsInPATHNeverFail", func(t *testing.T) {
 		t.Setenv("PATH", "")
-		qOK, vChk, detail := verifyExternalConformance(validPath)
-		if qOK || vChk {
-			t.Errorf("with empty PATH expected (false, false), got (%v, %v)", qOK, vChk)
+		qOK, vOK, detail := verifyExternalConformance(context.Background(), validPath)
+		if qOK || vOK {
+			t.Errorf("with empty PATH expected (false, false), got (%v, %v)", qOK, vOK)
 		}
 		if !strings.Contains(detail, "not installed in PATH") {
 			t.Errorf("expected 'not installed in PATH' in detail, got %q", detail)
 		}
 	})
+
+	t.Run("PreCanceledContextReturnsImmediately", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		qOK, vOK, detail := verifyExternalConformance(canceledCtx, validPath)
+		if qOK || vOK || !strings.Contains(detail, "canceled") {
+			t.Errorf("canceled context gave (%v, %v, %q), want (false, false, canceled)", qOK, vOK, detail)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("MockQPDFDoubleDashAndVeraPDFFailure", func(t *testing.T) {
+			binDir := t.TempDir()
+			qpdfArgsFile := filepath.Join(binDir, "qpdf_args.txt")
+			qpdfScript := filepath.Join(binDir, "qpdf")
+			qpdfBody := "#!/bin/sh\n" +
+				"printf '%s\\n' \"$@\" > \"" + qpdfArgsFile + "\"\n" +
+				"echo 'No syntax or stream encoding errors found.'\n" +
+				"exit 0\n"
+			if err := os.WriteFile(qpdfScript, []byte(qpdfBody), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			veraScript := filepath.Join(binDir, "verapdf")
+			veraBody := "#!/bin/sh\n" +
+				"echo 'FAIL " + validPath + " rule 6.2.11.4 failed'\n" +
+				"exit 1\n"
+			if err := os.WriteFile(veraScript, []byte(veraBody), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("PATH", binDir)
+			qOK, vOK, detail := verifyExternalConformance(context.Background(), validPath)
+			if !qOK {
+				t.Errorf("expected qpdfOK=true, detail=%s", detail)
+			}
+			if vOK {
+				t.Errorf("expected verapdfOK=false on failing verapdf, detail=%s", detail)
+			}
+			if !strings.Contains(detail, "verapdf: FAIL") {
+				t.Errorf("expected verapdf: FAIL in detail, got: %s", detail)
+			}
+			argBytes, err := os.ReadFile(qpdfArgsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			argsLines := strings.Split(strings.TrimSpace(string(argBytes)), "\n")
+			if len(argsLines) < 3 || argsLines[0] != "--check" || argsLines[1] != "--" || !filepath.IsAbs(argsLines[2]) {
+				t.Errorf("qpdf args = %q, want [--check -- <absPath>]", argsLines)
+			}
+		})
+
+		t.Run("ContextTimeoutCancelsSlowExternalTool", func(t *testing.T) {
+			binDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(binDir, "qpdf"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir)
+			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+			defer cancel()
+			t0 := time.Now()
+			qOK, _, detail := verifyExternalConformance(ctx, validPath)
+			if qOK || !strings.Contains(detail, "FAIL") {
+				t.Errorf("expected timed out qpdf failure, got qOK=%v detail=%q", qOK, detail)
+			}
+			if time.Since(t0) > 3*time.Second {
+				t.Errorf("verifyExternalConformance did not cancel promptly: %s", time.Since(t0))
+			}
+		})
+	}
 }

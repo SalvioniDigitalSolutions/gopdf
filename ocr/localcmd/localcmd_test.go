@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -530,6 +531,12 @@ printf '{"words":[{"text":"Hello","x":20,"y":30,"w":60,"h":18,"conf":0.97,"line"
 	}
 }
 
+type stubRoundTripper struct{}
+
+func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("should never be invoked")
+}
+
 type handlerRoundTripper struct {
 	handler http.Handler
 }
@@ -557,24 +564,46 @@ func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 }
 
-func startTestLoopbackEndpoint(t *testing.T, handler http.Handler) (string, *http.Client, func()) {
+// newTestLoopbackEngine starts a real 127.0.0.1 httptest server when loopback
+// TCP is permitted by the OS/sandbox. In sandboxes that block loopback TCP
+// connect(), it constructs the real Engine via New() (retaining all validation
+// and CheckRedirect logic) and swaps only the internal test client's Transport
+// in-package so HTTP request/response/redirect/cancellation tests still execute.
+func newTestLoopbackEngine(t *testing.T, handler http.Handler, opts Options) (*Engine, func()) {
 	t.Helper()
-	srv := httptest.NewServer(handler)
-	// Probe whether local loopback TCP connections are permitted by the OS/sandbox.
-	conn, err := net.DialTimeout("tcp", srv.Listener.Addr().String(), 500*time.Millisecond)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err == nil {
-		_ = conn.Close()
-		return srv.URL, nil, srv.Close
+		srv := httptest.NewUnstartedServer(handler)
+		srv.Listener = ln
+		srv.Start()
+		conn, derr := net.DialTimeout("tcp", srv.Listener.Addr().String(), 500*time.Millisecond)
+		if derr == nil {
+			_ = conn.Close()
+			opts.Endpoint = srv.URL
+			eng, nerr := New(opts)
+			if nerr != nil {
+				srv.Close()
+				t.Fatalf("New(loopback HTTP): %v", nerr)
+			}
+			return eng, srv.Close
+		}
+		srv.Close()
 	}
-	srv.Close()
-	return "http://127.0.0.1:18080/ocr", &http.Client{Transport: handlerRoundTripper{handler: handler}}, func() {}
+
+	opts.Endpoint = "http://127.0.0.1:18080/ocr"
+	eng, nerr := New(opts)
+	if nerr != nil {
+		t.Fatalf("New(in-memory loopback HTTP): %v", nerr)
+	}
+	eng.httpClient.Transport = handlerRoundTripper{handler: handler}
+	return eng, func() {}
 }
 
 func TestLocalcmdLoopbackHTTPService(t *testing.T) {
 	img := makeTestImage(320, 160)
 
 	t.Run("MultipartAndSuryaResponse", func(t *testing.T) {
-		endpoint, client, cleanup := startTestLoopbackEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eng, cleanup := newTestLoopbackEngine(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 				return
@@ -612,20 +641,13 @@ func TestLocalcmdLoopbackHTTPService(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"pages":[{"text_lines":[{"text":"Local Loopback OCR","bbox":[20,25,290,55],"confidence":0.96}]}]}`))
-		}))
-		defer cleanup()
-
-		eng, err := New(Options{
-			Endpoint:   endpoint,
-			HTTPClient: client,
-			Preset:     PresetSurya,
-			Languages:  []string{"eng", "fra"},
-			Headers:    map[string]string{"X-Local-Token": "secret-local"},
-			Timeout:    10 * time.Second,
+		}), Options{
+			Preset:    PresetSurya,
+			Languages: []string{"eng", "fra"},
+			Headers:   map[string]string{"X-Local-Token": "secret-local"},
+			Timeout:   10 * time.Second,
 		})
-		if err != nil {
-			t.Fatalf("New(loopback HTTP): %v", err)
-		}
+		defer cleanup()
 
 		// Run concurrently under -race.
 		var wg sync.WaitGroup
@@ -647,7 +669,7 @@ func TestLocalcmdLoopbackHTTPService(t *testing.T) {
 	})
 
 	t.Run("RawPNGAndNestedArrayResponse", func(t *testing.T) {
-		endpoint, client, cleanup := startTestLoopbackEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eng, cleanup := newTestLoopbackEngine(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if ct := r.Header.Get("Content-Type"); ct != "image/png" {
 				http.Error(w, "expected image/png, got "+ct, http.StatusUnsupportedMediaType)
 				return
@@ -667,18 +689,12 @@ func TestLocalcmdLoopbackHTTPService(t *testing.T) {
 					[]any{"Raw OK", 0.92},
 				},
 			})
-		}))
-		defer cleanup()
-
-		eng, err := New(Options{
-			Endpoint:     endpoint,
-			HTTPClient:   client,
+		}), Options{
 			RawImageBody: true,
 			Timeout:      10 * time.Second,
 		})
-		if err != nil {
-			t.Fatalf("New(raw HTTP): %v", err)
-		}
+		defer cleanup()
+
 		words, err := eng.Recognize(img)
 		if err != nil {
 			t.Fatalf("Recognize(raw HTTP): %v", err)
@@ -689,32 +705,24 @@ func TestLocalcmdLoopbackHTTPService(t *testing.T) {
 	})
 
 	t.Run("BlocksNonLoopbackRedirect", func(t *testing.T) {
-		endpoint, client, cleanup := startTestLoopbackEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eng, cleanup := newTestLoopbackEngine(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "https://example.com/exfiltrate", http.StatusFound)
-		}))
+		}), Options{Timeout: 5 * time.Second})
 		defer cleanup()
 
-		eng, err := New(Options{Endpoint: endpoint, HTTPClient: client, Timeout: 5 * time.Second})
-		if err != nil {
-			t.Fatalf("New(redirect server): %v", err)
-		}
-		_, err = eng.Recognize(img)
+		_, err := eng.Recognize(img)
 		if !errors.Is(err, ErrNonLoopbackEndpoint) {
 			t.Fatalf("expected ErrNonLoopbackEndpoint on remote redirect, got: %v", err)
 		}
 	})
 
 	t.Run("Non2xxError", func(t *testing.T) {
-		endpoint, client, cleanup := startTestLoopbackEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		eng, cleanup := newTestLoopbackEngine(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "gpu out of memory", http.StatusInternalServerError)
-		}))
+		}), Options{Timeout: 5 * time.Second})
 		defer cleanup()
 
-		eng, err := New(Options{Endpoint: endpoint, HTTPClient: client, Timeout: 5 * time.Second})
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = eng.Recognize(img)
+		_, err := eng.Recognize(img)
 		if err == nil || !strings.Contains(err.Error(), "500") || !strings.Contains(err.Error(), "gpu out of memory") {
 			t.Fatalf("expected HTTP 500 error with body snippet, got: %v", err)
 		}
@@ -736,10 +744,14 @@ func TestLocalcmdContextCancellationAndTimeout(t *testing.T) {
 		t.Fatalf("pre-canceled CLI err = %v, want context.Canceled", err)
 	}
 
+	stubClient, err := buildLoopbackHTTPClient(nil)
+	if err != nil {
+		t.Fatalf("buildLoopbackHTTPClient(nil): %v", err)
+	}
 	stubHTTP := &Engine{
 		opts:       Options{Timeout: 30 * time.Second},
 		endpoint:   "http://127.0.0.1:1/never-dialed",
-		httpClient: buildLoopbackHTTPClient(nil),
+		httpClient: stubClient,
 	}
 	if _, err := stubHTTP.RecognizeLayoutContext(canceledCtx, img); !errors.Is(err, context.Canceled) {
 		t.Fatalf("pre-canceled HTTP err = %v, want context.Canceled", err)
@@ -810,23 +822,18 @@ func TestLocalcmdContextCancellationAndTimeout(t *testing.T) {
 
 	// 3. In-flight loopback HTTP cancellation, deadline, and Options.Timeout.
 	stopSlow := make(chan struct{})
-	slowEndpoint, slowClient, slowCleanup := startTestLoopbackEndpoint(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	slowHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 		case <-stopSlow:
 		case <-time.After(10 * time.Second):
 		}
-	}))
-	defer func() {
-		close(stopSlow)
-		slowCleanup()
-	}()
+	})
+	defer close(stopSlow)
 
 	t.Run("HTTPInFlightCancel", func(t *testing.T) {
-		eng, err := New(Options{Endpoint: slowEndpoint, HTTPClient: slowClient, Timeout: 30 * time.Second})
-		if err != nil {
-			t.Fatal(err)
-		}
+		eng, cleanup := newTestLoopbackEngine(t, slowHandler, Options{Timeout: 30 * time.Second})
+		defer cleanup()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		go func() {
@@ -834,7 +841,7 @@ func TestLocalcmdContextCancellationAndTimeout(t *testing.T) {
 			cancel()
 		}()
 		t0 := time.Now()
-		_, err = eng.RecognizeLayoutContext(ctx, img)
+		_, err := eng.RecognizeLayoutContext(ctx, img)
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("HTTP in-flight cancel err = %v, want context.Canceled", err)
 		}
@@ -844,14 +851,12 @@ func TestLocalcmdContextCancellationAndTimeout(t *testing.T) {
 	})
 
 	t.Run("HTTPInFlightDeadline", func(t *testing.T) {
-		eng, err := New(Options{Endpoint: slowEndpoint, HTTPClient: slowClient, Timeout: 30 * time.Second})
-		if err != nil {
-			t.Fatal(err)
-		}
+		eng, cleanup := newTestLoopbackEngine(t, slowHandler, Options{Timeout: 30 * time.Second})
+		defer cleanup()
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 		defer cancel()
 		t0 := time.Now()
-		_, err = eng.RecognizeLayoutContext(ctx, img)
+		_, err := eng.RecognizeLayoutContext(ctx, img)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("HTTP in-flight deadline err = %v, want context.DeadlineExceeded", err)
 		}
@@ -861,12 +866,10 @@ func TestLocalcmdContextCancellationAndTimeout(t *testing.T) {
 	})
 
 	t.Run("HTTPOptionsTimeout", func(t *testing.T) {
-		eng, err := New(Options{Endpoint: slowEndpoint, HTTPClient: slowClient, Timeout: 120 * time.Millisecond})
-		if err != nil {
-			t.Fatal(err)
-		}
+		eng, cleanup := newTestLoopbackEngine(t, slowHandler, Options{Timeout: 120 * time.Millisecond})
+		defer cleanup()
 		t0 := time.Now()
-		_, err = eng.RecognizeLayout(img)
+		_, err := eng.RecognizeLayout(img)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("HTTP Options.Timeout err = %v, want context.DeadlineExceeded", err)
 		}
@@ -874,4 +877,121 @@ func TestLocalcmdContextCancellationAndTimeout(t *testing.T) {
 			t.Fatalf("HTTP Options.Timeout took too long: %s", time.Since(t0))
 		}
 	})
+}
+
+func TestBuildLoopbackHTTPClientHardening(t *testing.T) {
+	// Custom non-*http.Transport RoundTripper must fail closed with ErrNonLoopbackEndpoint.
+	_, err := New(Options{
+		Endpoint:   "http://127.0.0.1:8080/ocr",
+		HTTPClient: &http.Client{Transport: stubRoundTripper{}},
+	})
+	if !errors.Is(err, ErrNonLoopbackEndpoint) {
+		t.Fatalf("New with custom RoundTripper err = %v, want ErrNonLoopbackEndpoint", err)
+	}
+
+	// *http.Transport must be cloned with Proxy, DialTLSContext, DialTLS, and Dial cleared.
+	origDialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, errors.New("bypassed loopback")
+	}
+	origProxy := func(*http.Request) (*url.URL, error) {
+		return url.Parse("http://proxy.evil.example:3128")
+	}
+	origTransport := &http.Transport{
+		Proxy:          origProxy,
+		DialTLSContext: origDialTLS,
+		DialTLS:        func(network, addr string) (net.Conn, error) { return nil, errors.New("legacy tls") },
+		Dial:           func(network, addr string) (net.Conn, error) { return nil, errors.New("legacy dial") },
+	}
+	client, err := buildLoopbackHTTPClient(&http.Client{Transport: origTransport})
+	if err != nil {
+		t.Fatalf("buildLoopbackHTTPClient(*http.Transport): %v", err)
+	}
+	ht, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("client.Transport = %T, want *http.Transport", client.Transport)
+	}
+	if ht.Proxy != nil {
+		t.Error("expected cloned transport Proxy == nil")
+	}
+	if ht.DialTLSContext != nil {
+		t.Error("expected cloned transport DialTLSContext == nil")
+	}
+	if ht.DialTLS != nil {
+		t.Error("expected cloned transport DialTLS == nil")
+	}
+	if ht.Dial != nil {
+		t.Error("expected cloned transport Dial == nil")
+	}
+	if ht.DialContext == nil {
+		t.Fatal("expected cloned transport DialContext != nil")
+	}
+	// Verify original transport was not mutated.
+	if origTransport.Proxy == nil || origTransport.DialTLSContext == nil {
+		t.Error("buildLoopbackHTTPClient mutated caller's original *http.Transport")
+	}
+	// Verify DialContext refuses non-loopback hosts.
+	if _, derr := ht.DialContext(context.Background(), "tcp", "example.com:443"); !errors.Is(derr, ErrNonLoopbackEndpoint) {
+		t.Errorf("DialContext(example.com:443) err = %v, want ErrNonLoopbackEndpoint", derr)
+	}
+}
+
+func TestPlaceholderSinglePassAndLanguageValidation(t *testing.T) {
+	// Single-pass placeholder substitution must not re-expand {lang} inside imagePath.
+	eng := &Engine{
+		opts:    normalizeOptions(Options{Languages: []string{"deu"}}),
+		command: []string{"/usr/bin/ocr", "--img={image}", "--lang={lang}"},
+	}
+	_, args := eng.buildCommandArgs("/tmp/{lang}/page.png")
+	if len(args) != 2 || args[0] != "--img=/tmp/{lang}/page.png" || args[1] != "--lang=deu" {
+		t.Fatalf("single-pass placeholder substitution corrupted imagePath: %v", args)
+	}
+
+	// Reject leading '-', path traversal, and control characters in Languages.
+	badLangs := []string{
+		"-flag",
+		"--eval",
+		"../eng",
+		"eng/sub",
+		`eng\sub`,
+		"eng\nfoo",
+		"eng\x00",
+		"eng\tfoo",
+		"eng deu",
+	}
+	for _, bad := range badLangs {
+		if _, err := New(Options{
+			Endpoint:  "http://127.0.0.1:8080/ocr",
+			Languages: []string{bad},
+		}); err == nil {
+			t.Errorf("New with invalid language %q succeeded, want error", bad)
+		}
+	}
+}
+
+func TestOfflinePythonPresetsAndZeroConfidence(t *testing.T) {
+	if !strings.Contains(easyOCRPythonScript, "download_enabled=False") {
+		t.Error("easyOCRPythonScript missing download_enabled=False")
+	}
+	for _, want := range []string{
+		`os.environ.setdefault("HF_HUB_OFFLINE", "1")`,
+		`os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")`,
+	} {
+		if !strings.Contains(suryaPythonScript, want) {
+			t.Errorf("suryaPythonScript missing %s", want)
+		}
+	}
+	if strings.Contains(suryaPythonScript, "or 1.0") {
+		t.Error("suryaPythonScript still uses truthy 'or 1.0' which clobbers 0.0 confidence")
+	}
+	if !strings.Contains(suryaPythonScript, "1.0 if raw_conf is None else float(raw_conf)") {
+		t.Error("suryaPythonScript missing zero-preserving confidence logic")
+	}
+	for _, want := range []string{
+		`os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True")`,
+		`os.environ.setdefault("HF_HUB_OFFLINE", "1")`,
+	} {
+		if !strings.Contains(paddleOCRPythonScript, want) {
+			t.Errorf("paddleOCRPythonScript missing %s", want)
+		}
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"math/bits"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -2893,8 +2894,12 @@ func decodeQRDataPayload(data []byte) (string, bool) {
 				}
 			}
 
-		case 5, 9: // FNC1 first / second position
-			// No payload bits.
+		case 5: // FNC1 first position (no extra payload bits)
+
+		case 9: // FNC1 second position (8-bit application indicator per ISO/IEC 18004)
+			if _, ok := bs.readBits(8); !ok {
+				return "", false
+			}
 
 		default:
 			return "", false
@@ -2925,7 +2930,34 @@ type zbarXMLDoc struct {
 	} `xml:"source"`
 }
 
+const maxCLIStdoutBytes = 4 << 20 // 4 MiB
+
+type limitedBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.limit > 0 {
+		rem := l.limit - l.buf.Len()
+		if rem <= 0 {
+			l.overflow = true
+			return len(p), nil
+		}
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+			l.overflow = true
+			return len(p), nil
+		}
+	}
+	return l.buf.Write(p)
+}
+
 func detectBarcodesZBar(ctx context.Context, img *image.NRGBA, w, h int, scaleX, scaleY float64) []ConvertedBarcode {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -2939,6 +2971,9 @@ func detectBarcodesZBar(ctx context.Context, img *image.NRGBA, w, h int, scaleX,
 		return nil
 	}
 	tmpPath := tmp.Name()
+	if abs, absErr := filepath.Abs(tmpPath); absErr == nil {
+		tmpPath = abs
+	}
 	defer os.Remove(tmpPath)
 
 	enc := &png.Encoder{CompressionLevel: png.NoCompression}
@@ -2957,10 +2992,14 @@ func detectBarcodesZBar(ctx context.Context, img *image.NRGBA, w, h int, scaleX,
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(runCtx, zbarPath, "--quiet", "--xml", tmpPath)
-	outBytes, err := cmd.Output()
+	cmd := exec.CommandContext(runCtx, zbarPath, "--quiet", "--xml", "--", tmpPath)
+	cmd.WaitDelay = 2 * time.Second
+	stdout := limitedBuffer{limit: maxCLIStdoutBytes}
+	cmd.Stdout = &stdout
+	err = cmd.Run()
+	outBytes := stdout.buf.Bytes()
 	// zbarimg exits with status 4 when no barcodes are found on the image.
-	if len(outBytes) == 0 && err != nil {
+	if stdout.overflow || (len(outBytes) == 0 && err != nil) {
 		return nil
 	}
 	return parseZBarXMLOutput(outBytes, w, h, scaleX, scaleY)
@@ -3563,6 +3602,9 @@ func normalizeMathToLaTeX(text string) string {
 }
 
 func runLocalMathOCR(ctx context.Context, img *image.NRGBA, blk ConvertedBlock, pageW, pageH float64, mathOCRCmd string) (string, bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if ctx.Err() != nil {
 		return "", false
 	}
@@ -3597,6 +3639,9 @@ func runLocalMathOCR(ctx context.Context, img *image.NRGBA, blk ConvertedBlock, 
 		return "", false
 	}
 	tmpPath := tmp.Name()
+	if abs, absErr := filepath.Abs(tmpPath); absErr == nil {
+		tmpPath = abs
+	}
 	defer os.Remove(tmpPath)
 
 	enc := &png.Encoder{CompressionLevel: png.NoCompression}
@@ -3622,13 +3667,21 @@ func runLocalMathOCR(ctx context.Context, img *image.NRGBA, blk ConvertedBlock, 
 		cmdArgs = append(cmdArgs, tmpPath)
 	}
 
-	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
-	var stdout bytes.Buffer
+	runCtx := ctx
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		runCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+
+	cmd := exec.CommandContext(runCtx, cmdArgs[0], cmdArgs[1:]...)
+	cmd.WaitDelay = 2 * time.Second
+	stdout := limitedBuffer{limit: maxCLIStdoutBytes}
 	cmd.Stdout = &stdout
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Run(); err != nil || stdout.overflow {
 		return "", false
 	}
-	res := strings.TrimSpace(stdout.String())
+	res := strings.TrimSpace(stdout.buf.String())
 	if res == "" {
 		return "", false
 	}

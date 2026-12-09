@@ -34,52 +34,68 @@ type PIIRedactOptions struct {
 
 var (
 	// High-precision built-in PII regular expressions.
-	piiSSNRe = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	// Supports ASCII/Unicode dashes (-, ‐, ‑, –, —) and spaces/NBSP (\x{00a0}).
+	piiSSNRe = regexp.MustCompile(`\b\d{3}(?:[-‐‑–—]\d{2}[-‐‑–—]|[ \x{00a0}]\d{2}[ \x{00a0}])\d{4}\b`)
 
 	piiEmailRe = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
 
-	// Matches common North American & international phone formats while avoiding
-	// dates, SSNs, IPs, and 16-digit part/card numbers.
+	// Matches common North American & international phone formats (including
+	// compact E.164, spaced national/international, parenthesized area codes,
+	// Unicode dashes, and NBSP) while avoiding dates, SSNs, IPs, and 16-digit
+	// part/card numbers.
 	piiPhoneRe = regexp.MustCompile(
-		`(?:\+\d{1,3}[-.\s]?)?\(\d{2,4}\)[-.\s]?\d{3,4}[-.\s]?\d{3,4}\b` +
-			`|\+\d{1,3}[-.\s]\d{1,4}(?:[-.\s]\d{2,4}){2,3}\b` +
-			`|\b1[-.\s]\d{3}[-.\s]\d{3}[-.\s]\d{4}\b` +
-			`|\b\d{3}[-.]\d{3}[-.]\d{4}\b`,
+		`(?:\+\d{1,3}[-‐‑–—. \x{00a0}]?)?\(\d{2,5}\)[-‐‑–—. \x{00a0}]?\d{3,4}[-‐‑–—. \x{00a0}]?\d{3,4}\b` +
+			`|\+\d{7,15}\b` +
+			`|\+\d{1,3}[-‐‑–—. \x{00a0}](?:\d{1,5}[-‐‑–—. \x{00a0}]\d{5,8}|\d{1,4}(?:[-‐‑–—. \x{00a0}]\d{2,5}){2,4})\b` +
+			`|\b1[-‐‑–—. \x{00a0}]\d{3}[-‐‑–—. \x{00a0}]\d{3}[-‐‑–—. \x{00a0}]\d{4}\b` +
+			`|\b\d{3}[-‐‑–—. \x{00a0}]\d{3}[-‐‑–—. \x{00a0}]\d{4}\b`,
 	)
 
-	// Matches standard 15..34-character IBANs (contiguous or grouped by spaces/hyphens).
-	piiIBANRe = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2}[ -]?[A-Z0-9]{3,4}(?:[ -]?[A-Z0-9]{1,4}){0,5}\b`)
+	// Matches standard 15..34-character IBANs case-insensitively (unspaced or
+	// ISO 13616 4-char grouped with spaces/NBSP/ASCII or Unicode dashes) without
+	// swallowing following lowercase prose words.
+	piiIBANRe = regexp.MustCompile(
+		`\b[A-Z]{2}\d{2}(?:[A-Z0-9]{11,30}|(?:[ \x{00a0}-‐‑–—][A-Z0-9]{4}){3,7}(?:[ \x{00a0}-‐‑–—][A-Z0-9]{1,4})?|(?:[ \x{00a0}-‐‑–—][A-Z0-9]{4}){2}[ \x{00a0}-‐‑–—][A-Z0-9]{3,4})\b` +
+			`|\b[A-Za-z]{2}\d{2}(?:[A-Za-z0-9]{11,30}|(?:[ \x{00a0}-‐‑–—][A-Za-z0-9]{4}){1,2}(?:[ \x{00a0}-‐‑–—]\d{4}){1,5}(?:[ \x{00a0}-‐‑–—]\d{1,4})?|(?:[ \x{00a0}-‐‑–—][A-Za-z0-9]{4}){2}[ \x{00a0}-‐‑–—]\d{3,4})\b`,
+	)
 
-	// Matches valid IPv4 addresses (0..255 per octet) and full/compressed IPv6 addresses.
+	// Matches valid IPv4 addresses (0..255 per octet) and full/compressed RFC 4291
+	// IPv6 addresses (including ::1, 2001:db8::, fe80::, and ::ffff:192.0.2.1).
 	piiIPRe = regexp.MustCompile(
-		`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b` +
-			`|\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b` +
-			`|\b(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}\b`,
+		`\b(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}\b` +
+			`|\b(?:[0-9A-Fa-f]{1,4}:){6}(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b` +
+			`|::(?:[0-9A-Fa-f]{1,4}:){0,5}(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b` +
+			`|\b(?:[0-9A-Fa-f]{1,4}:){1,5}:(?:[0-9A-Fa-f]{1,4}:){0,4}(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b` +
+			`|\b(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5}\b` +
+			`|::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}\b` +
+			`|\b(?:[0-9A-Fa-f]{1,4}:){1,7}:` +
+			`|\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`,
 	)
 
 	// Candidate payment card patterns (13..19 digits: Visa, Mastercard, Amex,
 	// Discover, Diners, UnionPay), always filtered through isValidLuhn.
-	piiCreditCardCandidateRe = regexp.MustCompile(`\b(?:\d{4}(?:[ -]?\d{4}){2,3}(?:[ -]?\d{1,4})?|\d{4}[ -]?\d{6}[ -]?\d{4,5})\b`)
+	piiCreditCardCandidateRe = regexp.MustCompile(`\b(?:\d{4}(?:[-‐‑–— \x{00a0}]?\d{4}){2,3}(?:[-‐‑–— \x{00a0}]?\d{1,4})?|\d{4}[-‐‑–— \x{00a0}]?\d{6}[-‐‑–— \x{00a0}]?\d{4,5})\b`)
 )
 
-// isValidLuhn checks whether s (ignoring spaces and hyphens) is a 13..19 digit
-// payment card number passing the Luhn modulus-10 checksum (and not all zeros).
+// isValidLuhn checks whether s (ignoring spaces, NBSP, and ASCII/Unicode dashes)
+// is a 13..19 digit payment card number passing the Luhn modulus-10 checksum
+// (and not all zeros).
 func isValidLuhn(s string) bool {
 	var digits [20]byte
 	n := 0
 	allZero := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == ' ' || c == '-' {
+	for _, r := range s {
+		switch r {
+		case ' ', '-', '\u00a0', '‐', '‑', '–', '—':
 			continue
 		}
-		if c < '0' || c > '9' {
+		if r < '0' || r > '9' {
 			return false
 		}
 		if n >= len(digits) {
 			return false
 		}
-		d := c - '0'
+		d := byte(r - '0')
 		if d != 0 {
 			allZero = false
 		}
@@ -149,7 +165,7 @@ func resolvePIIRedactOptions(opts PIIRedactOptions) (piiResolvedConfig, error) {
 			enabled["phone"] = true
 		case "iban":
 			enabled["iban"] = true
-		case "ip", "ipv4":
+		case "ip", "ipv4", "ipv6":
 			enabled["ip"] = true
 		default:
 			return fmt.Errorf("gopdf: unknown PII builtin type %q", kind)
@@ -283,7 +299,7 @@ func applyPIIRedactionToPDFBytesWithAreas(pdfBytes []byte, opts PIIRedactOptions
 	if err != nil {
 		return nil, 0, fmt.Errorf("gopdf: planning PII redaction: %w", err)
 	}
-	if len(marks) == 0 && !opts.StripMetadata {
+	if len(marks) == 0 && !opts.StripMetadata && !pdfHasAttachmentsOrLeakRoutes(r) {
 		out := make([]byte, len(pdfBytes))
 		copy(out, pdfBytes)
 		return out, 0, nil
@@ -296,9 +312,135 @@ func applyPIIRedactionToPDFBytesWithAreas(pdfBytes []byte, opts PIIRedactOptions
 	return buf.Bytes(), len(marks), nil
 }
 
+// pdfHasAttachmentsOrLeakRoutes reports whether r carries embedded attachments,
+// associated files (/AF), FileAttachment annotations, or page/image leak routes
+// (/Thumb, /PieceInfo, /Alternates, /Metadata) that Redact must strip even when
+// zero text/area marks matched on page content.
+func pdfHasAttachmentsOrLeakRoutes(r *Reader) bool {
+	if r == nil {
+		return false
+	}
+	if len(r.Attachments()) > 0 {
+		return true
+	}
+	if cat := r.Catalog(); cat != nil {
+		if _, has := cat["AF"]; has {
+			return true
+		}
+		if names, ok := r.resolve(cat["Names"]).(Dict); ok {
+			if _, has := names["EmbeddedFiles"]; has {
+				return true
+			}
+		}
+	}
+	for page := 0; page < len(r.pages); page++ {
+		pd := r.pages[page].dict
+		if _, has := pd["AF"]; has {
+			return true
+		}
+		for _, k := range leakRoutesOnPage {
+			if _, has := pd[k]; has {
+				return true
+			}
+		}
+		if annots, ok := r.resolve(pd["Annots"]).(Array); ok {
+			for _, entry := range annots {
+				if ad, ok := r.resolve(entry).(Dict); ok && r.resolve(ad["Subtype"]) == Name("FileAttachment") {
+					return true
+				}
+			}
+		}
+	}
+	rw := newRewriter(r)
+	if live, err := rw.reachableFromTrailer(); err == nil {
+		for num := range live {
+			stm, ok := r.resolve(Ref{Num: num}).(*rawStream)
+			if !ok || r.resolve(stm.dict["Subtype"]) != Name("Image") {
+				continue
+			}
+			for _, k := range leakRoutesOnImage {
+				if _, has := stm.dict[k]; has {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+const maxPIIWordSpan = 12
+
+func wordsCanJoinForPII(prev, cur ConvertedWord) bool {
+	maxH := math.Max(prev.H, cur.H)
+	if maxH <= 0 {
+		return true
+	}
+	if math.Abs(cur.Y-prev.Y) <= maxH*1.25 {
+		return true
+	}
+	// Allow line-wrapped continuations onto the next adjacent visual line
+	// (normal leading gap <= 1.5x line height), without jumping paragraph breaks.
+	if cur.Y > prev.Y && cur.Y-(prev.Y+prev.H) <= maxH*1.5 {
+		return true
+	}
+	return false
+}
+
+func endsWithHyphenJoin(s string) bool {
+	for _, suf := range []string{"-", "‐", "‑", "–", "—"} {
+		if strings.HasSuffix(s, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func windowHasTrailingHyphen(words []ConvertedWord, start, end int) bool {
+	for k := start; k < end-1; k++ {
+		if endsWithHyphenJoin(words[k].Text) {
+			return true
+		}
+	}
+	return false
+}
+
+func joinConvertedWordsWindow(words []ConvertedWord, start, end int, joinHyphens bool) (string, [][2]int) {
+	n := end - start
+	ranges := make([][2]int, n)
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			if !joinHyphens || !endsWithHyphenJoin(words[start+i-1].Text) {
+				b.WriteByte(' ')
+			}
+		}
+		lo := b.Len()
+		b.WriteString(words[start+i].Text)
+		hi := b.Len()
+		ranges[i] = [2]int{lo, hi}
+	}
+	return b.String(), ranges
+}
+
+func spanCoversFullWindow(spans [][2]int, ranges [][2]int) ([2]int, bool) {
+	if len(spans) == 0 || len(ranges) == 0 {
+		return [2]int{}, false
+	}
+	firstEnd := ranges[0][1]
+	lastStart := ranges[len(ranges)-1][0]
+	for _, sp := range spans {
+		if sp[0] < firstEnd && sp[1] > lastStart {
+			return sp, true
+		}
+	}
+	return [2]int{}, false
+}
+
 // collectPIIRedactAreasFromReport locates top-left PDF point bounding boxes of
-// every single-word and multi-word (2..5 words) PII span inside report.Pages[*].Words
-// so ConvertSearchable mode can scrub the exact raster pixels underneath.
+// every single-word and multi-word (up to 12 words, longest match first,
+// including line-wrapped and hyphenated continuations) PII span inside
+// report.Pages[*].Words so ConvertSearchable mode can scrub the exact raster
+// pixels underneath.
 func collectPIIRedactAreasFromReport(report *ScanConvertReport, opts PIIRedactOptions) []piiPageArea {
 	if report == nil || len(report.Pages) == 0 {
 		return nil
@@ -307,14 +449,10 @@ func collectPIIRedactAreasFromReport(report *ScanConvertReport, opts PIIRedactOp
 	if len(cfg.patterns) == 0 && !cfg.creditCard {
 		return nil
 	}
-	matchesText := func(s string) bool {
-		if s == "" {
-			return false
-		}
-		_, n := scrubPIIString(s, cfg, nil, "[REDACTED]")
-		return n > 0
+	findSpans := func(s string) [][2]int {
+		return findPIISpansInString(s, cfg, nil)
 	}
-	return collectMatchingWordAreas(report, matchesText)
+	return collectMatchingWordAreas(report, findSpans)
 }
 
 // collectPIIPseudonymAreasFromReport locates top-left PDF point bounding boxes
@@ -324,26 +462,45 @@ func collectPIIPseudonymAreasFromReport(report *ScanConvertReport, tokMap map[st
 		return nil
 	}
 	originals := make([]string, 0, len(tokMap))
+	seen := make(map[string]bool, len(tokMap))
 	for _, orig := range tokMap {
-		if trimmed := strings.TrimSpace(orig); trimmed != "" {
+		if trimmed := strings.TrimSpace(orig); trimmed != "" && !seen[trimmed] {
+			seen[trimmed] = true
 			originals = append(originals, trimmed)
 		}
 	}
 	if len(originals) == 0 {
 		return nil
 	}
-	matchesText := func(s string) bool {
-		for _, orig := range originals {
-			if strings.Contains(s, orig) {
-				return true
+	// Longest original strings first so longer matches win over prefixes.
+	for i := 0; i < len(originals); i++ {
+		for j := i + 1; j < len(originals); j++ {
+			if len(originals[j]) > len(originals[i]) {
+				originals[i], originals[j] = originals[j], originals[i]
 			}
 		}
-		return false
 	}
-	return collectMatchingWordAreas(report, matchesText)
+	findSpans := func(s string) [][2]int {
+		var spans [][2]int
+		for _, orig := range originals {
+			pos := 0
+			for pos < len(s) {
+				idx := strings.Index(s[pos:], orig)
+				if idx < 0 {
+					break
+				}
+				lo := pos + idx
+				hi := lo + len(orig)
+				spans = append(spans, [2]int{lo, hi})
+				pos = hi
+			}
+		}
+		return spans
+	}
+	return collectMatchingWordAreas(report, findSpans)
 }
 
-func collectMatchingWordAreas(report *ScanConvertReport, matches func(string) bool) []piiPageArea {
+func collectMatchingWordAreas(report *ScanConvertReport, findSpans func(string) [][2]int) []piiPageArea {
 	const padPt = 1.5
 	var out []piiPageArea
 	for pIdx, pg := range report.Pages {
@@ -352,72 +509,86 @@ func collectMatchingWordAreas(report *ScanConvertReport, matches func(string) bo
 			continue
 		}
 		used := make([]bool, len(words))
-		for i, w := range words {
-			if w.W <= 0 || w.H <= 0 || !matches(w.Text) {
-				continue
-			}
-			used[i] = true
-			x0 := math.Max(0, w.X-padPt)
-			y0 := math.Max(0, w.Y-padPt)
-			out = append(out, piiPageArea{
-				page: pIdx,
-				x:    x0,
-				y:    y0,
-				w:    (w.X + w.W + padPt) - x0,
-				h:    (w.Y + w.H + padPt) - y0,
-			})
-		}
 		for start := 0; start < len(words); start++ {
-			if used[start] {
+			if used[start] || words[start].W <= 0 || words[start].H <= 0 {
 				continue
 			}
-			maxEnd := start + 5
-			if maxEnd > len(words) {
-				maxEnd = len(words)
+			// Determine maximal contiguous/line-wrappable window from start (up to maxPIIWordSpan).
+			maxEnd := start + 1
+			limit := start + maxPIIWordSpan
+			if limit > len(words) {
+				limit = len(words)
 			}
-			for end := start + 2; end <= maxEnd; end++ {
-				// Never span across already-matched single-word PII or unrelated lines.
-				last := words[end-1]
-				if used[end-1] || math.Abs(last.Y-words[start].Y) > math.Max(words[start].H, last.H)*1.25 {
+			for maxEnd < limit {
+				if used[maxEnd] || words[maxEnd].W <= 0 || words[maxEnd].H <= 0 {
 					break
 				}
-				parts := make([]string, 0, end-start)
-				for k := start; k < end; k++ {
-					parts = append(parts, words[k].Text)
+				if !wordsCanJoinForPII(words[maxEnd-1], words[maxEnd]) {
+					break
 				}
-				if !matches(strings.Join(parts, " ")) {
-					continue
-				}
-				x0, y0 := words[start].X, words[start].Y
-				x1, y1 := x0+words[start].W, y0+words[start].H
-				for k := start; k < end; k++ {
-					used[k] = true
-					w := words[k]
-					if w.X < x0 {
-						x0 = w.X
-					}
-					if w.Y < y0 {
-						y0 = w.Y
-					}
-					if w.X+w.W > x1 {
-						x1 = w.X + w.W
-					}
-					if w.Y+w.H > y1 {
-						y1 = w.Y + w.H
-					}
-				}
-				px0 := math.Max(0, x0-padPt)
-				py0 := math.Max(0, y0-padPt)
-				out = append(out, piiPageArea{
-					page: pIdx,
-					x:    px0,
-					y:    py0,
-					w:    (x1 + padPt) - px0,
-					h:    (y1 + padPt) - py0,
-				})
-				start = end - 1
-				break
+				maxEnd++
 			}
+
+			// Search LONGEST matching span first (downward from maxEnd to start+1)
+			// so multi-word spans like 6-7 word grouped IBANs are never truncated.
+			matchedEnd := -1
+			for end := maxEnd; end >= start+1; end-- {
+				joined, ranges := joinConvertedWordsWindow(words, start, end, false)
+				if _, ok := spanCoversFullWindow(findSpans(joined), ranges); ok {
+					matchedEnd = end
+					break
+				}
+				if end > start+1 && windowHasTrailingHyphen(words, start, end) {
+					joinedH, rangesH := joinConvertedWordsWindow(words, start, end, true)
+					if _, ok := spanCoversFullWindow(findSpans(joinedH), rangesH); ok {
+						matchedEnd = end
+						break
+					}
+				}
+			}
+			if matchedEnd < 0 {
+				continue
+			}
+
+			// Emit one tight bounding box per visual line segment covered by
+			// words[start:matchedEnd] so line-wrapped PII never blacks out
+			// unrelated text on either line.
+			segStart := start
+			for k := start; k < matchedEnd; k++ {
+				used[k] = true
+				isLast := k == matchedEnd-1
+				lineBreak := !isLast && math.Abs(words[k+1].Y-words[segStart].Y) > math.Max(words[segStart].H, words[k+1].H)*1.25
+				if isLast || lineBreak {
+					x0, y0 := words[segStart].X, words[segStart].Y
+					x1, y1 := x0+words[segStart].W, y0+words[segStart].H
+					for m := segStart + 1; m <= k; m++ {
+						w := words[m]
+						if w.X < x0 {
+							x0 = w.X
+						}
+						if w.Y < y0 {
+							y0 = w.Y
+						}
+						if w.X+w.W > x1 {
+							x1 = w.X + w.W
+						}
+						if w.Y+w.H > y1 {
+							y1 = w.Y + w.H
+						}
+					}
+					px0 := math.Max(0, x0-padPt)
+					py0 := math.Max(0, y0-padPt)
+					out = append(out, piiPageArea{
+						page: pIdx,
+						x:    px0,
+						y:    py0,
+						w:    (x1 + padPt) - px0,
+						h:    (y1 + padPt) - py0,
+					})
+					segStart = k + 1
+				}
+			}
+			start = matchedEnd - 1
 		}
 	}
 	return out
@@ -463,6 +634,7 @@ func scrubSearchablePDFImageAreas(pdfBytes []byte, areas []piiPageArea, fill Col
 	}
 
 	rw := newRewriter(r)
+	masks := make(map[int]*image.Gray)
 	for ref, regions := range byImage {
 		stm, ok := r.resolve(ref).(*rawStream)
 		if !ok {
@@ -482,6 +654,18 @@ func scrubSearchablePDFImageAreas(pdfBytes []byte, areas []piiPageArea, fill Col
 			if masked, ok := m.(*image.NRGBA); ok {
 				if _, isStm := r.resolve(maskRef).(*rawStream); isStm {
 					pic, alpha := scrubMasked(masked, regions, fill)
+					if prev, shared := masks[maskRef.Num]; shared {
+						if prev.Rect != alpha.Rect {
+							rw.replace[ref.Num] = encodeRGBStream(flattenOnWhite(pic, alpha), stm, r)
+							continue
+						}
+						for i, v := range prev.Pix {
+							if v > alpha.Pix[i] {
+								alpha.Pix[i] = v
+							}
+						}
+					}
+					masks[maskRef.Num] = alpha
 					outStm := encodeRGBStream(pic, stm, r)
 					outStm.dict["SMask"] = maskRef
 					rw.replace[ref.Num] = outStm
@@ -492,6 +676,9 @@ func scrubSearchablePDFImageAreas(pdfBytes []byte, areas []piiPageArea, fill Col
 		}
 		scrubbed := scrubRegions(m, regions, fill)
 		rw.replace[ref.Num] = encodeRGBStream(scrubbed, stm, r)
+	}
+	if err := stripLeakRoutesInGraph(rw); err != nil {
+		return nil, fmt.Errorf("gopdf: stripping leak routes during image area scrub: %w", err)
 	}
 
 	var buf bytes.Buffer

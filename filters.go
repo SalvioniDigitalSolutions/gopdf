@@ -255,22 +255,42 @@ func applyPredictor(data []byte, parm Dict, r *Reader) ([]byte, error) {
 		return data, nil
 	}
 	colors := 1
-	if v, ok := toInt(r.resolve(parm["Colors"])); ok && v > 0 {
+	if _, has := parm["Colors"]; has {
+		v, ok := toInt(r.resolve(parm["Colors"]))
+		if !ok || v < 1 || v > 64 {
+			return nil, errSyntax
+		}
 		colors = v
 	}
 	bpc := 8
-	if v, ok := toInt(r.resolve(parm["BitsPerComponent"])); ok && v > 0 {
-		bpc = v
+	if _, has := parm["BitsPerComponent"]; has {
+		v, ok := toInt(r.resolve(parm["BitsPerComponent"]))
+		if !ok {
+			return nil, errSyntax
+		}
+		switch v {
+		case 1, 2, 4, 8, 16:
+			bpc = v
+		default:
+			return nil, errSyntax
+		}
 	}
 	columns := 1
-	if v, ok := toInt(r.resolve(parm["Columns"])); ok && v > 0 {
+	if _, has := parm["Columns"]; has {
+		v, ok := toInt(r.resolve(parm["Columns"]))
+		if !ok || v < 1 || v > maxDecodedStream {
+			return nil, errSyntax
+		}
 		columns = v
 	}
-	bpp := (colors*bpc + 7) / 8
-	rowLen := (colors*bpc*columns + 7) / 8
-	if rowLen <= 0 || rowLen > maxDecodedStream {
+	bitsPerPixel := int64(colors) * int64(bpc)
+	bpp64 := (bitsPerPixel + 7) / 8
+	rowLen64 := (bitsPerPixel*int64(columns) + 7) / 8
+	if bpp64 < 1 || bpp64 > rowLen64 || rowLen64 > maxDecodedStream {
 		return nil, errSyntax
 	}
+	bpp := int(bpp64)
+	rowLen := int(rowLen64)
 
 	if pred == 2 { // TIFF horizontal differencing (8-bit components)
 		if bpc != 8 {

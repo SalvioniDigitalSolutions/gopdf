@@ -1,6 +1,7 @@
 package gopdf
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -152,6 +153,8 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 			// Write a placeholder so the number stays defined rather
 			// than pointing at nothing.
 			obj = nil
+		} else {
+			obj, _ = normalizeRefGens(obj, 0)
 		}
 		offsets[num] = ow.n
 		ow.obj = num
@@ -206,13 +209,68 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 // version returns the version to stamp on the rewritten file, never
 // lower than the source claimed.
 func (rw *rewriter) version() string {
-	v := "1.7"
-	if len(rw.r.data) >= 8 {
-		if got := string(rw.r.data[5:8]); got >= "1.0" && got <= "2.9" {
-			v = got
+	hdr := head(rw.r.data, 1024)
+	if idx := bytes.Index(hdr, []byte("%PDF-")); idx >= 0 && idx+8 <= len(hdr) {
+		v := hdr[idx+5 : idx+8]
+		if (v[0] == '1' || v[0] == '2') && v[1] == '.' && v[2] >= '0' && v[2] <= '9' {
+			return string(v)
 		}
 	}
-	return v
+	return "1.7"
+}
+
+// normalizeRefGens returns a copy of v with every indirect reference's
+// generation number reset to 0, matching the generation-0 object headers
+// emitted by a full Rewrite.
+func normalizeRefGens(v any, depth int) (any, bool) {
+	if depth > maxCopyDepth {
+		return v, false
+	}
+	switch t := v.(type) {
+	case Ref:
+		if t.Gen == 0 {
+			return t, false
+		}
+		return Ref{Num: t.Num, Gen: 0}, true
+	case Dict:
+		var out Dict
+		for k, val := range t {
+			nv, changed := normalizeRefGens(val, depth+1)
+			if changed {
+				if out == nil {
+					out = cloneDict(t)
+				}
+				out[k] = nv
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return t, false
+	case Array:
+		var out Array
+		for i, elem := range t {
+			ne, changed := normalizeRefGens(elem, depth+1)
+			if changed {
+				if out == nil {
+					out = append(Array(nil), t...)
+				}
+				out[i] = ne
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return t, false
+	case *rawStream:
+		nd, changed := normalizeRefGens(t.dict, depth+1)
+		if changed {
+			return &rawStream{dict: nd.(Dict), data: t.data}, true
+		}
+		return t, false
+	default:
+		return v, false
+	}
 }
 
 // writeXref emits a classic cross-reference table. Objects that are gone

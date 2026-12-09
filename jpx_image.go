@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 )
 
 // A decoded JPEG 2000 picture as a PDF image.
@@ -88,9 +89,16 @@ func (j *jpxImage) own(at8 func(c, i int) uint8) image.Image {
 			px := [3]uint8{}
 			for c := 0; c < 3; c++ {
 				col := min(c, len(j.palette)-1)
-				if idx >= 0 && idx < len(j.palette[col]) {
+				if idx >= 0 && idx < len(j.palette[col]) && col < len(j.palDepth) &&
+					j.palDepth[col] >= 1 && j.palDepth[col] <= 24 {
 					top := int64(1)<<uint(j.palDepth[col]) - 1
-					px[c] = uint8((int64(j.palette[col][idx])*255 + top/2) / top)
+					v := int64(j.palette[col][idx])
+					if v < 0 {
+						v = 0
+					} else if v > top {
+						v = top
+					}
+					px[c] = uint8((v*255 + top/2) / top)
 				}
 			}
 			out.SetNRGBA(i%w, i/w, color.NRGBA{px[0], px[1], px[2], 255})
@@ -149,7 +157,7 @@ func (j *jpxImage) own(at8 func(c, i int) uint8) image.Image {
 
 func clampByte(v float64) uint8 {
 	switch {
-	case v <= 0:
+	case math.IsNaN(v) || v <= 0:
 		return 0
 	case v >= 255:
 		return 255

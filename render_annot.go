@@ -259,19 +259,32 @@ func (rn *renderer) drawFallbackAnnotation(a Dict, rect []float64, base matrix) 
 				p.lineTo(dev(p1[0], p1[1]))
 				rn.stroke(&p, &gs)
 			case "Squiggly":
+				if math.IsNaN(qh) || math.IsInf(qh, 0) {
+					continue
+				}
 				gs.line.width = math.Max(0.7, qh*0.06)
 				gs.line.join = 1
 				p0 := lerp2(q.bl, q.tl, 0.06)
 				p1 := lerp2(q.br, q.tr, 0.06)
 				dx, dy := p1[0]-p0[0], p1[1]-p0[1]
 				segLen := math.Hypot(dx, dy)
-				if segLen < 1e-3 {
+				if math.IsNaN(segLen) || math.IsInf(segLen, 0) || segLen < 1e-3 {
 					continue
 				}
 				ux, uy := (q.tl[0]-q.bl[0])/math.Max(qh, 1e-6), (q.tl[1]-q.bl[1])/math.Max(qh, 1e-6)
+				if math.IsNaN(ux) || math.IsInf(ux, 0) || math.IsNaN(uy) || math.IsInf(uy, 0) {
+					continue
+				}
 				amp := math.Max(0.8, math.Min(2.4, qh*0.12))
 				step := math.Max(1.5, amp*1.4)
-				steps := int(math.Ceil(segLen / step))
+				const maxSteps = 4096
+				rawSteps := math.Ceil(segLen / step)
+				var steps int
+				if math.IsNaN(rawSteps) || math.IsInf(rawSteps, 0) || rawSteps > maxSteps {
+					steps = maxSteps
+				} else {
+					steps = int(rawSteps)
+				}
 				if steps < 2 {
 					steps = 2
 				}

@@ -124,34 +124,57 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 		for wi := range pg.LowConfidenceWords {
 			scrubField(&pg.LowConfidenceWords[wi].Text)
 		}
-		for wi := range pg.Words {
-			scrubField(&pg.Words[wi].Text)
-		}
-		// Also scrub multi-word PII spans split across adjacent OCR words
-		// (e.g. space-separated credit cards "4532 0151 1283 0366" or phones).
+		// Scrub multi-word PII spans split across adjacent (or line-wrapped /
+		// hyphenated) OCR words FIRST, searching longest spans downward (up to
+		// maxPIIWordSpan words) so 6-7 word grouped IBANs are never truncated.
+		usedWord := make([]bool, len(pg.Words))
 		for start := 0; start < len(pg.Words); start++ {
-			maxEnd := start + 5
-			if maxEnd > len(pg.Words) {
-				maxEnd = len(pg.Words)
+			if usedWord[start] || pg.Words[start].Text == replacement {
+				continue
 			}
-			for end := start + 2; end <= maxEnd; end++ {
-				last := pg.Words[end-1]
-				if last.Text == replacement || math.Abs(last.Y-pg.Words[start].Y) > math.Max(pg.Words[start].H, last.H)*1.25 {
+			maxEnd := start + 1
+			limit := start + maxPIIWordSpan
+			if limit > len(pg.Words) {
+				limit = len(pg.Words)
+			}
+			for maxEnd < limit {
+				if usedWord[maxEnd] || pg.Words[maxEnd].Text == replacement {
 					break
 				}
-				parts := make([]string, 0, end-start)
-				for k := start; k < end; k++ {
-					parts = append(parts, pg.Words[k].Text)
+				if !wordsCanJoinForPII(pg.Words[maxEnd-1], pg.Words[maxEnd]) {
+					break
 				}
-				joined := strings.Join(parts, " ")
-				if _, n := scrubPIIString(joined, cfg, cleanLits, replacement); n > 0 {
+				maxEnd++
+			}
+			matched := false
+			for end := maxEnd; end >= start+2; end-- {
+				joined, ranges := joinConvertedWordsWindow(pg.Words, start, end, false)
+				sp, ok := spanCoversFullWindow(findPIISpansInString(joined, cfg, cleanLits), ranges)
+				if !ok && windowHasTrailingHyphen(pg.Words, start, end) {
+					joined, ranges = joinConvertedWordsWindow(pg.Words, start, end, true)
+					sp, ok = spanCoversFullWindow(findPIISpansInString(joined, cfg, cleanLits), ranges)
+				}
+				if ok {
+					prefix := joined[:sp[0]]
+					suffix := joined[sp[1]:]
 					for k := start; k < end; k++ {
+						usedWord[k] = true
 						pg.Words[k].Text = replacement
 					}
-					totalScrubbed += n
+					if prefix != "" {
+						pg.Words[start].Text = prefix + replacement
+					}
+					if suffix != "" {
+						pg.Words[end-1].Text = replacement + suffix
+					}
+					totalScrubbed++
 					start = end - 1
+					matched = true
 					break
 				}
+			}
+			if !matched {
+				scrubField(&pg.Words[start].Text)
 			}
 		}
 		for di := range pg.DiagonalTexts {
@@ -205,7 +228,7 @@ func resolvePIIScrubConfigTolerant(opts PIIRedactOptions) piiResolvedConfig {
 			enabled["phone"] = true
 		case "iban":
 			enabled["iban"] = true
-		case "ip", "ipv4":
+		case "ip", "ipv4", "ipv6":
 			enabled["ip"] = true
 		}
 	}
@@ -236,9 +259,12 @@ func resolvePIIScrubConfigTolerant(opts PIIRedactOptions) piiResolvedConfig {
 	return cfg
 }
 
-func scrubPIIString(s string, cfg piiResolvedConfig, literals []string, replacement string) (string, int) {
+// findPIISpansInString returns sorted, non-overlapping merged byte spans
+// [lo, hi) for every configured PII pattern, Luhn-validated credit card, and
+// literal match in s.
+func findPIISpansInString(s string, cfg piiResolvedConfig, literals []string) [][2]int {
 	if s == "" {
-		return s, 0
+		return nil
 	}
 	var spans [][2]int
 	if cfg.creditCard {
@@ -263,7 +289,7 @@ func scrubPIIString(s string, cfg piiResolvedConfig, literals []string, replacem
 		}
 	}
 	if len(spans) == 0 {
-		return s, 0
+		return nil
 	}
 
 	sort.Slice(spans, func(i, j int) bool {
@@ -287,6 +313,14 @@ func scrubPIIString(s string, cfg piiResolvedConfig, literals []string, replacem
 		} else {
 			merged = append(merged, sp)
 		}
+	}
+	return merged
+}
+
+func scrubPIIString(s string, cfg piiResolvedConfig, literals []string, replacement string) (string, int) {
+	merged := findPIISpansInString(s, cfg, literals)
+	if len(merged) == 0 {
+		return s, 0
 	}
 
 	var b strings.Builder
@@ -910,7 +944,7 @@ func resolvePIIPseudonymizeRules(opts PIIPseudonymizeOptions) ([]piiNamedRule, b
 			enabled["phone"] = true
 		case "iban":
 			enabled["iban"] = true
-		case "ip", "ipv4":
+		case "ip", "ipv4", "ipv6":
 			enabled["ip"] = true
 		default:
 			return nil, false, fmt.Errorf("gopdf: unknown PII builtin type %q", k)
@@ -1388,7 +1422,7 @@ func applyPIIRedactionStreamedWithAreas(doc *Document, opts PIIRedactOptions, ex
 		_ = os.Remove(inPath)
 		return "", 0, nil, fmt.Errorf("gopdf: planning streamed PII redaction: %w", err)
 	}
-	if len(marks) == 0 && !opts.StripMetadata {
+	if len(marks) == 0 && !opts.StripMetadata && !pdfHasAttachmentsOrLeakRoutes(r) {
 		return inPath, 0, func() { _ = os.Remove(inPath) }, nil
 	}
 
@@ -1943,42 +1977,24 @@ func SplitScannedBytesContext(ctx context.Context, pdfBytes []byte, convOpts Sca
 		partOpts := convOpts
 		partOpts.PageRange = formatPageIndexRange(g.pages)
 
-		doc, rep, err := ConvertScannedPDFContext(ctx, r, partOpts)
+		outBytes, rep, err := func() ([]byte, *ScanConvertReport, error) {
+			doc, rep, chk, cerr := convertScannedPDFContextWithCheckpointer(ctx, r, partOpts)
+			if cerr != nil {
+				return nil, nil, fmt.Errorf("gopdf: converting split part %d (pages %s): %w", i+1, partOpts.PageRange, cerr)
+			}
+			defer func() { _ = doc.Close() }()
+
+			out, finalRep, ferr := finalizeConvertedPDFBytes(doc, rep, partOpts)
+			if ferr != nil {
+				return nil, finalRep, fmt.Errorf("gopdf: finalizing split part %d: %w", i+1, ferr)
+			}
+			if chk != nil {
+				chk.cleanup()
+			}
+			return out, finalRep, nil
+		}()
 		if err != nil {
-			return nil, fmt.Errorf("gopdf: converting split part %d (pages %s): %w", i+1, partOpts.PageRange, err)
-		}
-		var buf bytes.Buffer
-		_, werr := doc.WriteTo(&buf)
-		_ = doc.Close()
-		if werr != nil {
-			return nil, fmt.Errorf("gopdf: serializing split part %d: %w", i+1, werr)
-		}
-		outBytes := buf.Bytes()
-
-		if partOpts.RedactPII != nil {
-			redacted, nMarks, rerr := applyPIIRedactionToPDFBytes(outBytes, *partOpts.RedactPII)
-			if rerr != nil {
-				return nil, fmt.Errorf("gopdf: redacting split part %d: %w", i+1, rerr)
-			}
-			outBytes = redacted
-			rep.PIIRedactions = nMarks
-			if (nMarks > 0 || partOpts.RedactPII.StripMetadata) && rep.StructuredDataEmbedded {
-				scrubbed, _ := scrubScanConvertReportPII(rep, *partOpts.RedactPII)
-				if reattached, aerr := reattachScrubbedReportJSON(outBytes, scrubbed); aerr == nil {
-					outBytes = reattached
-					rep = scrubbed
-					rep.StructuredDataEmbedded = true
-				} else {
-					rep.StructuredDataEmbedded = false
-					rep.Warnings = append(rep.Warnings, "re-attaching scrubbed report.json failed: "+aerr.Error())
-				}
-			}
-		}
-
-		if !partOpts.NoVerify {
-			if err := verifyConvertedPDF(outBytes, rep, partOpts.PDFA, partOpts.PDFUA, partOpts.BestEffort); err != nil {
-				return nil, fmt.Errorf("gopdf: verifying split part %d: %w", i+1, err)
-			}
+			return nil, err
 		}
 
 		name := buildSafeSplitPartFilename(i, g.sepVal, outPrefix, usedNames)
@@ -2151,6 +2167,19 @@ func sanitizeSplitFilenameComponent(s string) string {
 	return out
 }
 
+func isWindowsReservedFilename(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
+		c := upper[3]
+		return c >= '1' && c <= '9'
+	}
+	return false
+}
+
 func buildSafeSplitPartFilename(index int, sepVal, outPrefix string, used map[string]int) string {
 	safeSep := sanitizeSplitFilenameComponent(sepVal)
 	var base string
@@ -2163,6 +2192,9 @@ func buildSafeSplitPartFilename(index int, sepVal, outPrefix string, used map[st
 		base = fmt.Sprintf("%s_%03d", outPrefix, index+1)
 	default:
 		base = fmt.Sprintf("part_%03d", index+1)
+	}
+	if isWindowsReservedFilename(base) {
+		base = "part_" + base
 	}
 	key := strings.ToLower(base)
 	used[key]++

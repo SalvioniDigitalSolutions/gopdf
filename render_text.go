@@ -106,7 +106,7 @@ func (rn *renderer) showText(s []byte, gs *renderState, ts *glyphState, res Dict
 				rn.text.missing++
 				rn.noteClipMode(ts)
 			default:
-				rn.drawGlyph(code.code, gs, ts, res)
+				rn.drawGlyph(code.code, gs, ts, res, depth)
 			}
 		}
 		if ts.vertical {
@@ -198,7 +198,7 @@ func (ts *glyphState) advance(code uint32) float64 {
 }
 
 // drawGlyph paints one glyph at the current pen position.
-func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res Dict) {
+func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res Dict, depth int) {
 	gid, ok := ts.font.gid(code)
 	if !ok {
 		rn.text.missing++
@@ -233,11 +233,11 @@ func (rn *renderer) drawGlyph(code uint32, gs *renderState, ts *glyphState, res 
 	if rn.opts.IncludeText {
 		switch ts.mode {
 		case 0, 4:
-			rn.fill(&path, gs, false, res)
+			rn.fill(&path, gs, false, res, depth)
 		case 1, 5:
 			rn.strokeText(&path, gs)
 		case 2, 6:
-			rn.fill(&path, gs, false, res)
+			rn.fill(&path, gs, false, res, depth)
 			rn.strokeText(&path, gs)
 		}
 	}
@@ -267,8 +267,7 @@ func (rn *renderer) noteClipMode(ts *glyphState) {
 
 // strokeText outlines a glyph with the current stroke settings.
 func (rn *renderer) strokeText(path *rasterPath, gs *renderState) {
-	outline := strokeOutline(path, gs.line)
-	rn.paint(outline, false, gs.stroke, gs.strokeAlpha, gs.clip, gs.mode)
+	rn.stroke(path, gs)
 }
 
 // endTextObject applies whatever the text object added to the clip.

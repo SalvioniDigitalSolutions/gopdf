@@ -575,13 +575,13 @@ func TestHTMLFootnoteLinkifyAndAside(t *testing.T) {
 
 		for _, want := range []string{
 			`Revenue grew<a href="#fn-p3-1" class="fn-ref"><sup>1</sup></a> to $4.2B `,
-			`<a href="#fn-p3-2" class="fn-ref"><sup>2</sup></a> across divisions<a href="#fn-p3-*" class="fn-ref"><sup>*</sup></a> `,
-			`units<a href="#fn-p3-**" class="fn-ref"><sup>**</sup></a>, `,
+			`<a href="#fn-p3-2" class="fn-ref"><sup>2</sup></a> across divisions<a href="#fn-p3-_x2a_" class="fn-ref"><sup>*</sup></a> `,
+			`units<a href="#fn-p3-_x2a__x2a_" class="fn-ref"><sup>**</sup></a>, `,
 			`updates<a href="#fn-p3-12" class="fn-ref"><sup>12</sup></a> `,
 			`margin <a href="#fn-p3-1" class="fn-ref"><sup>1</sup></a>, <a href="#fn-p3-2" class="fn-ref"><sup>2</sup></a> `,
-			`restructuring<a href="#fn-p3-†" class="fn-ref"><sup>†</sup></a>, `,
-			`filing<a href="#fn-p3-‡" class="fn-ref"><sup>‡</sup></a>, `,
-			`review<a href="#fn-p3-§" class="fn-ref"><sup>§</sup></a>.`,
+			`restructuring<a href="#fn-p3-_x2020_" class="fn-ref"><sup>†</sup></a>, `,
+			`filing<a href="#fn-p3-_x2021_" class="fn-ref"><sup>‡</sup></a>, `,
+			`review<a href="#fn-p3-_xa7_" class="fn-ref"><sup>§</sup></a>.`,
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("linkified output missing %q:\n%s", want, got)
@@ -600,7 +600,7 @@ func TestHTMLFootnoteLinkifyAndAside(t *testing.T) {
 		got := linkifyHTMLFootnoteMarkers(in, footnotes, 1)
 
 		want := `See <a href="https://example.com/a[1]*b">https://example.com/a[1]*b¹†</a>, ` +
-			`<span data-ref="[1]" title="note*"><em>revenue</em><a href="#fn-p1-*" class="fn-ref"><sup>*</sup></a></span>, ` +
+			`<span data-ref="[1]" title="note*"><em>revenue</em><a href="#fn-p1-_x2a_" class="fn-ref"><sup>*</sup></a></span>, ` +
 			`and report<a href="#fn-p1-1" class="fn-ref"><sup>1</sup></a>.`
 		if got != want {
 			t.Errorf("existing anchor/attribute preservation mismatch:\ngot:  %s\nwant: %s", got, want)
@@ -634,7 +634,7 @@ func TestHTMLFootnoteLinkifyAndAside(t *testing.T) {
 		// Fallback to escaped fn.Text when bodyHTML is empty.
 		fnEsc := ConvertedFootnote{Marker: "†", Text: `Notes <A & B> "quoted"`}
 		asideFallback := renderHTMLFootnoteAside(fnEsc, 2, "")
-		wantFallback := `<aside id="fn-p2-†" class="footnote"><sup>†</sup> Notes &lt;A &amp; B&gt; &#34;quoted&#34;</aside>`
+		wantFallback := `<aside id="fn-p2-_x2020_" class="footnote"><sup>†</sup> Notes &lt;A &amp; B&gt; &#34;quoted&#34;</aside>`
 		if asideFallback != wantFallback {
 			t.Errorf("asideFallback mismatch:\ngot:  %s\nwant: %s", asideFallback, wantFallback)
 		}

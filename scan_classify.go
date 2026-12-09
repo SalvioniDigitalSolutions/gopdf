@@ -437,6 +437,38 @@ func imageNeedsCompositing(im ImageRef) bool {
 	return false
 }
 
+// isFullPageNativeScanRect reports whether im covers the entire uncropped,
+// unshifted, standard-UserUnit page rectangle within <= 2pt on all 4 edges so
+// lossless direct native pixel extraction matches page coordinates 1:1.
+func isFullPageNativeScanRect(im ImageRef, info pageClassInfo) bool {
+	vis := info.boxes.EffectiveCropBox()
+	isCropped := info.boxes.CropBox != nil &&
+		(math.Abs(info.boxes.CropBox.LLX-info.boxes.MediaBox.LLX) > 1 ||
+			math.Abs(info.boxes.CropBox.LLY-info.boxes.MediaBox.LLY) > 1 ||
+			math.Abs(info.boxes.CropBox.URX-info.boxes.MediaBox.URX) > 1 ||
+			math.Abs(info.boxes.CropBox.URY-info.boxes.MediaBox.URY) > 1)
+	isShiftedBox := math.Abs(vis.LLX) > 1 || math.Abs(vis.LLY) > 1
+	hasCustomUserUnit := info.boxes.UserUnit > 0 && math.Abs(info.boxes.UserUnit-1.0) > 1e-3
+	if isCropped || isShiftedBox || hasCustomUserUnit {
+		return false
+	}
+	rot := ((info.rotate % 360) + 360) % 360
+	unrotW, unrotH := info.pageW, info.pageH
+	if rot == 90 || rot == 270 {
+		unrotW, unrotH = info.pageH, info.pageW
+	}
+	if unrotW <= 0 || unrotH <= 0 {
+		return false
+	}
+	const edgeTol = 2.0
+	return math.Abs(im.X) <= edgeTol &&
+		math.Abs(im.Y) <= edgeTol &&
+		math.Abs(im.W-unrotW) <= edgeTol &&
+		math.Abs(im.H-unrotH) <= edgeTol &&
+		math.Abs((im.X+im.W)-unrotW) <= edgeTol &&
+		math.Abs((im.Y+im.H)-unrotH) <= edgeTol
+}
+
 // acquireScannedPageImage extracts the sharpest possible upright NRGBA raster
 // of a scanned (or hybrid) page, along with its effective DPI.
 //
@@ -460,19 +492,12 @@ func acquireScannedPageImage(r *Reader, page int, info pageClassInfo, targetDPI 
 	if annots, err := r.Annotations(page); err == nil && len(annots) > 0 {
 		hasAnnots = true
 	}
-	vis := info.boxes.EffectiveCropBox()
-	isCropped := info.boxes.CropBox != nil &&
-		(math.Abs(info.boxes.CropBox.LLX-info.boxes.MediaBox.LLX) > 1 ||
-			math.Abs(info.boxes.CropBox.LLY-info.boxes.MediaBox.LLY) > 1 ||
-			math.Abs(info.boxes.CropBox.URX-info.boxes.MediaBox.URX) > 1 ||
-			math.Abs(info.boxes.CropBox.URY-info.boxes.MediaBox.URY) > 1)
-	isShiftedBox := math.Abs(vis.LLX) > 1 || math.Abs(vis.LLY) > 1
-	hasCustomUserUnit := info.boxes.UserUnit > 0 && math.Abs(info.boxes.UserUnit-1.0) > 1e-3
 
 	if len(info.images) == 1 && info.dominantImage != nil &&
 		info.dominantCoverage >= 0.90 &&
 		!info.hasVectorPaint && !info.hasInlineImage && !hasAnnots &&
-		!isCropped && !isShiftedBox && !hasCustomUserUnit && !includeVisibleText &&
+		!includeVisibleText &&
+		isFullPageNativeScanRect(*info.dominantImage, info) &&
 		!imageNeedsCompositing(*info.dominantImage) {
 		if oriented, ok := tryNativeScanDecode(*info.dominantImage, info.rotate); ok {
 			oriented, _ = capScanDimensions(oriented, defaultMaxScanSide)
@@ -534,6 +559,7 @@ func acquireHybridRasterImage(r *Reader, page int, info pageClassInfo, targetDPI
 	if len(info.images) == 1 && info.dominantImage != nil &&
 		info.dominantCoverage >= 0.90 &&
 		!info.hasInlineImage &&
+		isFullPageNativeScanRect(*info.dominantImage, info) &&
 		!imageNeedsCompositing(*info.dominantImage) {
 		if oriented, ok := tryNativeScanDecode(*info.dominantImage, info.rotate); ok {
 			oriented, _ = capScanDimensions(oriented, defaultMaxScanSide)

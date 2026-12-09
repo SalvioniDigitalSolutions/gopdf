@@ -652,12 +652,18 @@ func formatHTMLTableFromSpans(spans []TableCellSpan, extraRows [][]string) strin
 		return sorted[i].Col < sorted[j].Col
 	})
 
-	maxRow := 0
+	maxRow := -1
 	maxCols := 0
 	byRow := make(map[int][]TableCellSpan)
 	for _, s := range sorted {
+		if s.Row < 0 || s.Col < 0 || s.Row > maxTableSpanCells || s.Col > maxTableSpanCells {
+			continue
+		}
 		rs := max(1, s.RowSpan)
 		cs := max(1, s.ColSpan)
+		if rs > maxTableSpanCells || cs > maxTableSpanCells {
+			continue
+		}
 		if endR := s.Row + rs - 1; endR > maxRow {
 			maxRow = endR
 		}
@@ -665,6 +671,10 @@ func formatHTMLTableFromSpans(spans []TableCellSpan, extraRows [][]string) strin
 			maxCols = endC
 		}
 		byRow[s.Row] = append(byRow[s.Row], s)
+	}
+	nRows := maxRow + 1
+	if nRows <= 0 || maxCols <= 0 || nRows > maxTableSpanCells || maxCols > maxTableSpanCells || nRows > maxTableSpanCells/maxCols {
+		return ""
 	}
 
 	// Determine header rows (contiguous header block starting at row 0).

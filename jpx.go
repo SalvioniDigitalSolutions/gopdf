@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 )
 
 // JPEG 2000 (ISO/IEC 15444-1), which a PDF carries under JPXDecode.
@@ -112,6 +113,8 @@ type jpxDecoder struct {
 	tilesX, tilesY     int
 	tiles              map[int]*jpxTile
 	budget             int // code-blocks and precincts still allowed
+	packetOps          int // packet-loop iterations consumed so far
+	packetLimit        int // max packetOps (0 uses jpxMaxPacketOps)
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -129,10 +132,13 @@ type jpxDecoder struct {
 // decoded under: a picture stored as plain samples could not be larger
 // than this either.
 const (
-	jpxMaxDim     = 1 << 16
-	jpxMaxSamples = maxDecodedStream
-	jpxMaxComps   = 32
-	jpxMaxParts   = 1 << 23 // precincts and code-blocks, all tiles together
+	jpxMaxDim       = 1 << 16
+	jpxMaxSamples   = maxDecodedStream
+	jpxMaxComps     = 32
+	jpxMaxParts     = 1 << 18 // precincts and code-blocks, all tiles together
+	jpxMaxLayers    = 1024
+	jpxMaxPOC       = 256
+	jpxMaxPacketOps = 1 << 20
 )
 
 // decodeJPX decodes a JPEG 2000 picture, bare or wrapped in its file
@@ -143,7 +149,10 @@ func decodeJPX(data []byte) (*jpxImage, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxParts}
+	d := &jpxDecoder{
+		tiles:  map[int]*jpxTile{},
+		budget: jpxMaxParts,
+	}
 	if err := d.parse(cs); err != nil {
 		return nil, err
 	}
@@ -192,24 +201,30 @@ func jpxCodestream(data []byte, img *jpxImage) ([]byte, error) {
 
 // jpxBoxes walks a sequence of boxes.
 func jpxBoxes(data []byte, visit func(kind string, body []byte) error) error {
-	for pos := 0; pos+8 <= len(data); {
-		size := int(binary.BigEndian.Uint32(data[pos:]))
+	for pos := 0; pos <= len(data) && 8 <= len(data)-pos; {
+		rawSize := binary.BigEndian.Uint32(data[pos:])
 		kind := string(data[pos+4 : pos+8])
 		head := 8
-		switch size {
+		var size int
+		switch rawSize {
 		case 0:
 			size = len(data) - pos // the last box runs to the end
 		case 1:
-			if pos+16 > len(data) {
+			if 16 > len(data)-pos {
 				return errJPX
 			}
 			long := binary.BigEndian.Uint64(data[pos+8:])
-			if long > uint64(len(data)-pos) {
+			if long < 16 || long > uint64(len(data)-pos) {
 				return errJPX
 			}
 			size, head = int(long), 16
+		default:
+			if rawSize < 8 || uint64(rawSize) > uint64(len(data)-pos) {
+				return errJPX
+			}
+			size = int(rawSize)
 		}
-		if size < head || pos+size > len(data) {
+		if size < head || size > len(data)-pos {
 			return errJPX
 		}
 		if err := visit(kind, data[pos+head:pos+size]); err != nil {
@@ -242,7 +257,11 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 		}
 		depths := make([]int, cols)
 		for i := range depths {
-			depths[i] = int(b[3+i]&0x7F) + 1
+			d := int(b[3+i]&0x7F) + 1
+			if d < 1 || d > 24 {
+				return
+			}
+			depths[i] = d
 		}
 		pos := 3 + cols
 		pal := make([][]int32, cols)
@@ -352,22 +371,23 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			return errJPX
 		}
 		index := int(binary.BigEndian.Uint16(cs[pos+4:]))
-		length := int(binary.BigEndian.Uint32(cs[pos+6:]))
-		end := pos + length
-		if length == 0 {
+		rawLen := binary.BigEndian.Uint32(cs[pos+6:])
+		var end int
+		if rawLen == 0 {
 			// The last tile-part may leave its length unsaid and run to
 			// the end of the codestream.
 			end = len(cs)
 			if end >= 2 && binary.BigEndian.Uint16(cs[end-2:]) == jpxEOC {
 				end -= 2
 			}
-		}
-		if index >= d.tilesX*d.tilesY || end > len(cs) || end < pos+14 {
+		} else if uint64(rawLen) > uint64(len(cs)-pos) {
 			// A part that claims more than there is: take what there is.
-			if index >= d.tilesX*d.tilesY || end < pos+14 {
-				return errJPX
-			}
 			end = len(cs)
+		} else {
+			end = pos + int(rawLen)
+		}
+		if index >= d.tilesX*d.tilesY || end < pos+14 {
+			return errJPX
 		}
 		t := d.tiles[index]
 		first := t == nil
@@ -410,10 +430,11 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			if len(d.ppmData) < 4 {
 				return errJPX
 			}
-			n := int(binary.BigEndian.Uint32(d.ppmData))
-			if n > len(d.ppmData)-4 {
+			rawN := binary.BigEndian.Uint32(d.ppmData)
+			if uint64(rawN) > uint64(len(d.ppmData)-4) {
 				return errJPX
 			}
+			n := int(rawN)
 			t.packed = true
 			t.headers = append(t.headers, d.ppmData[4:4+n]...)
 			d.ppmData = d.ppmData[4+n:]
@@ -475,19 +496,23 @@ func (d *jpxDecoder) readSIZ(b []byte) error {
 	if len(b) < 36 {
 		return errJPX
 	}
-	u := func(i int) int { return int(binary.BigEndian.Uint32(b[i:])) }
-	d.xsiz, d.ysiz, d.xo, d.yo = u(2), u(6), u(10), u(14)
-	d.xt, d.yt, d.xto, d.yto = u(18), u(22), u(26), u(30)
+	u := func(i int) int64 { return int64(binary.BigEndian.Uint32(b[i:])) }
+	xsiz, ysiz, xo, yo := u(2), u(6), u(10), u(14)
+	xt, yt, xto, yto := u(18), u(22), u(26), u(30)
+	if xsiz > math.MaxInt32 || ysiz > math.MaxInt32 || xo > math.MaxInt32 || yo > math.MaxInt32 ||
+		xt > math.MaxInt32 || yt > math.MaxInt32 || xto > math.MaxInt32 || yto > math.MaxInt32 {
+		return errJPX
+	}
 	n := int(binary.BigEndian.Uint16(b[34:]))
 	if n < 1 || n > jpxMaxComps || len(b) < 36+3*n {
 		return errJPX
 	}
-	w, h := d.xsiz-d.xo, d.ysiz-d.yo
-	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim || w*h*n > jpxMaxSamples {
+	w, h := xsiz-xo, ysiz-yo
+	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim || w*h > jpxMaxSamples/int64(n) {
 		return errJPX
 	}
-	if d.xt <= 0 || d.yt <= 0 || d.xto > d.xo || d.yto > d.yo ||
-		d.xto+d.xt <= d.xo || d.yto+d.yt <= d.yo {
+	if xt <= 0 || yt <= 0 || xto > xo || yto > yo ||
+		xto+xt <= xo || yto+yt <= yo {
 		return errJPX
 	}
 	for i := 0; i < n; i++ {
@@ -502,11 +527,14 @@ func (d *jpxDecoder) readSIZ(b []byte) error {
 		}
 		d.comps = append(d.comps, c)
 	}
-	d.tilesX = jpxCeilDiv(d.xsiz-d.xto, d.xt)
-	d.tilesY = jpxCeilDiv(d.ysiz-d.yto, d.yt)
-	if d.tilesX*d.tilesY > 65535 {
+	tx := (xsiz - xto + xt - 1) / xt
+	ty := (ysiz - yto + yt - 1) / yt
+	if tx <= 0 || ty <= 0 || tx > 65535 || ty > 65535 || tx*ty > 65535 {
 		return errJPX
 	}
+	d.xsiz, d.ysiz, d.xo, d.yo = int(xsiz), int(ysiz), int(xo), int(yo)
+	d.xt, d.yt, d.xto, d.yto = int(xt), int(yt), int(xto), int(yto)
+	d.tilesX, d.tilesY = int(tx), int(ty)
 	d.main.cod = make([]jpxCoding, n)
 	d.main.qcd = make([]jpxQuant, n)
 	d.main.roi = make([]int, n)
@@ -542,6 +570,9 @@ func (d *jpxDecoder) applyHeader(p *jpxParams, segs []jpxSegment, main bool) err
 			more, err := d.readPOC(s.body)
 			if err != nil {
 				return err
+			}
+			if len(poc)+len(more) > jpxMaxPOC {
+				return errJPX
 			}
 			poc = append(poc, more...)
 		case jpxPPM:
@@ -618,7 +649,7 @@ func (d *jpxDecoder) readPOC(b []byte) ([]jpxProgression, error) {
 		wide = 2
 	}
 	size := 5 + 2*wide
-	if len(b) == 0 || len(b)%size != 0 {
+	if len(b) == 0 || len(b)%size != 0 || len(b)/size > jpxMaxPOC {
 		return nil, errJPX
 	}
 	comp := func(b []byte) int {
@@ -657,7 +688,7 @@ func (d *jpxDecoder) readCOD(p *jpxParams, b []byte) error {
 	p.prog = int(b[1])
 	p.layers = int(binary.BigEndian.Uint16(b[2:]))
 	p.mct = int(b[4])
-	if p.prog > 4 || p.layers < 1 {
+	if p.prog > 4 || p.layers < 1 || p.layers > jpxMaxLayers {
 		return errJPX
 	}
 	cod, err := jpxReadCoding(b[5:], scod&1 != 0)

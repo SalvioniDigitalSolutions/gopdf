@@ -49,6 +49,10 @@ type Updater struct {
 	// the objects created for it.
 	signing                  *SignOptions
 	sigValueNum, sigFieldNum int
+	sigByteRangePos          int64
+	sigContentsOpen          int64
+	sigContentsEnd           int64
+	sigOffsetsSet            bool
 }
 
 // Update opens a parsed document for incremental modification.
@@ -493,6 +497,7 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 
 // writeAll emits the original bytes followed by the update.
 func (u *Updater) writeAll(w io.Writer) (int64, error) {
+	u.sigOffsetsSet = false
 	// Drawing resources need object numbers before the pages that name
 	// them are rebuilt.
 	if u.needsResources() {
@@ -548,9 +553,11 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	offsets := make(map[int]int64, len(nums)+1)
 
 	for _, num := range nums {
+		gen := u.objectGen(num)
 		offsets[num] = ow.n
 		ow.obj = num
-		ow.printf("%d 0 obj\n", num)
+		ow.gen = gen
+		ow.printf("%d %d obj\n", num, gen)
 		if num == u.sigValueNum && u.signing != nil {
 			u.writeSignatureValue(ow, ctx, u.changed[num].(Dict))
 			ow.str("endobj\n")
@@ -561,7 +568,9 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 			data := v.data
 			dict := cloneDict(v.dict)
 			delete(dict, "Length")
-			data = ow.encryptBytes(data, ow.stmMethod())
+			if !(u.r.crypt != nil && !u.r.crypt.encryptMetadata && dict["Type"] == Name("Metadata")) {
+				data = ow.encryptBytes(data, ow.stmMethod())
+			}
 			ow.str("<<")
 			for _, k := range sortedKeys(dict) {
 				ow.str(" ")
@@ -583,6 +592,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		begin := func(num int) {
 			offsets[num] = ow.n
 			ow.obj = num
+			ow.gen = 0
 			nums = append(nums, num)
 			ow.printf("%d 0 obj\n", num)
 		}
@@ -595,6 +605,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	if infoNum != 0 {
 		offsets[infoNum] = ow.n
 		ow.obj = infoNum
+		ow.gen = 0
 		ow.printf("%d 0 obj\n<<", infoNum)
 		writeInfoEntry(ow, "Title", u.info.Title)
 		writeInfoEntry(ow, "Author", u.info.Author)
@@ -610,6 +621,15 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		return ow.n, err
 	}
 	return ow.n, ow.err
+}
+
+// objectGen returns the generation number of an existing indirect object, or 0
+// for newly created or compressed objects.
+func (u *Updater) objectGen(num int) int {
+	if e, ok := u.r.xref[num]; ok && !e.inObjStm && e.offset >= 0 && e.gen >= 0 && e.gen <= 65535 {
+		return e.gen
+	}
+	return 0
 }
 
 // writeXref appends the cross-reference section for the update, in the
@@ -639,7 +659,7 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 		}
 		ow.printf("%d %d\n", nums[i], j-i+1)
 		for k := i; k <= j; k++ {
-			ow.printf("%010d 00000 n \n", offsets[nums[k]])
+			ow.printf("%010d %05d n \n", offsets[nums[k]], u.objectGen(nums[k]))
 		}
 		i = j + 1
 	}
@@ -678,6 +698,14 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 	sort.Ints(entries)
 	offsets[streamNum] = xrefOffset
 
+	w2 := 4
+	for _, num := range entries {
+		if offsets[num] > 0xFFFFFFFF {
+			w2 = 8
+			break
+		}
+	}
+
 	var data bytes.Buffer
 	var index strings.Builder
 	for i := 0; i < len(entries); {
@@ -687,12 +715,15 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 		}
 		fmt.Fprintf(&index, "%d %d ", entries[i], j-i+1)
 		for k := i; k <= j; k++ {
-			off := offsets[entries[k]]
-			data.Write([]byte{
-				1,
-				byte(off >> 24), byte(off >> 16), byte(off >> 8), byte(off),
-				0, 0,
-			})
+			num := entries[k]
+			off := uint64(offsets[num])
+			gen := u.objectGen(num)
+			data.WriteByte(1)
+			for shift := (w2 - 1) * 8; shift >= 0; shift -= 8 {
+				data.WriteByte(byte(off >> uint(shift)))
+			}
+			data.WriteByte(byte(gen >> 8))
+			data.WriteByte(byte(gen))
 		}
 		i = j + 1
 	}
@@ -705,8 +736,9 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 	}
 
 	ow.obj = streamNum
-	ow.printf("%d 0 obj\n<< /Type /XRef /W [1 4 2] /Index [%s] /Size %d",
-		streamNum, strings.TrimSpace(index.String()), size)
+	ow.gen = 0
+	ow.printf("%d 0 obj\n<< /Type /XRef /W [1 %d 2] /Index [%s] /Size %d",
+		streamNum, w2, strings.TrimSpace(index.String()), size)
 	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
 	if rootRef != nil {
 		ow.str(" /Root ")

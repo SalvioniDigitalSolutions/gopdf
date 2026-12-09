@@ -76,6 +76,7 @@ func (r *Reader) pageObjectNumber(index int) (int, bool) {
 // position inside an object stream. offset < 0 marks a freed object.
 type xrefEntry struct {
 	offset   int64
+	gen      int
 	inObjStm bool
 	stmNum   int
 	stmIdx   int
@@ -252,14 +253,15 @@ func (r *Reader) PageSize(index int) (PageSize, error) {
 	return PageSize{W: w, H: h}, nil
 }
 
-// Info returns the document metadata.
+// Info returns the document metadata. When the trailer /Info dictionary omits
+// document fields (as in PDF 2.0 / PDF/A-4), it falls back to XMP metadata.
 func (r *Reader) Info() Info {
 	info, _ := r.resolve(r.trailer["Info"]).(Dict)
 	get := func(key Name) string {
 		s, _ := r.resolve(info[key]).(String)
 		return decodeTextString(s)
 	}
-	return Info{
+	out := Info{
 		Title:    get("Title"),
 		Author:   get("Author"),
 		Subject:  get("Subject"),
@@ -267,6 +269,19 @@ func (r *Reader) Info() Info {
 		Creator:  get("Creator"),
 		Producer: get("Producer"),
 	}
+	if out == (Info{}) {
+		if x := r.XMP(); len(x.Raw) > 0 {
+			out = Info{
+				Title:    x.Title,
+				Author:   x.Author,
+				Subject:  x.Subject,
+				Keywords: x.Keywords,
+				Creator:  x.Creator,
+				Producer: x.Producer,
+			}
+		}
+	}
+	return out
 }
 
 // pdfDocEncoding maps non-ASCII/special byte codes of ISO 32000-1 Annex D.2
@@ -439,7 +454,8 @@ func (r *Reader) parseClassicXref(p *parser) (Dict, error) {
 			if err != nil {
 				return nil, errSyntax
 			}
-			if _, err := p.expectInt(); err != nil { // generation
+			gen, err := p.expectInt()
+			if err != nil || gen < 0 || gen > 65535 {
 				return nil, errSyntax
 			}
 			kind, err := p.next()
@@ -454,9 +470,9 @@ func (r *Reader) parseClassicXref(p *parser) (Dict, error) {
 				if off == 0 {
 					off = -1
 				}
-				r.setEntry(int(start+i), xrefEntry{offset: off})
+				r.setEntry(int(start+i), xrefEntry{offset: off, gen: int(gen)})
 			case opKeyword("f"):
-				r.setEntry(int(start+i), xrefEntry{offset: -1})
+				r.setEntry(int(start+i), xrefEntry{offset: -1, gen: int(gen)})
 			default:
 				return nil, errSyntax
 			}
@@ -541,9 +557,9 @@ func (r *Reader) parseXrefStreamAt(off int) (Dict, error) {
 			num := start + j
 			switch typ {
 			case 0:
-				r.setEntry(num, xrefEntry{offset: -1})
+				r.setEntry(num, xrefEntry{offset: -1, gen: int(f3)})
 			case 1:
-				r.setEntry(num, xrefEntry{offset: f2})
+				r.setEntry(num, xrefEntry{offset: f2, gen: int(f3)})
 			case 2:
 				r.setEntry(num, xrefEntry{inObjStm: true, stmNum: int(f2), stmIdx: int(f3)})
 			}
@@ -609,7 +625,11 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		}
 		return t, nil
 	case Dict:
+		isSig := r.resolveShallow(t["Type"]) == Name("Sig") || (t["ByteRange"] != nil && t["Contents"] != nil)
 		for k, e := range t {
+			if isSig && k == "Contents" {
+				continue
+			}
 			cp, err := r.decryptObject(e, num, gen)
 			if err != nil {
 				return nil, err
@@ -618,11 +638,14 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		}
 		return t, nil
 	case *rawStream:
-		if _, err := r.decryptObject(t.dict, num, gen); err != nil {
-			return nil, err
-		}
 		if r.resolveShallow(t.dict["Type"]) == Name("XRef") {
 			return t, nil
+		}
+		if !r.crypt.encryptMetadata && r.resolveShallow(t.dict["Type"]) == Name("Metadata") {
+			return t, nil
+		}
+		if _, err := r.decryptObject(t.dict, num, gen); err != nil {
+			return nil, err
 		}
 		data, err := r.crypt.decrypt(num, gen, t.data, r.crypt.stmF)
 		if err != nil {
@@ -700,8 +723,8 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 	start := p.pos
 
 	length, hasLen := toInt(r.resolve(dict["Length"]))
-	end := start + length
-	if !hasLen || length < 0 || end > len(r.data) || !followedByEndstream(r.data, end) {
+	var end int
+	if !hasLen || length < 0 || length > len(r.data)-start || !followedByEndstream(r.data, start+length) {
 		// Broken /Length: recover by scanning for endstream.
 		i := bytes.Index(r.data[start:], []byte("endstream"))
 		if i < 0 {
@@ -711,6 +734,8 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 		for end > start && (r.data[end-1] == '\n' || r.data[end-1] == '\r') {
 			end--
 		}
+	} else {
+		end = start + length
 	}
 	return &rawStream{dict: dict, data: r.data[start:end]}, gen, nil
 }
@@ -744,7 +769,11 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 	if n < 0 || n > maxObjects || first < 0 || first > len(data) {
 		return nil, errSyntax
 	}
-	stm := &objStm{data: data, first: first, offsets: make(map[int]int, n)}
+	hint := n
+	if capHint := first / 3; hint > capHint {
+		hint = capHint
+	}
+	stm := &objStm{data: data, first: first, offsets: make(map[int]int, hint)}
 	hp := &parser{data: data[:first]}
 	for i := 0; i < n; i++ {
 		num, err1 := hp.expectInt()
@@ -752,7 +781,12 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 		if err1 != nil || err2 != nil {
 			break
 		}
-		stm.offsets[int(num)] = int(off)
+		if off < 0 {
+			return nil, errSyntax
+		}
+		if off < int64(len(data)-first) {
+			stm.offsets[int(num)] = int(off)
+		}
 	}
 	r.objStms[stmNum] = stm
 	return stm, nil
@@ -765,7 +799,7 @@ func (r *Reader) objStmObject(stmNum, objNum int) (any, error) {
 		return nil, err
 	}
 	off, ok := stm.offsets[objNum]
-	if !ok || stm.first+off >= len(stm.data) {
+	if !ok || off < 0 || off >= len(stm.data)-stm.first {
 		return nil, nil
 	}
 	p := &parser{data: stm.data, pos: stm.first + off, r: r}

@@ -58,7 +58,13 @@ func (d *Document) buildDocumentXMP() any {
 	if d.pdfua2 {
 		uaXML = pdfua2XMP()
 	}
-	packet := xmpPacket(info, d.CreationDate, pdfaXMP(d.pdfa)+uaXML)
+	extXML := ""
+	if d.pdfa != "" {
+		if part, _, _, _ := pdfaExtendedPartConfRev(d.pdfa); part == "1" || part == "2" || part == "3" {
+			extXML = pdfaUAExtensionSchemaXMP(d.pdfua2)
+		}
+	}
+	packet := xmpPacket(info, d.CreationDate, pdfaXMP(d.pdfa)+uaXML+extXML)
 	ref := rawRef(len(d.raw))
 	d.raw = append(d.raw, &rawStream{
 		dict: Dict{"Type": Name("Metadata"), "Subtype": Name("XML")},
@@ -151,36 +157,76 @@ func CheckPDFUA(r *Reader) []PDFUAIssue {
 		add(-1, "Title", "document must declare a non-empty title")
 	}
 
-	// 7. Every page /Tabs /S and 8. Every font embedded.
+	// 7. Every page /Tabs /S and 8. Every font embedded (including nested Form XObjects).
 	for page := 0; page < len(r.pages); page++ {
 		if tabs, ok := r.resolve(r.pages[page].dict["Tabs"]).(Name); !ok || tabs != "S" {
 			add(page, "Tabs", "page dictionary must set /Tabs /S")
 		}
-
-		res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
-		fonts, _ := r.resolve(res["Font"]).(Dict)
-		if len(fonts) == 0 {
-			continue
-		}
-		seen := make(map[string]bool, len(fonts))
-		for _, name := range sortedKeys(fonts) {
-			fd, ok := r.resolve(fonts[name]).(Dict)
-			if !ok {
-				continue
-			}
-			base := baseFontName(r, fd)
-			key := string(name) + "\x00" + base
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if !fontIsEmbedded(r, fd) {
-				add(page, "Font", fmt.Sprintf("font /%s (%s) is not embedded", name, base))
-			}
-		}
+		checkPageFontsEmbeddedPDFUA(r, page, add)
 	}
 
 	return out
+}
+
+// checkPageFontsEmbeddedPDFUA verifies that every font in page's /Resources
+// and recursively inside any referenced Form XObjects is embedded.
+func checkPageFontsEmbeddedPDFUA(r *Reader, page int, add func(page int, rule, msg string)) {
+	seenFonts := make(map[string]bool)
+	seenForms := make(map[int]bool)
+	seenStreams := make(map[*rawStream]bool)
+	var walkRes func(resObj any, depth int)
+	walkRes = func(resObj any, depth int) {
+		if depth > 16 || resObj == nil {
+			return
+		}
+		res, ok := r.resolve(resObj).(Dict)
+		if !ok {
+			return
+		}
+		if fonts, ok := r.resolve(res["Font"]).(Dict); ok {
+			for _, name := range sortedKeys(fonts) {
+				entry := fonts[name]
+				fd, ok := r.resolve(entry).(Dict)
+				if !ok {
+					continue
+				}
+				base := baseFontName(r, fd)
+				var key string
+				if ref, isRef := entry.(Ref); isRef {
+					key = fmt.Sprintf("ref:%d", ref.Num)
+				} else {
+					key = fmt.Sprintf("%d\x00%s\x00%s", depth, name, base)
+				}
+				if seenFonts[key] {
+					continue
+				}
+				seenFonts[key] = true
+				if !fontIsEmbedded(r, fd) {
+					add(page, "Font", fmt.Sprintf("font /%s (%s) is not embedded", name, base))
+				}
+			}
+		}
+		if xobjs, ok := r.resolve(res["XObject"]).(Dict); ok {
+			for _, xk := range sortedKeys(xobjs) {
+				entry := xobjs[xk]
+				if ref, isRef := entry.(Ref); isRef {
+					if seenForms[ref.Num] {
+						continue
+					}
+					seenForms[ref.Num] = true
+				}
+				stm, ok := r.resolve(entry).(*rawStream)
+				if !ok || stm == nil || seenStreams[stm] || r.resolve(stm.dict["Subtype"]) != Name("Form") {
+					continue
+				}
+				seenStreams[stm] = true
+				if stm.dict["Resources"] != nil {
+					walkRes(stm.dict["Resources"], depth+1)
+				}
+			}
+		}
+	}
+	walkRes(r.InheritedPageValue(page, "Resources"), 0)
 }
 
 // CheckPDFUA checks the document against PDF/UA-1 accessibility requirements.
@@ -223,14 +269,14 @@ func hasPDFUAXMP(raw []byte) bool {
 		end := strings.Index(after, closeTag)
 		if end >= 0 {
 			val := strings.TrimSpace(after[:end])
-			if val != "" {
+			if val == "1" {
 				return true
 			}
 		}
 		search = after
 	}
 	// Attribute form: pdfuaid:part="1" or pdfuaid:part='1'
-	if v := strings.TrimSpace(xmpValue(text, "pdfuaid:part")); v != "" {
+	if v := strings.TrimSpace(xmpValue(text, "pdfuaid:part")); v == "1" {
 		return true
 	}
 	return false

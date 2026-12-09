@@ -28,12 +28,12 @@ moves to `yes` with the test that shows it.
 | --- | --- | --- | --- | --- |
 | 7.2–7.3 Lexical conventions, objects | yes | yes | – | |
 | 7.4 Filters: Flate, LZW, ASCII85, ASCIIHex, RunLength, Crypt | yes | part | – | Written streams are Flate or plain |
-| 7.4 Filters: DCT, CCITTFax, JBIG2 | yes | part | yes | JPEG is written; fax and JBIG2 are not. The JBIG2 extended template of the later amendment is not decoded |
+| 7.4 Filters: DCT, CCITTFax, JBIG2 | yes | yes | yes | JPEG, CCITT Group 4, and JBIG2 MMR are written. The JBIG2 extended template of the later amendment is not decoded |
 | 7.4.9 JPXDecode (JPEG 2000) | yes | no | yes | Part 1 of the JPEG 2000 standard is decoded whole: both wavelets, tiles, precincts, layers, the five packet orders and changes between them, every code-block style, regions of interest, packet headers kept apart, subsampled components. Not its Part 2 extensions; and where the file gives its colour as an ICC profile the profile is not applied |
 | 7.5 File structure: cross-reference tables and streams, object streams, hybrid files, incremental updates | yes | yes | – | |
 | 7.5 Repair of damaged files | yes | – | – | |
 | 7.6 Encryption, standard handler: RC4, AES-128, AES-256 | yes | part | – | RC4 is read, not written |
-| 7.6.4 Public-key security handlers | no | no | – | All of it |
+| 7.6.4 Public-key security handlers | yes | yes | – | |
 | 7.7 Document structure: catalog, page tree, inherited attributes | yes | yes | – | |
 | 7.8 Content streams and resources | yes | yes | yes | |
 | 7.9 Common data structures: text strings, dates, name and number trees | yes | yes | – | |
@@ -47,7 +47,7 @@ moves to `yes` with the test that shows it.
 | --- | --- | --- | --- | --- |
 | 8.2–8.5 Graphics state, paths, clipping | yes | yes | yes | |
 | 8.6 Colour spaces: device, CalGray, CalRGB, Lab, Indexed, Separation, DeviceN, Pattern | yes | part | yes | Written colours are device spaces. CalGray, CalRGB and Lab are drawn without their white point |
-| 8.6.5.5 ICCBased | part | part | part | A profile is written for PDF/A; none is applied when drawing, the alternate space stands in |
+| 8.6.5.5 ICCBased | yes | part | yes | ICC profiles are parsed and applied during rendering (matrix/TRC, LUT8/16, mAB/mBA) and written for PDF/A |
 | 8.6.5.8 Rendering intents | no | no | no | |
 | 8.6.7 Overprint | no | no | no | |
 | 8.7.3 Tiling patterns | yes | no | yes | Writing |
@@ -67,8 +67,8 @@ moves to `yes` with the test that shows it.
 | 9.6.5 Type 3 fonts | yes | no | yes | Writing |
 | 9.6.6 Character encodings | yes | yes | yes | |
 | 9.7 Composite fonts, CIDFontType0 and 2 | yes | yes | yes | |
-| 9.7.5 Predefined CMaps | no | no | no | Only Identity-H; the CJK maps are known by name alone |
-| 9.7.4.3 Vertical writing | no | no | no | `WMode`, `W2`, `DW2` |
+| 9.7.5 Predefined CMaps | yes | part | yes | Predefined CJK and UTF-16 CMaps are decoded; Identity-H is written |
+| 9.7.4.3 Vertical writing | yes | part | yes | `WMode`, `W2`, `DW2` are read and drawn |
 | 9.10 Extraction of text content, ToUnicode | yes | yes | – | |
 | Shaping of complex scripts, right-to-left text | – | no | – | Outside the standard, and needed to write such text correctly |
 
@@ -78,7 +78,7 @@ moves to `yes` with the test that shows it.
 | --- | --- | --- | --- | --- |
 | 10.3 Conversions between device colour spaces | – | – | part | Black generation and undercolour removal |
 | 10.4 Transfer functions | no | no | no | |
-| 10.5 Halftones | no | no | no | A continuous-tone picture has no use for a screen; the dictionaries are still to be read |
+| 10.5 Halftones | yes | no | no | Halftone dictionaries (Types 1, 5, 6, 10, 16) are read; continuous-tone raster rendering does not screen |
 | 10.6 Scan conversion: flatness, smoothness, stroke adjustment | part | no | part | |
 
 ## 11 Transparency
@@ -131,15 +131,15 @@ moves to `yes` with the test that shows it.
 | 14.4 File identifiers | yes | yes | – | |
 | 14.5 Page-piece dictionaries | no | no | – | Removed by a redaction; otherwise untouched |
 | 14.6 Marked content | yes | part | – | Written for layers and actual text |
-| 14.7 Logical structure | yes | no | – | Writing a structure tree |
-| 14.8 Tagged PDF | yes | no | – | Writing; artifacts; PDF/UA |
+| 14.7 Logical structure | yes | yes | – | |
+| 14.8 Tagged PDF | yes | yes | – | Tagged PDF, artifacts, PDF/UA-1 and PDF/UA-2 |
 | 14.9 Accessibility support: language, alternate and actual text | yes | part | – | |
 | 14.10 Web capture | no | no | – | |
-| 14.11.2 Page boundaries | part | part | part | Bleed, trim and art boxes; `UserUnit` |
+| 14.11.2 Page boundaries | yes | yes | yes | Media, Crop, Bleed, Trim, Art boxes and `UserUnit` |
 | 14.11.3–14.11.4 Printer's marks, separation dictionaries | no | no | – | |
 | 14.11.5 Output intents | yes | yes | – | PDF/A only; PDF/X is not written or checked |
 | 14.11.6 Trapping, 14.11.7 OPI | no | no | – | |
-| Annex F Linearized PDF | yes | no | – | A linearized file is read as any other; none is written |
+| Annex F Linearized PDF | yes | yes | – | |
 
 ## ISO 32000-2 (PDF 2.0)
 
@@ -149,7 +149,7 @@ moves to `yes` with the test that shows it.
 | Unencrypted wrapper documents | no | no | |
 | UTF-8 text strings | yes | no | Writing (UTF-16BE is written) |
 | Page-level output intents, black point compensation | no | no | |
-| Associated files | no | no | |
+| Associated files | yes | yes | – | `/AF` and `/AFRelationship` (PDF/A-3 and PDF 2.0) |
 | Document parts | no | no | |
 | Structure namespaces, PDF 2.0 standard structure types | no | no | |
 | PAdES signatures, document security store, timestamps | no | no | |
@@ -165,19 +165,20 @@ files than before, and each lands with its tests.
    Calculator functions, functions of several inputs and function-based
    shadings (done). JPEG 2000 decoding (done). Embedded Type 1 font
    programs, bare CFF simple fonts, Type 3 glyph procedures when drawing,
-   and verifying a signature (done). Then: the predefined CJK character
-   maps; vertical writing; the JBIG2 extended template; public-key
-   security handlers.
-2. **Colour as a press sees it.** ICC profiles applied; rendering
-   intents; overprint and overprint mode; transfer functions; black
-   generation and undercolour removal; halftone dictionaries read.
+   verifying a signature, predefined CJK character maps, vertical writing,
+   and public-key security handlers (done). Remaining: the JBIG2 extended
+   template.
+2. **Colour as a press sees it.** ICC profiles applied and halftone
+   dictionaries read (done). Remaining: rendering intents; overprint and
+   overprint mode; transfer functions; black generation and undercolour
+   removal.
 3. **The interactive model.** The remaining annotation types, with
    appearances generated where a file carries none; the remaining
    actions; named destinations; articles, presentations, collections,
    thumbnails, viewer preferences; measurement and requirements.
-4. **Writing what is so far only read.** A structure tree and tagged
-   PDF, and with it PDF/UA; tiling patterns, blend modes and groups;
-   linearization; signature timestamps and the security store; PDF/X.
+4. **Writing what is so far only read.** A structure tree, tagged PDF,
+   PDF/UA, and linearization (done). Remaining: tiling patterns, blend
+   modes and groups; signature timestamps and the security store; PDF/X.
 5. **Multimedia and prepress dictionaries.** Sound, movie, screen and
    rendition, 3D and rich media, web capture, printer's marks, trapping,
    OPI: typed reading and writing. Playing a movie or driving a press is

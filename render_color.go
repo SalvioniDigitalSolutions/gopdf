@@ -222,9 +222,20 @@ func (c *colorSpace) toRGB(v []float64, prev [3]float64) [3]float64 {
 		return componentsToRGB(v, prev)
 	}
 	if c.indexed != nil && c.base != nil {
-		i := int(v[len(v)-1])
+		raw := v[len(v)-1]
+		if math.IsNaN(raw) || math.IsInf(raw, 0) {
+			return prev
+		}
 		n := c.base.components()
-		if i < 0 || (i+1)*n > len(c.indexed) {
+		if n <= 0 {
+			return prev
+		}
+		maxIdx := len(c.indexed) / n
+		if raw < 0 || raw >= float64(maxIdx) {
+			return prev
+		}
+		i := int(raw)
+		if i < 0 || i >= maxIdx {
 			return prev
 		}
 		comps := make([]float64, n)
@@ -436,7 +447,19 @@ func buildRamp(space *colorSpace, fn pdfFunction, t0, t1 float64) *shadeRamp {
 }
 
 func (r *shadeRamp) at(s float64) [3]float64 {
-	return r[int(s*float64(len(r)-1)+0.5)]
+	if math.IsNaN(s) || math.IsInf(s, 0) || s <= 0 {
+		return r[0]
+	}
+	if s >= 1 {
+		return r[len(r)-1]
+	}
+	i := int(s*float64(len(r)-1) + 0.5)
+	if i < 0 {
+		i = 0
+	} else if i >= len(r) {
+		i = len(r) - 1
+	}
+	return r[i]
 }
 
 // shadeRadial paints a gradient between two circles, which is how a page
@@ -485,7 +508,15 @@ func (rn *renderer) shadeRadial(gs *renderState, ramp *shadeRamp,
 // radialParam solves for the circle a point sits on, and reports whether
 // any of the answers is one the shading actually paints.
 func radialParam(a, b, c, r0, dr float64, ext [2]bool) (float64, bool) {
+	if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) ||
+		math.IsNaN(c) || math.IsInf(c, 0) || math.IsNaN(r0) || math.IsInf(r0, 0) ||
+		math.IsNaN(dr) || math.IsInf(dr, 0) {
+		return 0, false
+	}
 	usable := func(s float64) (float64, bool) {
+		if math.IsNaN(s) || math.IsInf(s, 0) {
+			return 0, false
+		}
 		if r0+s*dr < 0 {
 			return 0, false // a circle of negative radius is not drawn
 		}
@@ -512,7 +543,7 @@ func radialParam(a, b, c, r0, dr float64, ext [2]bool) (float64, bool) {
 		return usable(c / (2 * b))
 	}
 	disc := b*b - a*c
-	if disc < 0 {
+	if math.IsNaN(disc) || math.IsInf(disc, 0) || disc < 0 {
 		return 0, false // the point lies on no circle of the family
 	}
 	root := math.Sqrt(disc)
@@ -538,7 +569,7 @@ func (rn *renderer) shadeAxial(gs *renderState, ramp *shadeRamp,
 	x0, y0, x1, y1 := coords[0], coords[1], coords[2], coords[3]
 	dx, dy := x1-x0, y1-y0
 	den := dx*dx + dy*dy
-	if den == 0 {
+	if math.IsNaN(den) || math.IsInf(den, 0) || den == 0 {
 		return
 	}
 	for y := 0; y < rn.h; y++ {
@@ -549,6 +580,9 @@ func (rn *renderer) shadeAxial(gs *renderState, ramp *shadeRamp,
 			}
 			ux, uy := inv.apply(float64(x)+0.5, float64(y)+0.5)
 			t := ((ux-x0)*dx + (uy-y0)*dy) / den
+			if math.IsNaN(t) || math.IsInf(t, 0) {
+				continue
+			}
 			if t < 0 {
 				if !ext[0] {
 					continue

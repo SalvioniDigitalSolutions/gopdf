@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -377,9 +378,15 @@ func finishHybridPreservedPage(
 	scanNames map[Name]bool,
 	im *Image,
 ) (*Page, bool, error) {
+	prevPages := len(doc.pages)
+	prevEditables := len(doc.editables)
 	ep, err := doc.EditPage(r, pageIdx)
 	if err != nil {
 		return nil, false, err
+	}
+	rollback := func() {
+		doc.pages = doc.pages[:prevPages]
+		doc.editables = doc.editables[:prevEditables]
 	}
 
 	pageW, pageH := info.pageW, info.pageH
@@ -427,10 +434,11 @@ func finishHybridPreservedPage(
 	// Carry over clickable URI link annotations and visual markup annotations
 	// (EditPage itself copies content and resources but not /Annots).
 	if err := copyHybridPageAnnots(doc, r, pageIdx, ep.Page); err != nil {
+		rollback()
 		return nil, false, err
 	}
 
-	applyPreservedPageBoxes(ep.Page, info.boxes)
+	applyPreservedPageBoxes(ep.Page, info.boxes, info.rotate)
 	return ep.Page, true, nil
 }
 
@@ -761,11 +769,40 @@ func transformPDFPointCW(x, y float64, rotDeg int, srcW, srcH float64) (float64,
 	}
 }
 
+// isSafePreservedURIScheme allowlists only http:, https:, and mailto: URI
+// schemes for preserved /Link annotations, blocking javascript:, file:, data:,
+// launch:, or control-character payloads.
+func isSafePreservedURIScheme(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return u.Host != ""
+	case "mailto":
+		return u.Opaque != "" || u.Path != ""
+	default:
+		return false
+	}
+}
+
 // copyPageMarkupAnnots copies clickable URI link annotations and visual markup
 // annotations (sticky notes, highlights, underlines, stamps, ink, free text)
-// from r's pageIdx onto p. When rotDeg is 90/180/270 and srcW/srcH are
-// positive, /Rect and /QuadPoints are coordinate-transformed into the
-// straightened output page space.
+// from r's pageIdx onto p. Source EffectiveCropBox offset, UserUnit scaling,
+// page /Rotate, and auto-rotation (rotDeg) are composed in order so /Rect and
+// /QuadPoints land at exact coordinates in the straightened output page space.
+// Dangerous annotation subtypes, /AA triggers, non-Link /A actions, and
+// non-http/https/mailto URI schemes are stripped/skipped.
 func copyPageMarkupAnnots(doc *Document, r *Reader, pageIdx int, p *Page, rotDeg int, srcW, srcH float64) error {
 	if doc == nil || r == nil || p == nil || pageIdx < 0 || pageIdx >= len(r.pages) {
 		return nil
@@ -774,8 +811,52 @@ func copyPageMarkupAnnots(doc *Document, r *Reader, pageIdx int, p *Page, rotDeg
 	if !ok || len(arr) == 0 {
 		return nil
 	}
-	normRot := ((rotDeg % 360) + 360) % 360
-	doTransform := normRot != 0 && srcW > 0 && srcH > 0
+
+	pi := r.pages[pageIdx]
+	pageRot := ((pi.rotate % 360) + 360) % 360
+	autoRot := ((rotDeg % 360) + 360) % 360
+
+	var cropLLX, cropLLY float64
+	uu := 1.0
+	var unrotW, unrotH float64
+	if pb, err := r.PageBoxes(pageIdx); err == nil {
+		vis := pb.EffectiveCropBox()
+		cropLLX, cropLLY = vis.LLX, vis.LLY
+		if pb.UserUnit > 0 {
+			uu = pb.UserUnit
+		}
+		unrotW = vis.Width() * uu
+		unrotH = vis.Height() * uu
+	}
+	if unrotW <= 0 || unrotH <= 0 {
+		if pageRot == 90 || pageRot == 270 {
+			unrotW, unrotH = srcH, srcW
+		} else {
+			unrotW, unrotH = srcW, srcH
+		}
+	}
+	dispW, dispH := unrotW, unrotH
+	if pageRot == 90 || pageRot == 270 {
+		dispW, dispH = unrotH, unrotW
+	}
+
+	hasShift := math.Abs(cropLLX) > 1e-3 || math.Abs(cropLLY) > 1e-3
+	hasScale := math.Abs(uu-1.0) > 1e-3
+	doTransform := hasShift || hasScale ||
+		(pageRot != 0 && unrotW > 0 && unrotH > 0) ||
+		(autoRot != 0 && dispW > 0 && dispH > 0)
+
+	transformPt := func(x, y float64) (float64, float64) {
+		x = (x - cropLLX) * uu
+		y = (y - cropLLY) * uu
+		if pageRot != 0 && unrotW > 0 && unrotH > 0 {
+			x, y = transformPDFPointCW(x, y, pageRot, unrotW, unrotH)
+		}
+		if autoRot != 0 && dispW > 0 && dispH > 0 {
+			x, y = transformPDFPointCW(x, y, autoRot, dispW, dispH)
+		}
+		return x, y
+	}
 
 	im := &importer{r: r, d: doc, memo: doc.importMemo(r)}
 	for _, a := range arr {
@@ -784,25 +865,50 @@ func copyPageMarkupAnnots(doc *Document, r *Reader, pageIdx int, p *Page, rotDeg
 			continue
 		}
 		sub, _ := r.resolve(ad["Subtype"]).(Name)
+		var sanitizedURIAction Dict
 		switch sub {
-		case Name("Widget"), Name("Popup"):
-			// Widgets belong to an AcroForm tree; popups reference parent annots.
+		case Name("Widget"), Name("Popup"),
+			Name("Screen"), Name("RichMedia"), Name("FileAttachment"),
+			Name("Sound"), Name("Movie"), Name("3D"):
+			// Skip AcroForm widgets, popups, and active/embedded media subtypes.
 			continue
 		case Name("Link"):
-			// Preserve external URI links; skip internal /Dest or /GoTo links
-			// whose target page Refs belong to the source document.
+			// Preserve only safe external http/https/mailto URI links; skip
+			// internal /Dest, /GoTo, /JavaScript, /Launch, and unsafe schemes.
 			action, ok := r.resolve(ad["A"]).(Dict)
 			if !ok || r.resolve(action["S"]) != Name("URI") {
 				continue
+			}
+			uriRaw, ok := r.resolve(action["URI"]).(String)
+			if !ok {
+				continue
+			}
+			uriStr := decodeTextString(uriRaw)
+			if !isSafePreservedURIScheme(uriStr) {
+				continue
+			}
+			sanitizedURIAction = Dict{
+				"Type": Name("Action"),
+				"S":    Name("URI"),
+				"URI":  String(append([]byte(nil), uriRaw...)),
+			}
+			if isMap, ok := r.resolve(action["IsMap"]).(bool); ok {
+				sanitizedURIAction["IsMap"] = isMap
 			}
 		}
 		copied := make(Dict, len(ad))
 		for k, v := range ad {
 			switch k {
-			case "P", "Dest", "StructParent", "Popup", "Parent", "IRT":
+			case "P", "Dest", "StructParent", "Popup", "Parent", "IRT", "AA":
+				continue
+			case "A":
+				if sub != Name("Link") {
+					continue
+				}
+				copied["A"] = sanitizedURIAction
 				continue
 			}
-			// Drop pre-rendered /AP appearance streams when rotating coordinates
+			// Drop pre-rendered /AP appearance streams when transforming coordinates
 			// so viewers regenerate aligned appearances from the transformed /Rect.
 			if doTransform && k == "AP" {
 				continue
@@ -820,8 +926,8 @@ func copyPageMarkupAnnots(doc *Document, r *Reader, pageIdx int, p *Page, rotDeg
 				x1, ok2 := toFloat(rectArr[2])
 				y1, ok3 := toFloat(rectArr[3])
 				if ok0 && ok1 && ok2 && ok3 {
-					nx0, ny0 := transformPDFPointCW(x0, y0, normRot, srcW, srcH)
-					nx1, ny1 := transformPDFPointCW(x1, y1, normRot, srcW, srcH)
+					nx0, ny0 := transformPt(x0, y0)
+					nx1, ny1 := transformPt(x1, y1)
 					if nx0 > nx1 {
 						nx0, nx1 = nx1, nx0
 					}
@@ -841,7 +947,7 @@ func copyPageMarkupAnnots(doc *Document, r *Reader, pageIdx int, p *Page, rotDeg
 						allOK = false
 						break
 					}
-					nx, ny := transformPDFPointCW(px, py, normRot, srcW, srcH)
+					nx, ny := transformPt(px, py)
 					newQP[qi] = nx
 					newQP[qi+1] = ny
 				}

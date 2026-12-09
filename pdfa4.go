@@ -261,23 +261,10 @@ func checkPDFAExtended(r *Reader, level PDFAConformance) []PDFAIssue {
 	}
 
 	// 3. OutputIntents (including embedded ICC /DestOutputProfile).
-	cat := r.Catalog()
 	checkOutputIntentsProfile(r, add)
 
-	// 4. Prohibited actions / scripts.
-	if cat["OpenAction"] != nil {
-		if d, ok := r.resolve(cat["OpenAction"]).(Dict); ok {
-			if s := r.resolve(d["S"]); s == Name("Launch") || s == Name("JavaScript") ||
-				s == Name("URI") || s == Name("Sound") || s == Name("Movie") {
-				add(-1, "the file must not act on being opened", fmt.Sprint(s))
-			}
-		}
-	}
-	if names, ok := r.resolve(cat["Names"]).(Dict); ok {
-		if names["JavaScript"] != nil {
-			add(-1, "the file must not carry scripts", "it has a JavaScript tree")
-		}
-	}
+	// 4. Prohibited actions / scripts across Catalog, Pages, and Annotations.
+	checkPDFAActions(r, add)
 
 	// 5. Font embedding and (for PDF/A-4*) ToUnicode checks across every page
 	// and Form XObject.
@@ -294,10 +281,97 @@ func checkPDFAExtended(r *Reader, level PDFAConformance) []PDFAIssue {
 	return out
 }
 
+// checkPDFAActions inspects Catalog /OpenAction, Catalog /Names /JavaScript,
+// Catalog /AA, Page /AA, and Annotation /A & /AA (including /Next chains) for
+// disallowed PDF/A actions (/JavaScript, /Launch, /Sound, /Movie, plus /URI on
+// OpenAction).
+func checkPDFAActions(r *Reader, add func(page int, rule, detail string)) {
+	cat := r.Catalog()
+	var inspectAction func(page int, v any, where string, forbidURI bool, seen map[int]bool, depth int)
+	inspectAction = func(page int, v any, where string, forbidURI bool, seen map[int]bool, depth int) {
+		if depth > 16 || v == nil {
+			return
+		}
+		if ref, isRef := v.(Ref); isRef {
+			if seen[ref.Num] {
+				return
+			}
+			seen[ref.Num] = true
+		}
+		switch t := r.resolve(v).(type) {
+		case Array:
+			for _, elem := range t {
+				inspectAction(page, elem, where, forbidURI, seen, depth+1)
+			}
+		case Dict:
+			if s, ok := r.resolve(t["S"]).(Name); ok {
+				switch s {
+				case Name("Launch"), Name("JavaScript"), Name("Sound"), Name("Movie"):
+					if where == "OpenAction" {
+						add(page, "the file must not act on being opened", fmt.Sprint(s))
+					} else {
+						add(page, "the file must not contain disallowed actions",
+							fmt.Sprintf("%s invokes disallowed /%s action", where, s))
+					}
+				case Name("URI"):
+					if forbidURI {
+						add(page, "the file must not act on being opened", fmt.Sprint(s))
+					}
+				}
+			}
+			if next, has := t["Next"]; has && next != nil {
+				inspectAction(page, next, where, forbidURI, seen, depth+1)
+			}
+		}
+	}
+	inspectAA := func(page int, aaRaw any, where string) {
+		aa, ok := r.resolve(aaRaw).(Dict)
+		if !ok {
+			return
+		}
+		for _, k := range sortedKeys(aa) {
+			inspectAction(page, aa[k], fmt.Sprintf("%s /AA /%s", where, k), false, make(map[int]bool), 0)
+		}
+	}
+
+	if cat["OpenAction"] != nil {
+		inspectAction(-1, cat["OpenAction"], "OpenAction", true, make(map[int]bool), 0)
+	}
+	if names, ok := r.resolve(cat["Names"]).(Dict); ok {
+		if names["JavaScript"] != nil {
+			add(-1, "the file must not carry scripts", "it has a JavaScript tree")
+		}
+	}
+	if cat["AA"] != nil {
+		inspectAA(-1, cat["AA"], "catalog")
+	}
+
+	for page := 0; page < len(r.pages); page++ {
+		pd := r.pages[page].dict
+		if pd["AA"] != nil {
+			inspectAA(page, pd["AA"], fmt.Sprintf("page %d", page+1))
+		}
+		if annots, ok := r.resolve(pd["Annots"]).(Array); ok {
+			for idx, aRaw := range annots {
+				ad, ok := r.resolve(aRaw).(Dict)
+				if !ok {
+					continue
+				}
+				if ad["A"] != nil {
+					inspectAction(page, ad["A"], fmt.Sprintf("annotation %d /A", idx), false, make(map[int]bool), 0)
+				}
+				if ad["AA"] != nil {
+					inspectAA(page, ad["AA"], fmt.Sprintf("annotation %d", idx))
+				}
+			}
+		}
+	}
+}
+
 func checkPageFontsExtended(r *Reader, requireToUnicode bool, add func(page int, rule, detail string)) {
 	seen := make(map[string]bool)
-	var checkRes func(page int, resObj any, formSeen map[int]bool, depth int)
-	checkRes = func(page int, resObj any, formSeen map[int]bool, depth int) {
+	var checkRes func(page int, resObj any, formSeen map[int]bool, streamSeen map[*rawStream]bool, depth int)
+	checkRes = func(page int, resObj any, formSeen map[int]bool, streamSeen map[*rawStream]bool, depth int) {
 		if depth > 16 {
 			return
 		}
@@ -307,12 +381,18 @@ func checkPageFontsExtended(r *Reader, requireToUnicode bool, add func(page int,
 		}
 		if fonts, ok := r.resolve(res["Font"]).(Dict); ok {
 			for _, name := range sortedKeys(fonts) {
-				d, ok := r.resolve(fonts[name]).(Dict)
+				entry := fonts[name]
+				d, ok := r.resolve(entry).(Dict)
 				if !ok {
 					continue
 				}
 				base := baseFontName(r, d)
-				key := fmt.Sprintf("%d\x00%s\x00%s", page, name, base)
+				var key string
+				if ref, isRef := entry.(Ref); isRef {
+					key = fmt.Sprintf("%d\x00ref:%d", page, ref.Num)
+				} else {
+					key = fmt.Sprintf("%d\x00%d\x00%s\x00%s", page, depth, name, base)
+				}
 				if seen[key] {
 					continue
 				}
@@ -337,18 +417,19 @@ func checkPageFontsExtended(r *Reader, requireToUnicode bool, add func(page int,
 					formSeen[ref.Num] = true
 				}
 				stm, ok := r.resolve(entry).(*rawStream)
-				if !ok || r.resolve(stm.dict["Subtype"]) != Name("Form") {
+				if !ok || stm == nil || streamSeen[stm] || r.resolve(stm.dict["Subtype"]) != Name("Form") {
 					continue
 				}
+				streamSeen[stm] = true
 				if stm.dict["Resources"] != nil {
-					checkRes(page, stm.dict["Resources"], formSeen, depth+1)
+					checkRes(page, stm.dict["Resources"], formSeen, streamSeen, depth+1)
 				}
 			}
 		}
 	}
 
 	for page := 0; page < len(r.pages); page++ {
-		checkRes(page, r.InheritedPageValue(page, "Resources"), make(map[int]bool), 0)
+		checkRes(page, r.InheritedPageValue(page, "Resources"), make(map[int]bool), make(map[*rawStream]bool), 0)
 	}
 }
 
@@ -769,38 +850,18 @@ func CheckPDFUA2(r *Reader) []PDFUAIssue {
 		}
 	}
 
-	// 7. Non-empty document title (XMP dc:title or Info /Title)
-	if strings.TrimSpace(x.Title) == "" && strings.TrimSpace(r.Info().Title) == "" {
-		add(-1, "Title", "document must declare a non-empty title")
+	// 7. Non-empty XMP dc:title (PDF/UA-2 / PDF 2.0 requires XMP dc:title,
+	// not legacy /Info /Title alone).
+	if strings.TrimSpace(x.Title) == "" {
+		add(-1, "Title", "PDF/UA-2 document must declare a non-empty XMP dc:title")
 	}
 
-	// 8. Every page /Tabs /S and embedded fonts.
+	// 8. Every page /Tabs /S and embedded fonts (including nested Form XObjects).
 	for page := 0; page < len(r.pages); page++ {
 		if tabs, ok := r.resolve(r.pages[page].dict["Tabs"]).(Name); !ok || tabs != "S" {
 			add(page, "Tabs", "page dictionary must set /Tabs /S")
 		}
-
-		res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
-		fonts, _ := r.resolve(res["Font"]).(Dict)
-		if len(fonts) == 0 {
-			continue
-		}
-		seen := make(map[string]bool, len(fonts))
-		for _, name := range sortedKeys(fonts) {
-			fd, ok := r.resolve(fonts[name]).(Dict)
-			if !ok {
-				continue
-			}
-			base := baseFontName(r, fd)
-			key := string(name) + "\x00" + base
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if !fontIsEmbedded(r, fd) {
-				add(page, "Font", fmt.Sprintf("font /%s (%s) is not embedded", name, base))
-			}
-		}
+		checkPageFontsEmbeddedPDFUA(r, page, add)
 	}
 
 	// 9. Every /Figure and /Formula structure element must carry non-empty /Alt.

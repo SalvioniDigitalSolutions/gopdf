@@ -153,6 +153,12 @@ func (p *Page) AddTextField(name string, x, y, w, h float64, opts FieldOptions) 
 
 // AddChoiceField adds a drop-down list of the given options.
 func (p *Page) AddChoiceField(name string, x, y, w, h float64, options []string, opts FieldOptions) error {
+	if name == "" {
+		return fmt.Errorf("gopdf: a form field needs a name")
+	}
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("gopdf: form field %q has an empty rectangle", name)
+	}
 	if len(options) == 0 {
 		return fmt.Errorf("gopdf: choice field %q needs at least one option", name)
 	}
@@ -179,7 +185,7 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 	opts FieldOptions, flags int, options []string) error {
 
 	font := opts.font()
-	if opts.Font == nil && p.doc.pdfa != "" {
+	if opts.Font == nil && (p.doc.pdfa != "" || p.doc.pdfua || p.doc.pdfua2) {
 		for _, f := range p.doc.fonts {
 			if f != nil && f.ttf != nil {
 				font = f
@@ -194,7 +200,19 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 		if size > 12 {
 			size = 12
 		}
-		for size > 4 && opts.Value != "" && font.TextWidth(opts.Value, size) > w-4 {
+		maxLineWidth := func(sz float64) float64 {
+			if !opts.Multiline || !strings.ContainsAny(opts.Value, "\r\n") {
+				return font.TextWidth(opts.Value, sz)
+			}
+			maxW := 0.0
+			for _, ln := range splitFieldLines(opts.Value) {
+				if lw := font.TextWidth(ln, sz); lw > maxW {
+					maxW = lw
+				}
+			}
+			return maxW
+		}
+		for size > 4 && opts.Value != "" && maxLineWidth(size) > w-4 {
 			size -= 0.5
 		}
 	}
@@ -205,7 +223,7 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 		maxLen: opts.MaxLen, options: options, value: opts.Value,
 		tooltip: opts.Tooltip,
 	}
-	ap := textFieldAppearance(w, h, size, fontIdx, font, opts)
+	ap := textFieldAppearance(p.doc, w, h, size, fontIdx, font, opts)
 	field.widgets = []*acroWidget{{
 		page:   p,
 		rect:   p.pdfRect(x, y, w, h),
@@ -229,12 +247,12 @@ func (p *Page) AddCheckbox(name string, x, y, size float64, opts FieldOptions) e
 	if opts.Selected {
 		value = "Yes"
 	}
-	// PDF/A forbids unembedded Standard-14 fonts such as ZapfDingbats; render
-	// a crisp self-contained vector checkmark appearance instead.
-	if p.doc.pdfa != "" {
+	// PDF/A and PDF/UA forbid unembedded Standard-14 fonts such as ZapfDingbats;
+	// render a crisp self-contained vector checkmark appearance instead.
+	if p.doc.pdfa != "" || p.doc.pdfua || p.doc.pdfua2 {
 		field := &acroField{
 			name: name, ftype: "Btn", flags: fieldFlags(opts),
-			da:      fmt.Sprintf("0 Tf %s rg", opts.Color.components()),
+			da:      fmt.Sprintf("%s rg", opts.Color.components()),
 			value:   value,
 			tooltip: opts.Tooltip,
 		}
@@ -290,7 +308,7 @@ func (p *Page) AddRadioButton(group, value string, x, y, size float64, opts Fiel
 			name: group, ftype: "Btn",
 			// Radio, and buttons in a set turn each other off.
 			flags:   fieldFlags(opts) | 1<<15 | 1<<14,
-			da:      fmt.Sprintf("0 Tf %s rg", opts.Color.components()),
+			da:      fmt.Sprintf("%s rg", opts.Color.components()),
 			value:   "Off",
 			tooltip: opts.Tooltip,
 		}
@@ -306,6 +324,9 @@ func (p *Page) AddRadioButton(group, value string, x, y, size float64, opts Fiel
 		}
 	}
 	if opts.Selected {
+		for _, w := range field.widgets {
+			w.current = "Off"
+		}
 		field.value = value
 	}
 	off, on := radioAppearances(size, opts)
@@ -338,30 +359,72 @@ func fieldFrame(b *strings.Builder, w, h float64, opts FieldOptions) {
 	}
 }
 
-func textFieldAppearance(w, h, size float64, fontIdx int, font *Font, opts FieldOptions) []byte {
+func splitFieldLines(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.Split(s, "\n")
+}
+
+func encodeFieldText(doc *Document, fontIdx int, font *Font, s string) string {
+	if font.ttf == nil {
+		return "(" + string(escapeString(winAnsiEncode(s))) + ") Tj"
+	}
+	usage := doc.glyphUsage(fontIdx)
+	var b strings.Builder
+	b.Grow(len(s)*4 + 6)
+	b.WriteByte('<')
+	for _, r := range s {
+		gid := font.ttf.cmap[r]
+		fmt.Fprintf(&b, "%04X", gid)
+		if _, ok := usage[gid]; !ok {
+			usage[gid] = r
+		}
+	}
+	b.WriteString("> Tj")
+	return b.String()
+}
+
+func textFieldAppearance(doc *Document, w, h, size float64, fontIdx int, font *Font, opts FieldOptions) []byte {
 	var b strings.Builder
 	b.WriteString("/Tx BMC\nq\n")
 	fieldFrame(&b, w, h, opts)
 	if opts.Value != "" {
 		// Clip so an over-long value cannot spill outside the field.
 		fmt.Fprintf(&b, "1 1 %s %s re W n\n", fl(w-2), fl(h-2))
-		x := 2.0
-		switch opts.Align {
-		case AlignCenter:
-			x = (w - font.TextWidth(opts.Value, size)) / 2
-		case AlignRight:
-			x = w - 2 - font.TextWidth(opts.Value, size)
+		alignX := func(line string) float64 {
+			x := 2.0
+			switch opts.Align {
+			case AlignCenter:
+				x = (w - font.TextWidth(line, size)) / 2
+			case AlignRight:
+				x = w - 2 - font.TextWidth(line, size)
+			}
+			if x < 2 {
+				x = 2
+			}
+			return x
 		}
-		if x < 2 {
-			x = 2
-		}
-		y := (h - size*0.72) / 2
+		lines := []string{opts.Value}
+		y0 := (h - size*0.72) / 2
 		if opts.Multiline {
-			y = h - size
+			lines = splitFieldLines(opts.Value)
+			y0 = h - size
 		}
-		fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n(%s) Tj\nET\n",
-			fontIdx+1, fl(size), opts.Color.components(), fl(x), fl(y),
-			escapeString(winAnsiEncode(opts.Value)))
+		leading := size * 1.2
+		fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n",
+			fontIdx+1, fl(size), opts.Color.components())
+		prevX, prevY := 0.0, 0.0
+		for i, line := range lines {
+			if opts.Multiline && line == "" {
+				continue
+			}
+			lx := alignX(line)
+			ly := y0 - float64(i)*leading
+			fmt.Fprintf(&b, "%s %s Td\n%s\n",
+				fl(lx-prevX), fl(ly-prevY), encodeFieldText(doc, fontIdx, font, line))
+			prevX, prevY = lx, ly
+		}
+		b.WriteString("ET\n")
 	}
 	b.WriteString("Q\nEMC")
 	return []byte(b.String())

@@ -363,9 +363,11 @@ func buildVerticalCJKColumns(words []analyzedWord, scaleX, scaleY float64) []con
 			wPt := x1Pt - x0Pt
 			hPt := y1Pt - y0Pt
 
-			nRunes := len([]rune(it.txt))
+			runes := []rune(it.txt)
+			nRunes := len(runes)
 			emPt := 0.5 * (wPt + hPt)
-			if nRunes >= 2 && hPt > wPt*1.3 {
+			isTallMulti := nRunes >= 2 && hPt > wPt*1.3
+			if isTallMulti {
 				emPt = math.Min(wPt, hPt/float64(nRunes))
 			} else if it.aw.raw.PointSize > 0 {
 				emPt = it.aw.raw.PointSize
@@ -376,9 +378,55 @@ func buildVerticalCJKColumns(words []analyzedWord, scaleX, scaleY float64) []con
 			} else if fontSizePt > 144 {
 				fontSizePt = 144
 			}
-			fontSizes = append(fontSizes, fontSizePt)
 
 			fg := it.aw.fg
+			if isTallMulti {
+				stepY := hPt / float64(nRunes)
+				for ri, r := range runes {
+					ry0 := y0Pt + float64(ri)*stepY
+					ry1 := y0Pt + float64(ri+1)*stepY
+					ch := string(r)
+					awCopy := it.aw
+					awCopy.text = ch
+					awCopy.raw.Text = ch
+					subY0 := it.y0 + int(math.Floor(float64(ri)*float64(it.bh)/float64(nRunes)))
+					subY1 := it.y0 + int(math.Ceil(float64(ri+1)*float64(it.bh)/float64(nRunes))) - 1
+					if subY1 < subY0 {
+						subY1 = subY0
+					}
+					if subY1 > it.y1 {
+						subY1 = it.y1
+					}
+					awCopy.inkY0 = subY0
+					awCopy.inkY1 = subY1
+					awCopy.raw.Y = subY0
+					awCopy.raw.H = subY1 - subY0 + 1
+					cl := convLine{
+						words: []analyzedWord{awCopy},
+						spans: []convSpan{{
+							text:  ch,
+							style: it.aw.style,
+							color: fg,
+							x0Pt:  x0Pt,
+							x1Pt:  x1Pt,
+						}},
+						x0Pt:       x0Pt,
+						x1Pt:       x1Pt,
+						y0Pt:       ry0,
+						y1Pt:       ry1,
+						baselinePt: ry1 - 0.12*stepY,
+						fontSizePt: fontSizePt,
+						dominant:   it.aw.style,
+						blockID:    colIdx + 1,
+						parID:      colIdx + 1,
+					}
+					fontSizes = append(fontSizes, fontSizePt)
+					lines = append(lines, cl)
+				}
+				continue
+			}
+
+			fontSizes = append(fontSizes, fontSizePt)
 			awCopy := it.aw
 			awCopy.text = it.txt
 			cl := convLine{

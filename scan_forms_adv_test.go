@@ -278,13 +278,16 @@ func TestAdvancedFormEmitMultilineAndChoiceAcroForm(t *testing.T) {
 	p0.Text(60, 72, "Interactive Form Page 1")
 
 	taField := detectedFormField{name: "comments", kind: "textarea", x: 60, y: 120, w: 360, h: 80}
-	storeAdvancedFormFieldMeta(taField, advFormFieldMeta{formatHint: ""})
 
-	chField := detectedFormField{name: "priority", kind: "choice", x: 60, y: 230, w: 180, h: 24}
-	storeAdvancedFormFieldMeta(chField, advFormFieldMeta{
-		options:    []string{"Low", "Medium", "High"},
-		formatHint: "",
-	})
+	chField := detectedFormField{
+		name:    "priority",
+		kind:    "choice",
+		x:       60,
+		y:       230,
+		w:       180,
+		h:       24,
+		options: []string{"Low", "Medium", "High"},
+	}
 
 	// Non-advanced text field should be skipped by emitMultilineAndChoiceFields,
 	// while textarea and choice are emitted.

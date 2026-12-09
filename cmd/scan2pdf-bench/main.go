@@ -83,7 +83,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 
 	inPath := fs.String("in", "", "optional path to a user PDF file to benchmark (default: built-in 5-case synthetic suite)")
 	truthPath := fs.String("truth", "", "optional ground-truth .txt file for -in mode (enables CER/WER scoring)")
-	ocrFlag := fs.String("ocr", "tesseract", "local OCR backend: tesseract | vision | auto")
+	ocrFlag := fs.String("ocr", "tesseract", "local OCR backend: tesseract | vision | winocr | consensus | auto")
 	modeFlag := fs.String("mode", "editable", "conversion mode: editable | searchable | rebuild")
 	dpi := fs.Float64("dpi", 200, "render/conversion DPI")
 	backdropDPI := fs.Float64("backdrop-dpi", 0, "optional backdrop downsampling DPI (0 = native)")
@@ -134,6 +134,9 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		fmt.Fprintf(stderr, "error: initializing OCR backend %q: %v\n", *ocrFlag, err)
 		return 2
 	}
+	if closer, ok := ocrEngine.(io.Closer); ok {
+		defer closer.Close()
+	}
 
 	pdftoppmBin, _ := exec.LookPath("pdftoppm")
 
@@ -172,7 +175,7 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 			cases = append(cases, sp)
 		}
 	} else {
-		cases, err = buildSyntheticBenchCases(*dpi, pdftoppmBin)
+		cases, err = buildSyntheticBenchCases(ctx, *dpi, pdftoppmBin)
 		if err != nil {
 			fmt.Fprintf(stderr, "error: building synthetic benchmark suite: %v\n", err)
 			return 1
@@ -301,15 +304,58 @@ func buildBenchOCR(backend string, dpi int) (gopdf.OCREngine, string, error) {
 			return nil, "", err
 		}
 		return eng, "vision", nil
+	case "winocr":
+		eng, err := newWin()
+		if err != nil {
+			return nil, "", err
+		}
+		return eng, "winocr", nil
+	case "consensus":
+		tEng, tErr := newTess()
+		var (
+			sec     gopdf.OCREngine
+			secName string
+			secErr  error
+		)
+		switch {
+		case vision.Available():
+			sec, secErr = newVis()
+			secName = "vision"
+		case winocr.Available():
+			sec, secErr = newWin()
+			secName = "winocr"
+		default:
+			secErr = errors.New("no secondary native OCR available on this platform")
+		}
+		if tErr == nil && secErr == nil && sec != nil {
+			cEng, cErr := consensus.New(consensus.Options{
+				Primary:            tEng,
+				Secondary:          sec,
+				Parallel:           true,
+				PreferPrimaryOnTie: true,
+			})
+			if cErr != nil {
+				return nil, "", cErr
+			}
+			return cEng, "consensus(tesseract+" + secName + ")", nil
+		}
+		if tErr == nil {
+			return tEng, "consensus(tesseract)", nil
+		}
+		if secErr == nil && sec != nil {
+			return sec, "consensus(" + secName + ")", nil
+		}
+		return nil, "", fmt.Errorf("consensus OCR requires at least one local OCR engine: tesseract=%v; secondary=%v", tErr, secErr)
 	case "auto":
 		tEng, tErr := newTess()
 		if vision.Available() {
 			if vEng, vErr := newVis(); vErr == nil {
 				if tErr == nil {
 					cEng, cErr := consensus.New(consensus.Options{
-						Primary:   tEng,
-						Secondary: vEng,
-						Parallel:  true,
+						Primary:            tEng,
+						Secondary:          vEng,
+						Parallel:           true,
+						PreferPrimaryOnTie: true,
 					})
 					if cErr == nil {
 						return cEng, "auto(tesseract+vision)", nil
@@ -322,9 +368,10 @@ func buildBenchOCR(backend string, dpi int) (gopdf.OCREngine, string, error) {
 			if wEng, wErr := newWin(); wErr == nil {
 				if tErr == nil {
 					cEng, cErr := consensus.New(consensus.Options{
-						Primary:   tEng,
-						Secondary: wEng,
-						Parallel:  true,
+						Primary:            tEng,
+						Secondary:          wEng,
+						Parallel:           true,
+						PreferPrimaryOnTie: true,
 					})
 					if cErr == nil {
 						return cEng, "auto(tesseract+winocr)", nil
@@ -338,7 +385,7 @@ func buildBenchOCR(backend string, dpi int) (gopdf.OCREngine, string, error) {
 		}
 		return nil, "", tErr
 	default:
-		return nil, "", fmt.Errorf("unknown -ocr backend %q (want tesseract, vision, or auto)", backend)
+		return nil, "", fmt.Errorf("unknown -ocr backend %q (want tesseract, vision, winocr, consensus, or auto)", backend)
 	}
 }
 
@@ -496,7 +543,7 @@ func runSingleBenchCase(ctx context.Context, spec benchCaseSpec, cfg benchRunCon
 			res.Pages = rep.TotalPages
 			res.Verified = rep.Verified
 			res.PDFAVerified = rep.PDFAVerified
-			res.PDFUAVerified = rep.PDFUAVerified
+			res.PDFUAVerified = rep.PDFUAVerified || rep.PDFUA2Verified
 		}
 		return res
 	}
@@ -516,8 +563,10 @@ func runSingleBenchCase(ctx context.Context, spec benchCaseSpec, cfg benchRunCon
 			defer os.RemoveAll(tmpDir)
 			tmpPDF := filepath.Join(tmpDir, "out.pdf")
 			if werr := os.WriteFile(tmpPDF, outBytes, 0o644); werr == nil {
-				qpdfOK, _, detail := verifyExternalConformance(tmpPDF)
-				if !qpdfOK && strings.Contains(detail, "qpdf: FAIL") {
+				qpdfOK, verapdfOK, detail := verifyExternalConformance(ctx, tmpPDF)
+				if (!qpdfOK && strings.Contains(detail, "qpdf: FAIL")) ||
+					(!verapdfOK && strings.Contains(detail, "verapdf: FAIL")) ||
+					ctx.Err() != nil {
 					res.Error = detail
 				}
 			}
@@ -683,11 +732,86 @@ func computeVisualRoundTrip(ctx context.Context, pdftoppmBin string, inPDF, outP
 	return psnrSum / float64(n), ssimSum / float64(n), nil
 }
 
+const (
+	benchSubprocessTimeout = 2 * time.Minute
+	benchWaitDelay         = 5 * time.Second
+	benchMaxCmdOutputBytes = 2 << 20 // 2 MiB safety cap on helper stdout/stderr
+)
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func renderPDFToPNGs(ctx context.Context, pdftoppmBin, pdfPath, prefix string, dpi float64) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	absPDF, err := filepath.Abs(pdfPath)
+	if err != nil {
+		return nil, err
+	}
+	absPrefix, err := filepath.Abs(prefix)
+	if err != nil {
+		return nil, err
+	}
+	runCtx, cancel := context.WithTimeout(ctx, benchSubprocessTimeout)
+	defer cancel()
+
 	dpiArg := strconv.Itoa(int(math.Round(dpi)))
-	cmd := exec.CommandContext(ctx, pdftoppmBin, "-png", "-r", dpiArg, pdfPath, prefix)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("pdftoppm: %w (%s)", err, strings.TrimSpace(string(out)))
+	cmd := exec.CommandContext(runCtx, pdftoppmBin, "-png", "-r", dpiArg, "--", absPDF, absPrefix)
+	cmd.WaitDelay = benchWaitDelay
+	outBuf := newLimitedBuffer(benchMaxCmdOutputBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if runCtx.Err() != nil {
+			return nil, fmt.Errorf("pdftoppm timed out after %s: %w", benchSubprocessTimeout, runCtx.Err())
+		}
+		return nil, fmt.Errorf("pdftoppm: %w (%s)", err, strings.TrimSpace(outBuf.String()))
 	}
 	matches, err := filepath.Glob(prefix + "*.png")
 	if err != nil {
@@ -732,6 +856,9 @@ func formatBenchTable(summary BenchSummary, cfg benchRunConfig) string {
 	}
 	if cfg.PDFUA {
 		extra += " | pdfua=1"
+	}
+	if cfg.PDFUA2 {
+		extra += " | pdfua=2"
 	}
 	if cfg.BackdropDPI > 0 {
 		extra += fmt.Sprintf(" | backdrop-dpi=%.0f", cfg.BackdropDPI)
@@ -927,6 +1054,13 @@ func formatCaseStatus(c BenchCaseResult, cfg benchRunConfig) string {
 			return "PDFUA-FAIL"
 		}
 	}
+	if cfg.PDFUA2 {
+		if c.PDFUAVerified {
+			tags = append(tags, "UA2")
+		} else {
+			return "PDFUA2-FAIL"
+		}
+	}
 	if len(tags) > 0 {
 		return "OK (" + strings.Join(tags, ",") + ")"
 	}
@@ -950,7 +1084,13 @@ type syntheticCaseDef struct {
 // and Dark-Mode Slide. When pdftoppmBin is non-empty, each vector source PDF is
 // rasterized locally via pdftoppm at dpi; otherwise each case is drawn directly
 // into a pure-Go bitmap using the embedded pixel renderer.
-func buildSyntheticBenchCases(dpi float64, pdftoppmBin string) ([]benchCaseSpec, error) {
+func buildSyntheticBenchCases(ctx context.Context, dpi float64, pdftoppmBin string) ([]benchCaseSpec, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	defs := syntheticCaseDefinitions()
 	var tmpDir string
 	if pdftoppmBin != "" {
@@ -964,6 +1104,9 @@ func buildSyntheticBenchCases(dpi float64, pdftoppmBin string) ([]benchCaseSpec,
 
 	out := make([]benchCaseSpec, 0, len(defs))
 	for i, def := range defs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var img *image.NRGBA
 		if pdftoppmBin != "" {
 			vecDoc := def.buildVector()
@@ -972,10 +1115,31 @@ func buildSyntheticBenchCases(dpi float64, pdftoppmBin string) ([]benchCaseSpec,
 				return nil, fmt.Errorf("%s: save vector PDF: %w", def.name, err)
 			}
 			pngPrefix := filepath.Join(tmpDir, fmt.Sprintf("ras_%d", i))
+			absVec, err := filepath.Abs(vecPath)
+			if err != nil {
+				return nil, fmt.Errorf("%s: abs vector PDF: %w", def.name, err)
+			}
+			absPrefix, err := filepath.Abs(pngPrefix)
+			if err != nil {
+				return nil, fmt.Errorf("%s: abs raster prefix: %w", def.name, err)
+			}
+			runCtx, cancel := context.WithTimeout(ctx, benchSubprocessTimeout)
 			dpiArg := strconv.Itoa(int(math.Round(dpi)))
-			cmd := exec.Command(pdftoppmBin, "-png", "-r", dpiArg, "-singlefile", vecPath, pngPrefix)
-			if cmdOut, err := cmd.CombinedOutput(); err != nil {
-				return nil, fmt.Errorf("%s: pdftoppm: %w (%s)", def.name, err, strings.TrimSpace(string(cmdOut)))
+			cmd := exec.CommandContext(runCtx, pdftoppmBin, "-png", "-r", dpiArg, "-singlefile", "--", absVec, absPrefix)
+			cmd.WaitDelay = benchWaitDelay
+			outBuf := newLimitedBuffer(benchMaxCmdOutputBytes)
+			cmd.Stdout = outBuf
+			cmd.Stderr = outBuf
+			runErr := cmd.Run()
+			cancel()
+			if runErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if runCtx.Err() != nil {
+					return nil, fmt.Errorf("%s: pdftoppm timed out after %s: %w", def.name, benchSubprocessTimeout, runCtx.Err())
+				}
+				return nil, fmt.Errorf("%s: pdftoppm: %w (%s)", def.name, runErr, strings.TrimSpace(outBuf.String()))
 			}
 			decoded, err := decodePNGFile(pngPrefix + ".png")
 			if err != nil {

@@ -537,7 +537,7 @@ func (k *keeper) cmapStream(v any, toUnicode bool) any {
 	out := compressedStream(rebuilt)
 	if !toUnicode {
 		out.dict["Type"] = Name("CMap")
-		out.dict["CMapName"] = Name("Celatum-Encoding")
+		out.dict["CMapName"] = Name("gopdf-Encoding")
 		out.dict["CIDSystemInfo"] = Dict{"Registry": registry, "Ordering": ordering, "Supplement": supplement}
 		if wm := k.number(stm.dict["WMode"]); wm != nil {
 			out.dict["WMode"] = wm

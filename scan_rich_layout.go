@@ -372,7 +372,7 @@ func computeTableRowBounds(nRows int, tableX0, tableY0, tableX1, tableY1 float64
 			}
 			return bounds
 		}
-		if len(hYs) == nRows-1 && tableY1 > tableY0 && tableY0 < hYs[0]-2 && tableY1 > hYs[len(hYs)-1]+2 {
+		if len(hYs) > 0 && len(hYs) == nRows-1 && tableY1 > tableY0 && tableY0 < hYs[0]-2 && tableY1 > hYs[len(hYs)-1]+2 {
 			allYs := make([]float64, 0, nRows+1)
 			allYs = append(allYs, tableY0)
 			allYs = append(allYs, hYs...)
@@ -383,7 +383,7 @@ func computeTableRowBounds(nRows int, tableX0, tableY0, tableX1, tableY1 float64
 			}
 			return bounds
 		}
-		if len(hYs) == nRows && tableY1 > tableY0 {
+		if len(hYs) > 0 && len(hYs) == nRows && tableY1 > tableY0 {
 			if tableY1 > hYs[len(hYs)-1]+4 && math.Abs(hYs[0]-tableY0) <= 6 {
 				allYs := append(hYs, tableY1)
 				bounds := make([][2]float64, nRows)

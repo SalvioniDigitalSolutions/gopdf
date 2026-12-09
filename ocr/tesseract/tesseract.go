@@ -19,9 +19,9 @@
 package tesseract
 
 import (
+	"bufio"
 	"bytes"
 	"context"
-	"encoding/csv"
 	"fmt"
 	"image"
 	"image/png"
@@ -35,6 +35,12 @@ import (
 	"time"
 
 	"github.com/SalvioniDigitalSolutions/gopdf"
+)
+
+const (
+	maxStdoutBytes = 64 << 20 // 64 MiB safety cap on tesseract stdout
+	maxStderrBytes = 2 << 20  // 2 MiB safety cap on tesseract stderr
+	maxTSVLineSize = 16 << 20 // 16 MiB max TSV line length
 )
 
 // Options configures the engine.
@@ -67,9 +73,9 @@ type Options struct {
 type Engine struct {
 	opts Options
 
-	langsOnce         sync.Once
-	installedLangs    []string
-	installedLangsErr error
+	langsMu          sync.Mutex
+	installedLangs   []string
+	installedLangsOK bool
 }
 
 var (
@@ -95,6 +101,9 @@ func New(opts Options) (*Engine, error) {
 	if len(opts.Languages) == 0 {
 		opts.Languages = []string{"eng"}
 	} else {
+		if err := validateLanguages(opts.Languages); err != nil {
+			return nil, err
+		}
 		langs := make([]string, len(opts.Languages))
 		copy(langs, opts.Languages)
 		opts.Languages = langs
@@ -123,31 +132,155 @@ func Available() bool {
 }
 
 // InstalledLanguages returns the traineddata language codes installed for this
-// tesseract binary (via `<Binary> --list-langs`). The list is queried once per
-// Engine instance and cached safely for concurrent callers.
+// tesseract binary (via `<Binary> --list-langs`). Successful results are cached
+// per Engine instance; transient errors are not cached so subsequent calls may
+// retry.
 func (e *Engine) InstalledLanguages() ([]string, error) {
-	e.langsOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), e.opts.Timeout)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, e.opts.Binary, "--list-langs")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			if ctx.Err() != nil {
-				e.installedLangsErr = fmt.Errorf("tesseract: --list-langs timed out after %s", e.opts.Timeout)
-				return
-			}
-			e.installedLangsErr = fmt.Errorf("tesseract: --list-langs: %w: %s", err,
-				strings.TrimSpace(string(out)))
-			return
+	return e.installedLanguagesContext(context.Background())
+}
+
+func (e *Engine) installedLanguagesContext(ctx context.Context) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.langsMu.Lock()
+	if e.installedLangsOK {
+		cp := make([]string, len(e.installedLangs))
+		copy(cp, e.installedLangs)
+		e.langsMu.Unlock()
+		return cp, nil
+	}
+	e.langsMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	runCtx, cancel := e.withTimeout(ctx)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, e.opts.Binary, "--list-langs")
+	cmd.WaitDelay = 250 * time.Millisecond
+	outBuf := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		e.installedLangs = parseListLangs(string(out))
-	})
-	if e.installedLangsErr != nil {
-		return nil, e.installedLangsErr
+		if runCtx.Err() != nil {
+			return nil, fmt.Errorf("tesseract: --list-langs timed out after %s: %w", e.opts.Timeout, runCtx.Err())
+		}
+		return nil, fmt.Errorf("tesseract: --list-langs: %w: %s", err,
+			strings.TrimSpace(outBuf.String()))
+	}
+	langs := parseListLangs(outBuf.String())
+
+	e.langsMu.Lock()
+	if !e.installedLangsOK {
+		e.installedLangs = langs
+		e.installedLangsOK = true
 	}
 	cp := make([]string, len(e.installedLangs))
 	copy(cp, e.installedLangs)
+	e.langsMu.Unlock()
 	return cp, nil
+}
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Bytes()
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *limitedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *limitedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
+}
+
+func validateLanguageToken(tok string) error {
+	if tok == "" {
+		return fmt.Errorf("tesseract: invalid empty language code")
+	}
+	if tok[0] == '-' {
+		return fmt.Errorf("tesseract: invalid language code %q: must not start with '-'", tok)
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isAlpha := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '_' && c != '-' {
+			return fmt.Errorf("tesseract: invalid language code %q: only ASCII letters, digits, '_' and '-' are allowed", tok)
+		}
+	}
+	return nil
+}
+
+func validateLanguages(langs []string) error {
+	for _, tok := range langs {
+		if err := validateLanguageToken(tok); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func safeInputPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	if strings.HasPrefix(p, "-") {
+		return "." + string(filepath.Separator) + p
+	}
+	return p
 }
 
 func parseListLangs(s string) []string {
@@ -196,7 +329,7 @@ func writeTempPNG(img image.Image) (string, func(), error) {
 		cleanup()
 		return "", nil, err
 	}
-	return in, cleanup, nil
+	return safeInputPath(in), cleanup, nil
 }
 
 func (e *Engine) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -291,6 +424,9 @@ func (e *Engine) RecognizeWithLanguagesContext(ctx context.Context, img image.Im
 	if len(langs) == 0 {
 		return e.recognizeFile(ctx, in, e.opts.Languages, e.isAutoLanguage())
 	}
+	if err := validateLanguages(langs); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
 	return e.recognizeFile(ctx, in, langs, hasAutoLanguage(langs))
 }
 
@@ -298,6 +434,12 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 	if err := ctx.Err(); err != nil {
 		return gopdf.OCRPageLayout{}, err
 	}
+	if len(langs) > 0 {
+		if err := validateLanguages(langs); err != nil {
+			return gopdf.OCRPageLayout{}, err
+		}
+	}
+	in = safeInputPath(in)
 	var (
 		osdInfo  gopdf.OCRScriptInfo
 		osdRan   bool
@@ -314,7 +456,10 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 		if err := ctx.Err(); err != nil {
 			return gopdf.OCRPageLayout{}, err
 		}
-		installed, _ := e.InstalledLanguages()
+		installed, err := e.installedLanguagesContext(ctx)
+		if err != nil && ctx.Err() != nil {
+			return gopdf.OCRPageLayout{}, ctx.Err()
+		}
 		effLangs = selectAutoLanguages(info, installed, langs)
 	} else {
 		for _, l := range langs {
@@ -326,6 +471,9 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 		if len(effLangs) == 0 {
 			effLangs = []string{"eng"}
 		}
+	}
+	if err := validateLanguages(effLangs); err != nil {
+		return gopdf.OCRPageLayout{}, err
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -345,9 +493,10 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 	args = append(args, "tsv")
 	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	out := newLimitedBuffer(maxStdoutBytes)
+	errBuf := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = out
+	cmd.Stderr = errBuf
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return gopdf.OCRPageLayout{}, ctx.Err()
@@ -358,7 +507,10 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 		return gopdf.OCRPageLayout{}, fmt.Errorf("tesseract: %w: %s", err,
 			strings.TrimSpace(errBuf.String()))
 	}
-	words, err := parseTSVLayout(&out)
+	if out.Truncated() {
+		return gopdf.OCRPageLayout{}, fmt.Errorf("tesseract: stdout exceeded %d bytes", maxStdoutBytes)
+	}
+	words, err := parseTSVLayout(bytes.NewReader(out.Bytes()))
 	if err != nil {
 		return gopdf.OCRPageLayout{}, err
 	}
@@ -444,15 +596,16 @@ func (e *Engine) detectScriptFile(ctx context.Context, in string) (gopdf.OCRScri
 	runCtx, cancel := e.withTimeout(ctx)
 	defer cancel()
 
-	args := []string{in, "-", "--psm", "0"}
+	args := []string{safeInputPath(in), "-", "--psm", "0"}
 	if e.opts.DPI > 0 {
 		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
 	}
 	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	out := newLimitedBuffer(maxStdoutBytes)
+	errBuf := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = out
+	cmd.Stderr = errBuf
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return gopdf.OCRScriptInfo{}, ctx.Err()
@@ -463,6 +616,9 @@ func (e *Engine) detectScriptFile(ctx context.Context, in string) (gopdf.OCRScri
 		// OSD returns non-zero on blank or very sparse pages ("Too few characters");
 		// treat that gracefully as upright/unknown rather than failing conversion.
 		return gopdf.OCRScriptInfo{}, nil
+	}
+	if out.Truncated() {
+		return gopdf.OCRScriptInfo{}, fmt.Errorf("tesseract: OSD stdout exceeded %d bytes", maxStdoutBytes)
 	}
 	raw := out.String()
 	if !strings.Contains(raw, "Rotate:") && !strings.Contains(raw, "Script:") && errBuf.Len() > 0 {
@@ -499,15 +655,16 @@ func (e *Engine) DetectOrientationScript(ctx context.Context, img image.Image) (
 	runCtx, cancel := e.withTimeout(ctx)
 	defer cancel()
 
-	args := []string{in, "-", "--psm", "0"}
+	args := []string{safeInputPath(in), "-", "--psm", "0"}
 	if e.opts.DPI > 0 {
 		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
 	}
 	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	out := newLimitedBuffer(maxStdoutBytes)
+	errBuf := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = out
+	cmd.Stderr = errBuf
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return 0, "", 0, ctx.Err()
@@ -530,6 +687,9 @@ func (e *Engine) DetectOrientationScript(ctx context.Context, img image.Image) (
 			return 0, "", 0, nil
 		}
 		return 0, "", 0, fmt.Errorf("tesseract: OSD failed: %w: %s", err, errMsg)
+	}
+	if out.Truncated() {
+		return 0, "", 0, fmt.Errorf("tesseract: OSD stdout exceeded %d bytes", maxStdoutBytes)
 	}
 	raw := out.String()
 	if !strings.Contains(raw, "Rotate:") && !strings.Contains(raw, "Script:") && errBuf.Len() > 0 {
@@ -573,6 +733,11 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 	}
 	defer cleanup()
 
+	if len(e.opts.Languages) > 0 {
+		if err := validateLanguages(e.opts.Languages); err != nil {
+			return nil, err
+		}
+	}
 	var effLangs []string
 	for _, l := range e.opts.Languages {
 		l = strings.TrimSpace(l)
@@ -583,11 +748,14 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 	if len(effLangs) == 0 {
 		effLangs = []string{"eng"}
 	}
+	if err := validateLanguages(effLangs); err != nil {
+		return nil, err
+	}
 
 	runCtx, cancel := e.withTimeout(ctx)
 	defer cancel()
 
-	args := []string{in, "-",
+	args := []string{safeInputPath(in), "-",
 		"-l", strings.Join(effLangs, "+"),
 		"--psm", strconv.Itoa(psm),
 	}
@@ -597,9 +765,10 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 	args = append(args, "tsv")
 	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+	out := newLimitedBuffer(maxStdoutBytes)
+	errBuf := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = out
+	cmd.Stderr = errBuf
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -610,7 +779,10 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 		return nil, fmt.Errorf("tesseract: crop OCR: %w: %s", err,
 			strings.TrimSpace(errBuf.String()))
 	}
-	return parseTSV(&out)
+	if out.Truncated() {
+		return nil, fmt.Errorf("tesseract: crop OCR stdout exceeded %d bytes", maxStdoutBytes)
+	}
+	return parseTSV(bytes.NewReader(out.Bytes()))
 }
 
 // parseOSDFull parses Rotate, Orientation confidence, Script, and Script
@@ -712,7 +884,7 @@ func isUsableTextModel(code string) bool {
 	if strings.HasPrefix(code, "script/") {
 		return false
 	}
-	return true
+	return validateLanguageToken(code) == nil
 }
 
 // selectAutoLanguages maps a detected OCRScriptInfo to installed local
@@ -826,28 +998,21 @@ func parseTSV(r io.Reader) ([]gopdf.OCRWord, error) {
 // Columns: level, page_num, block_num, par_num, line_num, word_num,
 // left, top, width, height, conf, text.
 func parseTSVLayout(r io.Reader) ([]gopdf.OCRLayoutWord, error) {
-	cr := csv.NewReader(r)
-	cr.Comma = '\t'
-	cr.LazyQuotes = true
-	cr.FieldsPerRecord = -1
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), maxTSVLineSize)
 
 	var out []gopdf.OCRLayoutWord
 	first := true
-	for {
-		rec, err := cr.Read()
-		if err == io.EOF {
-			return out, nil
-		}
-		if err != nil {
-			return out, nil // a malformed tail costs the rest, not the lot
-		}
+	for sc.Scan() {
+		line := strings.TrimRight(sc.Text(), "\r\n")
+		rec := strings.SplitN(line, "\t", 12)
 		if first {
 			first = false
 			if len(rec) > 0 && rec[0] == "level" {
 				continue // the header
 			}
 		}
-		if len(rec) < 12 {
+		if len(rec) < 12 || rec[0] != "5" {
 			continue
 		}
 		text := strings.TrimSpace(rec[11])
@@ -880,4 +1045,5 @@ func parseTSVLayout(r io.Reader) ([]gopdf.OCRLayoutWord, error) {
 			WordNum:   wordNum,
 		})
 	}
+	return out, nil
 }

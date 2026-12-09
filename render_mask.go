@@ -1,5 +1,7 @@
 package gopdf
 
+import "math"
+
 // Soft masks and tiling patterns.
 //
 // Both are ways of saying "paint this, but not evenly", and ignoring
@@ -81,9 +83,18 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 		}
 	}
 	sub := &renderer{
-		r: rn.r, w: rn.w, h: rn.h, opts: rn.opts,
-		dst:       canvas,
-		maskDepth: rn.maskDepth + 1,
+		r:               rn.r,
+		w:               rn.w,
+		h:               rn.h,
+		opts:            rn.opts,
+		dst:             canvas,
+		baseCTM:         rn.baseCTM,
+		maskDepth:       rn.maskDepth + 1,
+		hidden:          rn.hidden,
+		text:            textRenderer{fonts: rn.text.fonts, info: rn.text.info},
+		activeForms:     rn.activeForms,
+		activePatterns:  rn.activePatterns,
+		formInvocations: rn.formInvocations,
 	}
 	inner := gs.ctm
 	if m := floatArray(rn.r, group.dict["Matrix"]); len(m) == 6 {
@@ -91,6 +102,10 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 	}
 	st := newRenderState()
 	st.ctm = inner
+	if bb := floatArray(rn.r, group.dict["BBox"]); len(bb) == 4 {
+		st.baseClip = sub.intersectClip(nil, boxPath(bb, inner), false)
+		st.clip = st.baseClip
+	}
 	sub.run(content, group.dict["Resources"], inner, st, rn.maskDepth+1)
 
 	out := &clipMask{w: rn.w, h: rn.h, a: make([]float32, rn.w*rn.h)}
@@ -137,7 +152,10 @@ func combineMasks(clip, mask *clipMask) *clipMask {
 // The alternative is to paint the area in whatever colour was set last,
 // which for a light hatch over white can be solid black.
 func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
-	evenOdd bool, res Dict, name Name) bool {
+	evenOdd bool, res Dict, name Name, depth int) bool {
+	if depth >= maxRenderDepth {
+		return false
+	}
 	patterns, ok := rn.r.resolve(res["Pattern"]).(Dict)
 	if !ok {
 		return false
@@ -154,6 +172,15 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if kind, _ := toInt(rn.r.resolve(stm.dict["PatternType"])); kind != 1 {
 		return false
 	}
+	if rn.activePatterns == nil {
+		rn.activePatterns = make(map[*rawStream]bool)
+	}
+	if rn.activePatterns[stm] {
+		return false
+	}
+	rn.activePatterns[stm] = true
+	defer delete(rn.activePatterns, stm)
+
 	content, err := rn.r.decodeStream(stm.dict, stm.data)
 	if err != nil {
 		return false
@@ -170,7 +197,10 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if ystep == 0 {
 		ystep = bbox[3] - bbox[1]
 	}
-	if xstep == 0 || ystep == 0 {
+	xstep = math.Abs(xstep)
+	ystep = math.Abs(ystep)
+	if math.IsNaN(xstep) || math.IsInf(xstep, 0) || xstep <= 0 ||
+		math.IsNaN(ystep) || math.IsInf(ystep, 0) || ystep <= 0 {
 		return false
 	}
 
@@ -190,9 +220,11 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if !ok {
 		return false
 	}
-	lo, hi := patternRange(inv, minX, minY, maxX, maxY, xstep, ystep)
 	const maxCells = 4096
-	if (hi[0]-lo[0]+1)*(hi[1]-lo[1]+1) > maxCells {
+	lo, hi := patternRange(inv, minX, minY, maxX, maxY, xstep, ystep)
+	nx := hi[0] - lo[0] + 1
+	ny := hi[1] - lo[1] + 1
+	if nx <= 0 || ny <= 0 || nx > maxCells || ny > maxCells || nx > maxCells/ny {
 		return false // too fine to tile pixel by pixel; the caller falls back
 	}
 
@@ -211,7 +243,7 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
 			st := sub
 			st.ctm = cell
-			rn.run(content, stm.dict["Resources"], cell, st, rn.maskDepth+1)
+			rn.run(content, stm.dict["Resources"], cell, st, depth+1)
 		}
 	}
 	return true
@@ -254,12 +286,22 @@ func (rn *renderer) pathMask(path *rasterPath, evenOdd bool) *clipMask {
 }
 
 // patternRange returns which cells of a pattern can reach a box on the
-// page, in the pattern's own space.
+// page, in the pattern's own space. Returns an empty range (hi < lo) when
+// coordinates are non-finite or overflow safe integer bounds.
 func patternRange(inv matrix, minX, minY, maxX, maxY, xstep, ystep float64) (lo, hi [2]int) {
+	if math.IsNaN(xstep) || math.IsInf(xstep, 0) || xstep == 0 ||
+		math.IsNaN(ystep) || math.IsInf(ystep, 0) || ystep == 0 {
+		return [2]int{1, 1}, [2]int{0, 0}
+	}
+	xstep = math.Abs(xstep)
+	ystep = math.Abs(ystep)
 	first := true
 	var x0, y0, x1, y1 float64
 	for _, c := range [][2]float64{{minX, minY}, {maxX, minY}, {minX, maxY}, {maxX, maxY}} {
 		ux, uy := inv.apply(c[0], c[1])
+		if math.IsNaN(ux) || math.IsInf(ux, 0) || math.IsNaN(uy) || math.IsInf(uy, 0) {
+			return [2]int{1, 1}, [2]int{0, 0}
+		}
 		if first {
 			x0, y0, x1, y1, first = ux, uy, ux, uy, false
 			continue
@@ -267,6 +309,13 @@ func patternRange(inv matrix, minX, minY, maxX, maxY, xstep, ystep float64) (lo,
 		x0, x1 = minF(x0, ux), maxF(x1, ux)
 		y0, y1 = minF(y0, uy), maxF(y1, uy)
 	}
-	return [2]int{int(x0/xstep) - 1, int(y0/ystep) - 1},
-		[2]int{int(x1/xstep) + 1, int(y1/ystep) + 1}
+	fx0, fx1 := math.Floor(x0/xstep)-1, math.Ceil(x1/xstep)+1
+	fy0, fy1 := math.Floor(y0/ystep)-1, math.Ceil(y1/ystep)+1
+	const maxCoord = 1e12
+	for _, f := range []float64{fx0, fx1, fy0, fy1} {
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > maxCoord {
+			return [2]int{1, 1}, [2]int{0, 0}
+		}
+	}
+	return [2]int{int(fx0), int(fy0)}, [2]int{int(fx1), int(fy1)}
 }

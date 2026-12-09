@@ -365,6 +365,7 @@ func TestVisionConvertScannedBytesEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("vision.New: %v", err)
 	}
+	defer eng.Close()
 
 	outBytes, report, err := gopdf.ConvertScannedBytes(scanBuf.Bytes(), gopdf.ScanConvertOptions{
 		Mode: gopdf.ConvertEditable,
@@ -394,5 +395,173 @@ func TestVisionConvertScannedBytesEndToEnd(t *testing.T) {
 		if !strings.Contains(strings.ToLower(afterTxt), strings.ToLower(want)) {
 			t.Errorf("converted PageText missing %q; full text:\n%s", want, afterTxt)
 		}
+	}
+}
+
+func TestDefaultCacheDirsExcludesTempDir(t *testing.T) {
+	predictableTmp := filepath.Join(os.TempDir(), cacheSubdir)
+	for _, dir := range defaultCacheDirs() {
+		if filepath.Clean(dir) == filepath.Clean(predictableTmp) {
+			t.Fatalf("defaultCacheDirs() returned predictable shared temp path %q", dir)
+		}
+	}
+
+	// Even when HOME / XDG_CACHE_HOME cannot yield a user cache dir, never fall
+	// back to predictable os.TempDir()/gopdf-vision.
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	for _, dir := range defaultCacheDirs() {
+		if filepath.Clean(dir) == filepath.Clean(predictableTmp) {
+			t.Fatalf("defaultCacheDirs() with empty HOME returned predictable temp path %q", dir)
+		}
+	}
+}
+
+func TestValidateSecureCacheAndBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission and symlink validation tests")
+	}
+
+	root := t.TempDir()
+
+	// Valid 0o700 dir + 0o700 regular executable passes.
+	goodDir := filepath.Join(root, "good")
+	if err := os.Mkdir(goodDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	goodBin := filepath.Join(goodDir, helperBinaryName())
+	if err := os.WriteFile(goodBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSecureBinary(goodBin); err != nil {
+		t.Fatalf("valid 0700 dir/bin rejected: %v", err)
+	}
+
+	// Symlinked directory must be rejected.
+	linkDir := filepath.Join(root, "linkdir")
+	if err := os.Symlink(goodDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSecureDir(linkDir); err == nil {
+		t.Error("expected symlinked cache dir to be rejected")
+	}
+	if err := validateSecureBinary(filepath.Join(linkDir, helperBinaryName())); err == nil {
+		t.Error("expected binary inside symlinked cache dir to be rejected")
+	}
+
+	// Symlinked binary must be rejected.
+	symBinDir := filepath.Join(root, "symbindir")
+	if err := os.Mkdir(symBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symBin := filepath.Join(symBinDir, helperBinaryName())
+	if err := os.Symlink(goodBin, symBin); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateSecureBinary(symBin); err == nil {
+		t.Error("expected symlinked helper binary to be rejected")
+	}
+	if _, _, err := ensureHelperBinary(symBinDir); err == nil {
+		t.Error("ensureHelperBinary accepted symlinked helper binary in explicit cache dir")
+	}
+
+	// Group-writable or world-writable directory must be rejected.
+	for _, perm := range []os.FileMode{0o770, 0o777} {
+		badDir := filepath.Join(root, "baddir-"+perm.String())
+		if err := os.Mkdir(badDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badDir, perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateSecureDir(badDir); err == nil {
+			t.Errorf("expected dir mode %#o to be rejected", perm)
+		}
+		if _, _, err := ensureHelperBinary(badDir); err == nil {
+			t.Errorf("ensureHelperBinary accepted cache dir with mode %#o", perm)
+		}
+	}
+
+	// Group-writable or world-writable binary must be rejected.
+	for _, perm := range []os.FileMode{0o770, 0o777} {
+		dir := filepath.Join(root, "badbin-"+perm.String())
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		bin := filepath.Join(dir, helperBinaryName())
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(bin, perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateSecureBinary(bin); err == nil {
+			t.Errorf("expected binary mode %#o to be rejected", perm)
+		}
+		if _, _, err := ensureHelperBinary(dir); err == nil {
+			t.Errorf("ensureHelperBinary accepted binary with mode %#o", perm)
+		}
+	}
+}
+
+func TestEphemeralCacheFallbackAndClose(t *testing.T) {
+	if runtime.GOOS != "darwin" || !isExecutableFile(clangPath) {
+		t.Skip("macOS clang required")
+	}
+
+	// Point HOME to a regular file so os.UserCacheDir()/gopdf-vision cannot be created.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", blocker)
+
+	eng, err := New(Options{Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("New with unwritable UserCacheDir failed: %v", err)
+	}
+	if eng.ephemeralDir == "" {
+		t.Fatal("expected ephemeralDir to be populated when UserCacheDir is unwritable")
+	}
+	ephDir := eng.ephemeralDir
+	dirInfo, err := os.Lstat(ephDir)
+	if err != nil {
+		t.Fatalf("Lstat ephemeralDir: %v", err)
+	}
+	if dirInfo.Mode().Perm() != 0o700 {
+		t.Errorf("ephemeralDir mode = %#o, want 0700", dirInfo.Mode().Perm())
+	}
+	binInfo, err := os.Lstat(eng.helperPath)
+	if err != nil {
+		t.Fatalf("Lstat helperPath: %v", err)
+	}
+	if binInfo.Mode().Perm() != 0o700 {
+		t.Errorf("helperPath mode = %#o, want 0700", binInfo.Mode().Perm())
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Close(): %v", err)
+	}
+	if _, err := os.Stat(ephDir); !os.IsNotExist(err) {
+		t.Errorf("expected ephemeralDir %q removed after Close(), got err=%v", ephDir, err)
+	}
+	// Second Close is a safe no-op.
+	if err := eng.Close(); err != nil {
+		t.Fatalf("second Close(): %v", err)
+	}
+}
+
+func TestLimitedBufferCapsOutput(t *testing.T) {
+	lb := newLimitedBuffer(8)
+	n, err := lb.Write([]byte("12345"))
+	if err != nil || n != 5 || lb.Truncated() {
+		t.Fatalf("first write: n=%d err=%v trunc=%v", n, err, lb.Truncated())
+	}
+	n, err = lb.Write([]byte("67890abcdef"))
+	if err != nil || n != 11 || !lb.Truncated() {
+		t.Fatalf("second write: n=%d err=%v trunc=%v", n, err, lb.Truncated())
+	}
+	if lb.String() != "12345678" {
+		t.Fatalf("buffer = %q, want %q", lb.String(), "12345678")
 	}
 }

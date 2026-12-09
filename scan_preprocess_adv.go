@@ -918,11 +918,28 @@ func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 // image placed on a born-digital PDF page that is not covered by existing
 // digital text and is a candidate for embedded-image OCR.
 type digitalEmbeddedRaster struct {
-	ref      ImageRef
-	img      *image.NRGBA
-	x0, y0   float64 // top-left page coordinates in points
-	x1, y1   float64 // bottom-right page coordinates in points
-	areaFrac float64 // fraction of effective page area covered
+	ref            ImageRef
+	img            *image.NRGBA
+	x0, y0         float64 // top-left visible displayed coordinates in points (cropped & UserUnit-scaled)
+	x1, y1         float64 // bottom-right visible displayed coordinates in points
+	dispX0, dispY0 float64 // unclipped displayed coordinates in points for exact word overlap checks
+	dispX1, dispY1 float64
+	mbX0, mbY0     float64 // ImportPage-space unscaled normalized MediaBox top-left coordinates
+	mbX1, mbY1     float64 // ImportPage-space unscaled normalized MediaBox bottom-right coordinates
+	areaFrac       float64 // fraction of effective page area covered
+}
+
+func transformDigitalBoxesCW(boxes []hybridDigitalBox, rot int, unrotW, unrotH float64) []hybridDigitalBox {
+	rot = ((rot % 360) + 360) % 360
+	if rot == 0 || len(boxes) == 0 || unrotW <= 0 || unrotH <= 0 {
+		return boxes
+	}
+	out := make([]hybridDigitalBox, len(boxes))
+	for i, b := range boxes {
+		x0, y0, x1, y1 := transformTopLeftRectCW(b.X0, b.Y0, b.X1, b.Y1, rot, unrotW, unrotH)
+		out[i] = hybridDigitalBox{X0: x0, Y0: y0, X1: x1, Y1: y1, Text: b.Text}
+	}
+	return out
 }
 
 const (
@@ -960,13 +977,15 @@ func detectDigitalPageRasterRegions(r *Reader, page int, info pageClassInfo) []d
 		uu = 1.0
 	}
 	pageArea := info.pageW * info.pageH
-	digitalBoxes := collectVisibleDigitalBoxes(r, page)
 	rot := ((info.rotate % 360) + 360) % 360
 	unrotW := vis.Width() * uu
 	unrotH := vis.Height() * uu
 	if unrotW <= 0 || unrotH <= 0 {
 		unrotW, unrotH = info.pageW, info.pageH
 	}
+	digitalBoxes := transformDigitalBoxesCW(collectVisibleDigitalBoxes(r, page), rot, unrotW, unrotH)
+	mb := info.boxes.MediaBox.Normalized()
+	mbW, mbH := mb.Width(), mb.Height()
 
 	var regions []digitalEmbeddedRaster
 	for _, im := range imgs {
@@ -983,12 +1002,12 @@ func detectDigitalPageRasterRegions(r *Reader, page int, info pageClassInfo) []d
 		uy0 := (im.Y + dy) * uu
 		ux1 := (im.X + im.W + dx) * uu
 		uy1 := (im.Y + im.H + dy) * uu
-		x0, y0, x1, y1 := transformTopLeftRectCW(ux0, uy0, ux1, uy1, rot, unrotW, unrotH)
+		dispX0, dispY0, dispX1, dispY1 := transformTopLeftRectCW(ux0, uy0, ux1, uy1, rot, unrotW, unrotH)
 
-		x0 = math.Max(0, x0)
-		y0 = math.Max(0, y0)
-		x1 = math.Min(info.pageW, x1)
-		y1 = math.Min(info.pageH, y1)
+		x0 := math.Max(0, dispX0)
+		y0 := math.Max(0, dispY0)
+		x1 := math.Min(info.pageW, dispX1)
+		y1 := math.Min(info.pageH, dispY1)
 		rw, rh := x1-x0, y1-y0
 		if rw <= 1 || rh <= 1 {
 			continue
@@ -1017,6 +1036,14 @@ func detectDigitalPageRasterRegions(r *Reader, page int, info pageClassInfo) []d
 			continue
 		}
 
+		// Compute ImportPage's normalized unscaled MediaBox top-left placement
+		// so invisible overlay words align without double UserUnit scaling or
+		// CropBox-vs-MediaBox offset drift.
+		mbX0, mbY0, mbX1, mbY1 := dispX0, dispY0, dispX1, dispY1
+		if mbW > 0 && mbH > 0 {
+			mbX0, mbY0, mbX1, mbY1 = transformTopLeftRectCW(im.X, im.Y, im.X+im.W, im.Y+im.H, rot, mbW, mbH)
+		}
+
 		regions = append(regions, digitalEmbeddedRaster{
 			ref:      im,
 			img:      decoded,
@@ -1024,6 +1051,14 @@ func detectDigitalPageRasterRegions(r *Reader, page int, info pageClassInfo) []d
 			y0:       y0,
 			x1:       x1,
 			y1:       y1,
+			dispX0:   dispX0,
+			dispY0:   dispY0,
+			dispX1:   dispX1,
+			dispY1:   dispY1,
+			mbX0:     mbX0,
+			mbY0:     mbY0,
+			mbX1:     mbX1,
+			mbY1:     mbY1,
 			areaFrac: areaFrac,
 		})
 	}
@@ -1074,7 +1109,18 @@ func ocrDigitalPageEmbeddedImagesContext(
 		effMinConf = 0
 	}
 
-	digitalBoxes := collectVisibleDigitalBoxes(r, page)
+	vis := info.boxes.EffectiveCropBox()
+	uu := info.boxes.UserUnit
+	if uu <= 0 {
+		uu = 1.0
+	}
+	rot := ((info.rotate % 360) + 360) % 360
+	unrotW := vis.Width() * uu
+	unrotH := vis.Height() * uu
+	if unrotW <= 0 || unrotH <= 0 {
+		unrotW, unrotH = info.pageW, info.pageH
+	}
+	digitalBoxes := transformDigitalBoxesCW(collectVisibleDigitalBoxes(r, page), rot, unrotW, unrotH)
 	var allWords []OCRLayoutWord
 	imagesWithText := 0
 
@@ -1089,16 +1135,25 @@ func ocrDigitalPageEmbeddedImagesContext(
 			continue
 		}
 
-		regW := reg.x1 - reg.x0
-		regH := reg.y1 - reg.y0
-		if regW <= 0 || regH <= 0 {
+		dispW := reg.dispX1 - reg.dispX0
+		dispH := reg.dispY1 - reg.dispY0
+		if dispW <= 0 || dispH <= 0 {
+			dispW = reg.x1 - reg.x0
+			dispH = reg.y1 - reg.y0
+		}
+		if dispW <= 0 || dispH <= 0 {
 			continue
+		}
+		mbRegW := reg.mbX1 - reg.mbX0
+		mbRegH := reg.mbY1 - reg.mbY0
+		if mbRegW <= 0 || mbRegH <= 0 {
+			mbRegW, mbRegH = dispW, dispH
 		}
 
 		// Upscale low-DPI embedded crops (e.g. 72-150 DPI screenshots) for cleaner OCR.
 		ocrIn := crop
 		ocrScale := 1.0
-		effDPI := float64(cropW) / (regW / 72.0)
+		effDPI := float64(cropW) / (dispW / 72.0)
 		if effDPI > 0 && effDPI < 190 {
 			ocrScale = math.Min(2.5, 240.0/effDPI)
 			if ocrScale > 1.15 && float64(max(cropW, cropH))*ocrScale <= float64(defaultMaxScanSide) {
@@ -1124,11 +1179,11 @@ func ocrDigitalPageEmbeddedImagesContext(
 			if txt == "" || w.Confidence < effMinConf || w.W <= 0 || w.H <= 0 {
 				continue
 			}
-			// Map crop pixel box into top-left PDF page-point space.
-			wx0 := reg.x0 + (float64(w.X)/ocrW)*regW
-			wy0 := reg.y0 + (float64(w.Y)/ocrH)*regH
-			ww := (float64(w.W) / ocrW) * regW
-			wh := (float64(w.H) / ocrH) * regH
+			// Compare against rotated displayed digitalBoxes in displayed page space.
+			wx0 := reg.dispX0 + (float64(w.X)/ocrW)*dispW
+			wy0 := reg.dispY0 + (float64(w.Y)/ocrH)*dispH
+			ww := (float64(w.W) / ocrW) * dispW
+			wh := (float64(w.H) / ocrH) * dispH
 			wx1 := wx0 + ww
 			wy1 := wy0 + wh
 
@@ -1136,15 +1191,21 @@ func ocrDigitalPageEmbeddedImagesContext(
 				continue
 			}
 
+			// Emit coordinates in ImportPage's normalized unscaled MediaBox space.
+			mwx0 := reg.mbX0 + (float64(w.X)/ocrW)*mbRegW
+			mwy0 := reg.mbY0 + (float64(w.Y)/ocrH)*mbRegH
+			mww := (float64(w.W) / ocrW) * mbRegW
+			mwh := (float64(w.H) / ocrH) * mbRegH
+
 			mapped := w
 			mapped.Text = txt
-			mapped.X = int(math.Round(wx0))
-			mapped.Y = int(math.Round(wy0))
-			mapped.W = max(1, int(math.Round(ww)))
-			mapped.H = max(1, int(math.Round(wh)))
+			mapped.X = int(math.Round(mwx0))
+			mapped.Y = int(math.Round(mwy0))
+			mapped.W = max(1, int(math.Round(mww)))
+			mapped.H = max(1, int(math.Round(mwh)))
 			mapped.Block = regIdx + 1
 			if mapped.PointSize <= 0 {
-				pt := math.Round(wh*2) / 2
+				pt := math.Round(mwh*2) / 2
 				if pt < 4 {
 					pt = 4
 				} else if pt > 144 {

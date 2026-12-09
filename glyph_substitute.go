@@ -33,6 +33,11 @@ type FontRequest struct {
 	Bold, Italic, Serif, Fixed bool
 }
 
+const (
+	maxFontRequestCache = 512
+	maxFontFileCache    = 128
+)
+
 // SystemFonts returns a substitution function that looks for a matching
 // face among the fonts installed on this machine.
 //
@@ -44,6 +49,7 @@ type FontRequest struct {
 func SystemFonts() func(FontRequest) []byte {
 	dirs := systemFontDirs()
 	cache := map[FontRequest][]byte{}
+	fileCache := map[string][]byte{}
 	var index []string
 	// The returned function is the obvious thing to share between
 	// goroutines rendering different pages, so it holds a lock rather
@@ -68,12 +74,28 @@ func SystemFonts() func(FontRequest) []byte {
 		// happens when a machine has no Arial and the closest match by
 		// name turns out to be a dingbat.
 		for _, c := range rankFonts(index, req) {
-			data, err := os.ReadFile(c.path)
-			if err != nil || !usableFont(data, c.namedFamily) {
+			data, loaded := fileCache[c.path]
+			if !loaded {
+				var err error
+				data, err = os.ReadFile(c.path)
+				if err != nil {
+					continue
+				}
+			}
+			if !usableFont(data, c.namedFamily) {
 				continue
+			}
+			if !loaded {
+				if len(fileCache) >= maxFontFileCache {
+					clear(fileCache)
+				}
+				fileCache[c.path] = data
 			}
 			chosen = data
 			break
+		}
+		if len(cache) >= maxFontRequestCache {
+			clear(cache)
 		}
 		cache[req] = chosen
 		return chosen
@@ -106,11 +128,18 @@ func usableFont(data []byte, namedFamily bool) bool {
 
 func systemFontDirs() []string {
 	home, _ := os.UserHomeDir()
+	winFonts := `C:\Windows\Fonts`
+	if winDir := os.Getenv("WINDIR"); winDir != "" {
+		winFonts = filepath.Join(winDir, "Fonts")
+	}
 	dirs := []string{
 		"/System/Library/Fonts", "/System/Library/Fonts/Supplemental",
 		"/Library/Fonts",                             // macOS
 		"/usr/share/fonts", "/usr/local/share/fonts", // Unix
-		`C:\Windows\Fonts`, // Windows
+		winFonts, // Windows
+	}
+	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+		dirs = append(dirs, filepath.Join(localAppData, "Microsoft", "Windows", "Fonts"))
 	}
 	if home != "" {
 		dirs = append(dirs, filepath.Join(home, "Library", "Fonts"),

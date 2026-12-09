@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"unicode"
 )
 
@@ -19,83 +18,21 @@ import (
 //    Format Hints & PDF/UA Tooltips, Column-Aware Tab Order, AcroForm Emission)
 // ============================================================================
 
-type advFormFieldMeta struct {
-	options    []string
-	formatHint string
-	tooltip    string
-}
-
-type advFormFieldKey struct {
-	name string
-	kind string
-	qx   int
-	qy   int
-	qw   int
-	qh   int
-}
-
-func makeAdvFormFieldKey(ff detectedFormField) advFormFieldKey {
-	return advFormFieldKey{
-		name: ff.name,
-		kind: ff.kind,
-		qx:   int(math.Round(ff.x * 10)),
-		qy:   int(math.Round(ff.y * 10)),
-		qw:   int(math.Round(ff.w * 10)),
-		qh:   int(math.Round(ff.h * 10)),
-	}
-}
-
-var (
-	advFormMetaMu    sync.RWMutex
-	advFormMetaCache = make(map[advFormFieldKey]advFormFieldMeta)
-)
-
-func storeAdvancedFormFieldMeta(ff detectedFormField, meta advFormFieldMeta) {
-	k := makeAdvFormFieldKey(ff)
-	cp := advFormFieldMeta{
-		formatHint: meta.formatHint,
-		tooltip:    meta.tooltip,
-	}
-	if len(meta.options) > 0 {
-		cp.options = append([]string(nil), meta.options...)
-	}
-	advFormMetaMu.Lock()
-	if len(advFormMetaCache) >= 4096 {
-		advFormMetaCache = make(map[advFormFieldKey]advFormFieldMeta, 256)
-	}
-	advFormMetaCache[k] = cp
-	advFormMetaMu.Unlock()
-}
-
-func lookupAdvancedFormFieldMeta(ff detectedFormField) (advFormFieldMeta, bool) {
-	k := makeAdvFormFieldKey(ff)
-	advFormMetaMu.RLock()
-	m, ok := advFormMetaCache[k]
-	advFormMetaMu.RUnlock()
-	if !ok {
-		return advFormFieldMeta{}, false
-	}
-	if len(m.options) > 0 {
-		m.options = append([]string(nil), m.options...)
-	}
-	return m, true
-}
-
-// advancedFormFieldOptions returns any parsed dropdown/choice options recorded
-// for ff during detectAdvancedFormFields (or nil when none are known).
+// advancedFormFieldOptions returns any parsed dropdown/choice options stored
+// directly on ff (or nil when none are known).
 func advancedFormFieldOptions(ff detectedFormField) []string {
-	if m, ok := lookupAdvancedFormFieldMeta(ff); ok && len(m.options) > 0 {
-		return m.options
+	if len(ff.options) > 0 {
+		return append([]string(nil), ff.options...)
 	}
 	return nil
 }
 
 // advancedFormFieldFormatHint returns any inferred format hint (such as
 // "date:MM/DD/YYYY", "date:YYYY-MM-DD", "currency", "number", "phone",
-// "email", or "postal") recorded for ff during detectAdvancedFormFields.
+// "email", or "postal") stored directly on ff or inferred from ff.name.
 func advancedFormFieldFormatHint(ff detectedFormField) string {
-	if m, ok := lookupAdvancedFormFieldMeta(ff); ok && m.formatHint != "" {
-		return m.formatHint
+	if ff.formatHint != "" {
+		return ff.formatHint
 	}
 	return inferFormFieldFormatHint(ff.name, "")
 }
@@ -146,6 +83,25 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 	for _, f := range existing {
 		if f.name != "" {
 			usedNames[f.name]++
+			if f.kind == "radio" {
+				if idx := strings.IndexByte(f.name, ':'); idx > 0 {
+					usedNames[f.name[:idx]]++
+				}
+			}
+		}
+	}
+	superseded := make([]bool, len(existing))
+	releaseUpgradedTextNames := func(x, y, w, h float64) {
+		for i, f := range existing {
+			if superseded[i] || f.kind != "text" {
+				continue
+			}
+			if rectsSubstantiallyOverlap(x, y, w, h, f.x, f.y, f.w, f.h) {
+				superseded[i] = true
+				if f.name != "" && usedNames[f.name] > 0 {
+					usedNames[f.name]--
+				}
+			}
 		}
 	}
 	uniqueName := func(base, fallback string) string {
@@ -153,11 +109,12 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 		if s == "" {
 			s = fallback
 		}
-		usedNames[s]++
-		if usedNames[s] == 1 {
-			return s
+		cand := s
+		for suffix := 2; usedNames[cand] > 0; suffix++ {
+			cand = fmt.Sprintf("%s_%d", s, suffix)
 		}
-		return fmt.Sprintf("%s_%d", s, usedNames[s])
+		usedNames[cand]++
+		return cand
 	}
 
 	var out []detectedFormField
@@ -292,19 +249,17 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 		return words >= 4 || chars >= 24
 	}
 
-	// Enrich format hints for existing text fields so downstream tooltip /
-	// metadata queries know their inferred format hints too.
-	for _, ef := range existing {
+	// Enrich format hints directly on existing text/textarea/choice fields so
+	// downstream tooltip emission and checkpoint serialization preserve them.
+	for i := range existing {
+		ef := &existing[i]
 		if ef.kind != "text" && ef.kind != "textarea" && ef.kind != "choice" {
 			continue
 		}
 		lbl, ph, _ := findNearbyLabelAndOptions(ef.x, ef.y, ef.x+ef.w, ef.y+ef.h)
 		hint := inferFormFieldFormatHint(lbl+" "+ef.name, ph)
 		if hint != "" {
-			storeAdvancedFormFieldMeta(ef, advFormFieldMeta{
-				formatHint: hint,
-				tooltip:    enrichFormFieldTooltip(ef.name, ef.kind, hint),
-			})
+			ef.formatHint = hint
 		}
 	}
 
@@ -400,17 +355,14 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 				name := uniqueName(cleanLbl, "textarea")
 				hint := inferFormFieldFormatHint(label, placeholder)
 				ff := detectedFormField{
-					name: name,
-					kind: "textarea",
-					x:    bx.x0 + 2,
-					y:    bx.y0 + 2,
-					w:    wPt - 4,
-					h:    hPt - 4,
-				}
-				storeAdvancedFormFieldMeta(ff, advFormFieldMeta{
+					name:       name,
+					kind:       "textarea",
+					x:          bx.x0 + 2,
+					y:          bx.y0 + 2,
+					w:          wPt - 4,
+					h:          hPt - 4,
 					formatHint: hint,
-					tooltip:    enrichFormFieldTooltip(name, "textarea", hint),
-				})
+				}
 				out = append(out, ff)
 				continue
 			}
@@ -429,22 +381,20 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 				if !hasChevron && hasSubstantialInteriorText(bx.x0, bx.y0, bx.x1, bx.y1) {
 					continue
 				}
+				releaseUpgradedTextNames(bx.x0, bx.y0, wPt, hPt)
 				cleanLbl := stripOptionListSuffix(label)
 				name := uniqueName(cleanLbl, "choice")
 				hint := inferFormFieldFormatHint(label, placeholder)
 				ff := detectedFormField{
-					name: name,
-					kind: "choice",
-					x:    bx.x0 + 2,
-					y:    bx.y0 + 1,
-					w:    wPt - 4,
-					h:    hPt - 2,
-				}
-				storeAdvancedFormFieldMeta(ff, advFormFieldMeta{
-					options:    opts,
+					name:       name,
+					kind:       "choice",
+					x:          bx.x0 + 2,
+					y:          bx.y0 + 1,
+					w:          wPt - 4,
+					h:          hPt - 2,
+					options:    append([]string(nil), opts...),
 					formatHint: hint,
-					tooltip:    enrichFormFieldTooltip(name, "choice", hint),
-				})
+				}
 				out = append(out, ff)
 			}
 		}
@@ -471,22 +421,20 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 			if overlapsExistingKind(x0, y0, wPt, fieldH, true) || hasSubstantialInteriorText(x0, y0, x1, yLine-1) {
 				continue
 			}
+			releaseUpgradedTextNames(x0, y0, wPt, fieldH)
 			cleanLbl := stripOptionListSuffix(label)
 			name := uniqueName(cleanLbl, "choice")
 			hint := inferFormFieldFormatHint(label, placeholder)
 			ff := detectedFormField{
-				name: name,
-				kind: "choice",
-				x:    x0,
-				y:    y0,
-				w:    wPt,
-				h:    fieldH,
-			}
-			storeAdvancedFormFieldMeta(ff, advFormFieldMeta{
-				options:    opts,
+				name:       name,
+				kind:       "choice",
+				x:          x0,
+				y:          y0,
+				w:          wPt,
+				h:          fieldH,
+				options:    append([]string(nil), opts...),
 				formatHint: hint,
-				tooltip:    enrichFormFieldTooltip(name, "choice", hint),
-			})
+			}
 			out = append(out, ff)
 		}
 	}
@@ -514,26 +462,52 @@ func detectAdvancedFormFields(img *image.NRGBA, lines []convLine, sl *structural
 		if fw < 36 || overlapsExistingKind(fx, fy, fw, fh, true) {
 			continue
 		}
+		releaseUpgradedTextNames(fx, fy, fw, fh)
 		prefix := li.text[:idx]
 		cleanLbl := stripOptionListSuffix(prefix)
 		name := uniqueName(cleanLbl, "choice")
 		hint := inferFormFieldFormatHint(prefix, "")
 		ff := detectedFormField{
-			name: name,
-			kind: "choice",
-			x:    fx,
-			y:    fy,
-			w:    fw,
-			h:    fh,
-		}
-		storeAdvancedFormFieldMeta(ff, advFormFieldMeta{
-			options:    li.parsedOpts,
+			name:       name,
+			kind:       "choice",
+			x:          fx,
+			y:          fy,
+			w:          fw,
+			h:          fh,
+			options:    append([]string(nil), li.parsedOpts...),
 			formatHint: hint,
-			tooltip:    enrichFormFieldTooltip(name, "choice", hint),
-		})
+		}
 		out = append(out, ff)
 	}
 
+	return out
+}
+
+// mergeAdvancedFormFields merges newly detected advanced fields (textareas and
+// choice dropdowns) with existing fields, removing any existing "text" field
+// that was upgraded in place to an overlapping "choice" field so duplicate
+// stacked widgets are never emitted.
+func mergeAdvancedFormFields(existing, adv []detectedFormField) []detectedFormField {
+	if len(adv) == 0 {
+		return existing
+	}
+	out := make([]detectedFormField, 0, len(existing)+len(adv))
+	for _, ef := range existing {
+		if ef.kind == "text" {
+			upgraded := false
+			for _, af := range adv {
+				if af.kind == "choice" && rectsSubstantiallyOverlap(af.x, af.y, af.w, af.h, ef.x, ef.y, ef.w, ef.h) {
+					upgraded = true
+					break
+				}
+			}
+			if upgraded {
+				continue
+			}
+		}
+		out = append(out, ef)
+	}
+	out = append(out, adv...)
 	return out
 }
 
@@ -1520,12 +1494,8 @@ func emitMultilineAndChoiceFields(doc *Document, p *Page, fields []detectedFormF
 		if kind != "textarea" && kind != "choice" {
 			continue
 		}
-		meta, hasMeta := lookupAdvancedFormFieldMeta(ff)
-		opts := meta.options
-		hint := meta.formatHint
-		if !hasMeta {
-			hint = inferFormFieldFormatHint(ff.name, "")
-		}
+		opts := advancedFormFieldOptions(ff)
+		hint := advancedFormFieldFormatHint(ff)
 
 		uniqueFF := ff
 		if uniqueFF.name == "" {
@@ -1535,17 +1505,133 @@ func emitMultilineAndChoiceFields(doc *Document, p *Page, fields []detectedFormF
 				uniqueFF.name = "choice"
 			}
 		}
-		if doc.findField(uniqueFF.name) != nil {
-			base := uniqueFF.name
-			cand := fmt.Sprintf("%s_p%d", base, pageIdx+1)
-			for suffix := 2; doc.findField(cand) != nil; suffix++ {
-				cand = fmt.Sprintf("%s_p%d_%d", base, pageIdx+1, suffix)
-			}
-			uniqueFF.name = cand
-		}
+		uniqueFF.name = disambiguateAcroFieldName(doc, uniqueFF.name, pageIdx)
 
 		if err := emitAdvancedFormField(doc, p, uniqueFF, opts, hint, fontPtr); err == nil {
 			emitted++
+		}
+	}
+	return emitted
+}
+
+func disambiguateAcroFieldName(doc *Document, base string, pageIdx int) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		base = "field"
+	}
+	if doc == nil || doc.findField(base) == nil {
+		return base
+	}
+	cand := fmt.Sprintf("%s_p%d", base, pageIdx+1)
+	for suffix := 2; doc.findField(cand) != nil; suffix++ {
+		cand = fmt.Sprintf("%s_p%d_%d", base, pageIdx+1, suffix)
+	}
+	return cand
+}
+
+// emitOrderedPageFormFields emits ALL detected form field kinds (text,
+// checkbox, signature, textarea, choice, and radio groups) in ONE unified pass
+// strictly preserving visual/tab order, with document-wide cross-page name
+// disambiguation (_p%d) across all kinds and returning updated
+// ConvertedFormField entries reflecting the final emitted AcroForm names.
+func emitOrderedPageFormFields(doc *Document, p *Page, orderedFields []detectedFormField, pageIdx int, font *Font) []ConvertedFormField {
+	if doc == nil || p == nil || len(orderedFields) == 0 {
+		return nil
+	}
+	if font == nil {
+		font = Helvetica
+	}
+	fontPtr := resolveDocFontPtr(doc, *font)
+	pageRadioGroups := make(map[string]string)
+	pageRadioSelected := make(map[string]bool)
+	emitted := make([]ConvertedFormField, 0, len(orderedFields))
+
+	for _, ff := range orderedFields {
+		kind := strings.ToLower(strings.TrimSpace(ff.kind))
+		hint := advancedFormFieldFormatHint(ff)
+		opts := advancedFormFieldOptions(ff)
+
+		emittedFF := ff
+		finalSelected := ff.selected
+		var finalName string
+
+		if kind == "radio" {
+			grp, optVal := strings.TrimSpace(ff.name), "Option"
+			if idx := strings.IndexByte(grp, ':'); idx > 0 {
+				if idx+1 < len(grp) {
+					optVal = strings.TrimSpace(grp[idx+1:])
+				}
+				grp = strings.TrimSpace(grp[:idx])
+			}
+			if grp == "" {
+				grp = "radio_group"
+			}
+			if optVal == "" || strings.EqualFold(optVal, "off") {
+				optVal = "option_off"
+			}
+			finalGrp, exists := pageRadioGroups[grp]
+			if !exists {
+				finalGrp = disambiguateAcroFieldName(doc, grp, pageIdx)
+				pageRadioGroups[grp] = finalGrp
+			}
+			// Deduplicate option value within the same radio group if needed.
+			if existing := doc.findField(finalGrp); existing != nil {
+				baseOpt := optVal
+				for suffix := 2; ; suffix++ {
+					dup := false
+					for _, w := range existing.widgets {
+						if w.onState == optVal {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						break
+					}
+					optVal = fmt.Sprintf("%s_%d", baseOpt, suffix)
+				}
+			}
+			// Guarantee at most one selected button per radio group.
+			if finalSelected {
+				if pageRadioSelected[finalGrp] {
+					finalSelected = false
+				} else {
+					pageRadioSelected[finalGrp] = true
+				}
+			}
+			finalName = finalGrp + ":" + optVal
+			emittedFF.name = finalName
+			emittedFF.selected = finalSelected
+		} else {
+			base := strings.TrimSpace(ff.name)
+			if base == "" {
+				switch kind {
+				case "textarea":
+					base = "textarea"
+				case "choice":
+					base = "choice"
+				case "checkbox":
+					base = "checkbox"
+				case "signature":
+					base = "signature"
+				default:
+					base = "field"
+				}
+			}
+			finalName = disambiguateAcroFieldName(doc, base, pageIdx)
+			emittedFF.name = finalName
+		}
+
+		if err := emitAdvancedFormField(doc, p, emittedFF, opts, hint, fontPtr); err == nil {
+			emitted = append(emitted, ConvertedFormField{
+				Name:     finalName,
+				Kind:     ff.kind,
+				X:        ff.x,
+				Y:        ff.y,
+				W:        ff.w,
+				H:        ff.h,
+				Selected: finalSelected,
+			})
 		}
 	}
 	return emitted
@@ -1621,14 +1707,18 @@ func computeImageBatchDimsHash(pages []*image.NRGBA, pageDPIs []float64) string 
 func computeImageBatchCheckpointKey(imgCount int, dimsHash string, opts ScanConvertOptions) string {
 	norm := opts.normalized()
 	h := sha256.New()
-	fmt.Fprintf(h, "imgchk-v1|count=%d|dims=%s|pr=%s|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
+	fmt.Fprintf(h, "imgchk-v2|count=%d|dims=%s|pr=%s|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|be=%v|ocr=%T|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
 		imgCount, dimsHash, norm.PageRange,
 		norm.Mode, norm.DPI, norm.BackdropDPI, norm.BackgroundQuality,
 		norm.MinConfidence, norm.ReviewConfidence, norm.Language,
-		norm.PDFA, norm.PDFUA, norm.EmbedStructuredData, norm.ExtractFigures,
+		norm.PDFA, norm.PDFUA, norm.PDFUA2, norm.EmbedStructuredData, norm.ExtractFigures,
 		norm.DewarpPerspective, norm.DewarpCurve,
 		norm.CleanBorders, norm.SplitSpreads, norm.DetectForms,
-		norm.HighlightLowConfidence, norm.NoDeskew, norm.NoAutoRotate,
+		norm.HighlightLowConfidence, norm.MRC, norm.JBIG2,
+		norm.NormalizeIllumination, norm.SuppressBleedThrough, norm.DescreenHalftone,
+		norm.ReOCRWeakWords, norm.OCRDigitalImages, norm.DetectDiagonalText,
+		norm.NoVerticalCJK, norm.BestEffort, norm.OCR,
+		norm.NoDeskew, norm.NoAutoRotate,
 		norm.NoEmbedFonts, norm.NoPreserveDigital, norm.NoDetectTables,
 		norm.NoTagPDF, norm.NoDetectLinks, norm.NoVerticalMargins,
 		norm.NoPreserveHybridVectors, norm.NoRunningHeaderFooter,
@@ -1651,7 +1741,7 @@ func newImageBatchCheckpointer(baseDir string, imgCount int, dimsHash string, op
 	}
 	key := computeImageBatchCheckpointKey(imgCount, dimsHash, opts)
 	dir := filepath.Join(baseDir, "gopdf-imgchk-"+key[:20])
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("gopdf: creating image batch checkpoint dir %s: %w", dir, err)
 	}
 	return &scanCheckpointer{dir: dir}, nil

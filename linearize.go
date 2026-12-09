@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 )
 
@@ -185,7 +186,9 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		return r.object(oldNum)
 	}
 
-	// Collect /Outlines hierarchy (root + outline items) if present on Catalog.
+	// Collect /Outlines hierarchy (root + outline items) iteratively if present
+	// on Catalog so chains of arbitrary length (65+ sibling bookmarks via /Next)
+	// never truncate.
 	// Per ISO 32000-1 §F.2.6 & Table F.8:
 	//   - When /PageMode is /UseOutlines, the outline hierarchy belongs at the
 	//     end of Part 6 (included in /E and Page 0 object count).
@@ -196,44 +199,45 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	outlineSet := make(map[int]bool)
 	useOutlinesOnOpen := r.resolve(rootDict["PageMode"]) == Name("UseOutlines")
 	if outRef, ok := rootDict["Outlines"].(Ref); ok && outRef.Num > 0 {
-		var collectOutlines func(v any, depth int)
-		collectOutlines = func(v any, depth int) {
-			if depth > 128 || v == nil {
-				return
+		queue := []any{outRef}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == nil {
+				continue
 			}
-			switch t := v.(type) {
+			switch t := cur.(type) {
 			case Ref:
 				if t.Num <= 0 || outlineSet[t.Num] || pageObjSet[t.Num] || pagesTreeSet[t.Num] || t.Num == rootRef.Num || t.Num == infoOldNum {
-					return
+					continue
 				}
 				obj, err := getObj(t.Num)
 				if err != nil || obj == nil {
-					return
+					continue
 				}
 				if d, ok := obj.(Dict); ok {
 					if typ, ok := r.resolve(d["Type"]).(Name); ok {
 						if typ == "Page" || typ == "Pages" || typ == "Catalog" || typ == "StructTreeRoot" || typ == "StructElem" {
-							return
+							continue
 						}
 					}
 				}
 				outlineSet[t.Num] = true
 				outlineOldNums = append(outlineOldNums, t.Num)
-				collectOutlines(obj, depth+1)
+				queue = append(queue, obj)
 			case Dict:
 				for _, k := range sortedKeys(t) {
 					if k == "Dest" || k == "Parent" || k == "P" {
 						continue
 					}
-					collectOutlines(t[k], depth+1)
+					queue = append(queue, t[k])
 				}
 			case Array:
 				for _, elem := range t {
-					collectOutlines(elem, depth+1)
+					queue = append(queue, elem)
 				}
 			}
 		}
-		collectOutlines(outRef, 0)
 		for n := range outlineSet {
 			stopSet[n] = true
 		}
@@ -325,21 +329,39 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		}
 	}
 
-	// Assign new object numbers according to ISO 32000-1 Annex F:
-	//   Object 1:                   Part 2 — Linearization Parameter Dictionary
-	//   Object 2:                   Part 4 — Document Catalog
-	//   Objects 3..firstPageEnd:    Part 6 — Page 0 dict + all Page 0 dependencies
-	//   Object firstPageEnd+1:      Part 5 — Primary Hint Stream (/Type /Hint)
-	//   Objects hint+1..part7End:   Part 7 — Pages 1..N-1 + each page's exclusive objects
+	// Identify the first-page group (Catalog + Page 0 + Page 0 dependencies +
+	// Outlines when /PageMode /UseOutlines) up front so Parts 7, 8, and 9 can be
+	// assigned object numbers 1..M-1 first per ISO 32000-1 Annex F:
+	//   Objects 1..part7End:        Part 7 — Pages 1..N-1 + each page's exclusive objects (Page 2 = obj 1)
 	//   Objects part7End+1..p8End:  Part 8 — Objects shared by >= 2 non-first pages
-	//   Objects p8End+1..totalObjs: Part 9 — Pages tree, Info, Outlines, StructTree, Metadata, AF, etc.
-	const (
-		linObjNum = 1
-		catObjNum = 2
-	)
+	//   Objects p8End+1..M-1:       Part 9 — Pages tree, Info, Outlines, StructTree, Metadata, AF, etc.
+	//   Object M:                   Part 2 — Linearization Parameter Dictionary
+	//   Object M+1:                 Part 4 — Document Catalog
+	//   Objects M+2..hintObjNum-1:  Part 6 — Page 0 dict + all Page 0 dependencies
+	//   Object hintObjNum (Size-1): Part 5 — Primary Hint Stream (/Type /Hint)
+	firstPageGroupOldSet := make(map[int]bool, len(pageDeps[0])+len(outlineOldNums)+2)
+	firstPageGroupOldSet[rootRef.Num] = true
+	part6OldNums := make([]int, 0, len(pageDeps[0])+len(outlineOldNums)+1)
+	part6OldNums = append(part6OldNums, pageOldNums[0])
+	firstPageGroupOldSet[pageOldNums[0]] = true
+	for _, oldNum := range pageDeps[0] {
+		if !firstPageGroupOldSet[oldNum] {
+			firstPageGroupOldSet[oldNum] = true
+			part6OldNums = append(part6OldNums, oldNum)
+		}
+	}
+	if useOutlinesOnOpen && len(outlineOldNums) > 0 {
+		for _, oldNum := range outlineOldNums {
+			if !firstPageGroupOldSet[oldNum] {
+				firstPageGroupOldSet[oldNum] = true
+				part6OldNums = append(part6OldNums, oldNum)
+			}
+		}
+	}
+
 	oldToNew := make(map[int]int)
 	newToOld := make(map[int]int)
-	nextNum := 3
+	nextNum := 1
 
 	assign := func(oldNum int) int {
 		if n, exists := oldToNew[oldNum]; exists {
@@ -352,41 +374,14 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		return n
 	}
 
-	oldToNew[rootRef.Num] = catObjNum
-	newToOld[catObjNum] = rootRef.Num
-
-	// Part 6: Page 0 dict + all Page 0 dependencies (+ Outlines when /PageMode /UseOutlines).
-	firstPageObjNum := assign(pageOldNums[0])
-	part6NewNums := []int{firstPageObjNum}
-	for _, oldNum := range pageDeps[0] {
-		if _, exists := oldToNew[oldNum]; !exists {
-			part6NewNums = append(part6NewNums, assign(oldNum))
-		}
-	}
-	var outlineNewNums []int
-	if useOutlinesOnOpen && len(outlineOldNums) > 0 {
-		for _, oldNum := range outlineOldNums {
-			if _, exists := oldToNew[oldNum]; !exists {
-				n := assign(oldNum)
-				part6NewNums = append(part6NewNums, n)
-				outlineNewNums = append(outlineNewNums, n)
-			}
-		}
-	}
-
-	// Part 5: Primary Hint Stream object number (placed right after Part 6).
-	hintObjNum := nextNum
-	nextNum++
-
 	// Part 7: Remaining pages (1..N-1) and their private (exclusive) objects.
+	// Page 2 (index 1) receives object number 1 per ISO 32000-1 §F.3.2.
 	pageNewBlocks := make([][]int, numPages)
-	pageNewBlocks[0] = part6NewNums
-
 	for p := 1; p < numPages; p++ {
 		pNew := assign(pageOldNums[p])
 		block := []int{pNew}
 		for _, oldNum := range pageDeps[p] {
-			if refPageCount[oldNum] == 1 {
+			if refPageCount[oldNum] == 1 && !firstPageGroupOldSet[oldNum] {
 				if _, exists := oldToNew[oldNum]; !exists {
 					block = append(block, assign(oldNum))
 				}
@@ -399,7 +394,7 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	var part8NewNums []int
 	for p := 1; p < numPages; p++ {
 		for _, oldNum := range pageDeps[p] {
-			if refPageCount[oldNum] >= 2 {
+			if refPageCount[oldNum] >= 2 && !firstPageGroupOldSet[oldNum] {
 				if _, exists := oldToNew[oldNum]; !exists {
 					part8NewNums = append(part8NewNums, assign(oldNum))
 				}
@@ -410,56 +405,92 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	// Part 9: All remaining objects reachable from Catalog, Info, and Pages tree
 	// (including /Pages, /Info, /Outlines if not in Part 6, /StructTreeRoot, /Metadata, /AF, etc.).
 	var part9NewNums []int
+	var outlineNewNums []int
 	if !useOutlinesOnOpen && len(outlineOldNums) > 0 {
 		for _, oldNum := range outlineOldNums {
-			if _, exists := oldToNew[oldNum]; !exists {
-				n := assign(oldNum)
-				part9NewNums = append(part9NewNums, n)
-				outlineNewNums = append(outlineNewNums, n)
+			if !firstPageGroupOldSet[oldNum] {
+				if _, exists := oldToNew[oldNum]; !exists {
+					n := assign(oldNum)
+					part9NewNums = append(part9NewNums, n)
+					outlineNewNums = append(outlineNewNums, n)
+				}
 			}
 		}
 	}
 	visitedAll := make(map[int]bool)
-	var collectRest func(v any, depth int)
-	collectRest = func(v any, depth int) {
-		if depth > 128 || v == nil {
-			return
+	restQueue := []any{Ref{Num: rootRef.Num}}
+	if infoOldNum > 0 {
+		restQueue = append(restQueue, Ref{Num: infoOldNum})
+	}
+	for len(restQueue) > 0 {
+		cur := restQueue[0]
+		restQueue = restQueue[1:]
+		if cur == nil {
+			continue
 		}
-		switch t := v.(type) {
+		switch t := cur.(type) {
 		case Ref:
 			if t.Num <= 0 || visitedAll[t.Num] {
-				return
+				continue
 			}
 			visitedAll[t.Num] = true
 			obj, err := getObj(t.Num)
 			if err != nil || obj == nil {
-				return
+				continue
 			}
-			if _, exists := oldToNew[t.Num]; !exists {
-				part9NewNums = append(part9NewNums, assign(t.Num))
+			if !firstPageGroupOldSet[t.Num] {
+				if _, exists := oldToNew[t.Num]; !exists {
+					part9NewNums = append(part9NewNums, assign(t.Num))
+				}
 			}
-			collectRest(obj, depth+1)
+			restQueue = append(restQueue, obj)
 		case Dict:
 			for _, k := range sortedKeys(t) {
-				collectRest(t[k], depth+1)
+				restQueue = append(restQueue, t[k])
 			}
 		case Array:
 			for _, elem := range t {
-				collectRest(elem, depth+1)
+				restQueue = append(restQueue, elem)
 			}
 		case *rawStream:
 			for _, k := range sortedKeys(t.dict) {
 				if k == "Length" {
 					continue
 				}
-				collectRest(t.dict[k], depth+1)
+				restQueue = append(restQueue, t.dict[k])
 			}
 		}
 	}
-	collectRest(Ref{Num: rootRef.Num}, 0)
-	if infoOldNum > 0 {
-		collectRest(Ref{Num: infoOldNum}, 0)
+
+	// First-page group receives contiguous object numbers M..Size-1 so Part 3
+	// xref is a single subsection "M (Size-M)" and Part 11 main xref is a
+	// single subsection "0 M" (ISO 32000-1 §F.2.4, §F.2.10).
+	firstPageStartObj := nextNum // M (1 when Parts 7–9 are empty)
+	linObjNum := nextNum
+	nextNum++
+	catObjNum := nextNum
+	nextNum++
+	oldToNew[rootRef.Num] = catObjNum
+	newToOld[catObjNum] = rootRef.Num
+
+	// Part 6: Page 0 dict + all Page 0 dependencies (+ Outlines when /PageMode /UseOutlines).
+	part6NewNums := make([]int, 0, len(part6OldNums))
+	for _, oldNum := range part6OldNums {
+		part6NewNums = append(part6NewNums, assign(oldNum))
 	}
+	firstPageObjNum := oldToNew[pageOldNums[0]]
+	pageNewBlocks[0] = part6NewNums
+	if useOutlinesOnOpen && len(outlineOldNums) > 0 {
+		for _, oldNum := range outlineOldNums {
+			if n, ok := oldToNew[oldNum]; ok {
+				outlineNewNums = append(outlineNewNums, n)
+			}
+		}
+	}
+
+	// Part 5: Primary Hint Stream object number (placed right after Part 6).
+	hintObjNum := nextNum
+	nextNum++
 	totalObjs := nextNum - 1
 
 	// Build Shared Object index table (Part 6 objects first, then Part 8 objects).
@@ -489,12 +520,12 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		pageSharedIDs[p] = ids
 	}
 
-	// Serialize every indirect object (except Object 1 LinDict and Hint Stream)
+	// Serialize every indirect object (except LinDict and Hint Stream)
 	// once into exact byte slices with remapped references.
 	objBytes := make([][]byte, totalObjs+1)
 	wCtx := &writeCtx{refsAreLiteral: true, exactReals: true}
-	for newNum := 2; newNum <= totalObjs; newNum++ {
-		if newNum == hintObjNum {
+	for newNum := 1; newNum <= totalObjs; newNum++ {
+		if newNum == linObjNum || newNum == hintObjNum {
 			continue
 		}
 		oldNum, ok := newToOld[newNum]
@@ -532,15 +563,15 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	// Fixed-width formatters guarantee exact byte-length stability across passes.
 	formatLinDict := func(fileLen, hOff, hLen, firstPageObj, endFirstPage, nPages, mainT int64) []byte {
 		return []byte(fmt.Sprintf(
-			"1 0 obj\n<< /Linearized 1 /L %10d /H [%10d %10d] /O %6d /E %10d /N %6d /T %10d >>\nendobj\n",
-			fileLen, hOff, hLen, firstPageObj, endFirstPage, nPages, mainT,
+			"%d 0 obj\n<< /Linearized 1 /L %10d /H [%10d %10d] /O %10d /E %10d /N %10d /T %10d >>\nendobj\n",
+			linObjNum, fileLen, hOff, hLen, firstPageObj, endFirstPage, nPages, mainT,
 		))
 	}
 
 	formatFirstXRefAndTrailer := func(offs []int64, prevXref int64) []byte {
 		var b bytes.Buffer
-		fmt.Fprintf(&b, "xref\n1 %d\n", hintObjNum)
-		for n := 1; n <= hintObjNum; n++ {
+		fmt.Fprintf(&b, "xref\n%d %d\n", firstPageStartObj, totalObjs-firstPageStartObj+1)
+		for n := firstPageStartObj; n <= totalObjs; n++ {
 			off := int64(0)
 			if n < len(offs) {
 				off = offs[n]
@@ -654,10 +685,17 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	firstSharedObj := uint32(0)
 	firstSharedOffAdj := uint32(0)
 	if len(part8NewNums) > 0 {
-		firstSharedObj = uint32(part8NewNums[0])
+		var err error
+		firstSharedObj, err = checkHintUint32("firstSharedObj", int64(part8NewNums[0]))
+		if err != nil {
+			return nil, err
+		}
 		// Per ISO 32000-1 §F.3.1, offsets >= hintOff subtract hintLen:
 		// (hintOff + hintLen + part7Bytes) - hintLen == hintOff + part7Bytes.
-		firstSharedOffAdj = uint32(hintOff + part7Bytes)
+		firstSharedOffAdj, err = checkHintUint32("firstSharedOffAdj", hintOff+part7Bytes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var outlineHint *linGenericHint
@@ -667,24 +705,40 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 			outBytes += int64(len(objBytes[n]))
 		}
 		firstOutObj := outlineNewNums[0]
-		var firstOutOffAdj uint32
+		var firstOutOffRaw int64
 		if useOutlinesOnOpen {
-			firstOutOffAdj = uint32(offs[firstOutObj])
+			firstOutOffRaw = offs[firstOutObj]
 		} else {
 			// Outlines start at the beginning of Part 9: actual offset is
 			// hintOff + hintLen + part7Bytes + part8Bytes, so adjusted offset
 			// (subtracting hintLen per ISO 32000-1 §F.3.1) is hintOff + part7Bytes + part8Bytes.
-			firstOutOffAdj = uint32(hintOff + part7Bytes + part8Bytes)
+			firstOutOffRaw = hintOff + part7Bytes + part8Bytes
+		}
+		outObjU32, err := checkHintUint32("outlineFirstObj", int64(firstOutObj))
+		if err != nil {
+			return nil, err
+		}
+		outOffU32, err := checkHintUint32("outlineFirstOffAdj", firstOutOffRaw)
+		if err != nil {
+			return nil, err
+		}
+		outNObjsU32, err := checkHintUint32("outlineNObjs", int64(len(outlineNewNums)))
+		if err != nil {
+			return nil, err
+		}
+		outLenU32, err := checkHintUint32("outlineGroupLen", outBytes)
+		if err != nil {
+			return nil, err
 		}
 		outlineHint = &linGenericHint{
-			firstObj:    uint32(firstOutObj),
-			firstOffAdj: firstOutOffAdj,
-			nObjs:       uint32(len(outlineNewNums)),
-			groupLen:    uint32(outBytes),
+			firstObj:    outObjU32,
+			firstOffAdj: outOffU32,
+			nObjs:       outNObjsU32,
+			groupLen:    outLenU32,
 		}
 	}
 
-	hintStreamData, sOffset, oOffset := buildLinearizationHintTables(
+	hintStreamData, sOffset, oOffset, err := buildLinearizationHintTables(
 		offs[firstPageObjNum],
 		pageNewBlocks,
 		pageLens,
@@ -697,6 +751,9 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		groupLens,
 		outlineHint,
 	)
+	if err != nil {
+		return nil, err
+	}
 	hintObjBytes := buildHintStreamObject(hintObjNum, hintStreamData, sOffset, oOffset)
 	hintLen := int64(len(hintObjBytes))
 
@@ -717,26 +774,27 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		cursor += int64(len(objBytes[n]))
 	}
 
-	// Part 11: Main Cross-Reference Table (object 0 + remaining objects
-	// hintObjNum+1..totalObjs), trailer, startxref <firstXrefOff>, %%EOF.
+	// Part 11: Main Cross-Reference Table as a single contiguous subsection
+	// "0 M" covering object 0 (free) + objects 1..M-1 (Parts 7, 8, 9), followed
+	// by trailer, startxref <firstXrefOff>, %%EOF (ISO 32000-1 §F.2.10).
 	mainXrefOff := cursor
 	var mainTail bytes.Buffer
-	const mainHdr = "xref\n0 1\n"
+	mainHdr := fmt.Sprintf("xref\n0 %d\n", firstPageStartObj)
 	// Per ISO 32000-1 Table F.1, /T is the offset of whitespace immediately
 	// preceding the first entry (object 0) in the main cross-reference table.
 	mainT := mainXrefOff + int64(len(mainHdr)) - 1
 	mainTail.WriteString(mainHdr)
 	mainTail.WriteString("0000000000 65535 f \n")
-	if totalObjs > hintObjNum {
-		fmt.Fprintf(&mainTail, "%d %d\n", hintObjNum+1, totalObjs-hintObjNum)
-		for n := hintObjNum + 1; n <= totalObjs; n++ {
-			fmt.Fprintf(&mainTail, "%010d 00000 n \n", offs[n])
-		}
+	for n := 1; n < firstPageStartObj; n++ {
+		fmt.Fprintf(&mainTail, "%010d 00000 n \n", offs[n])
 	}
 	fmt.Fprintf(&mainTail, "trailer\n<< /Size %d >>\nstartxref\n%d\n%%%%EOF\n", totalObjs+1, firstXrefOff)
 	mainTailBytes := mainTail.Bytes()
 
 	exactFileLen := mainXrefOff + int64(len(mainTailBytes))
+	if _, err := checkHintUint32("fileLength", exactFileLen); err != nil {
+		return nil, err
+	}
 
 	// Pass 2: Assemble final linearized PDF with exact patched values.
 	linDictFinal := formatLinDict(
@@ -857,6 +915,13 @@ type linGenericHint struct {
 	groupLen    uint32
 }
 
+func checkHintUint32(name string, v int64) (uint32, error) {
+	if v < 0 || v > math.MaxUint32 {
+		return 0, fmt.Errorf("gopdf: linearize: hint %s (%d) exceeds uint32 range", name, v)
+	}
+	return uint32(v), nil
+}
+
 func buildLinearizationHintTables(
 	firstPageOffset int64,
 	pageNewBlocks [][]int,
@@ -869,7 +934,11 @@ func buildLinearizationHintTables(
 	nSharedFirstPage int,
 	groupLens []int64,
 	outlineHint *linGenericHint,
-) (rawHintData []byte, sharedTableOffset int, outlineTableOffset int) {
+) (rawHintData []byte, sharedTableOffset int, outlineTableOffset int, err error) {
+	firstPageOffU32, err := checkHintUint32("firstPageOffset", firstPageOffset)
+	if err != nil {
+		return nil, 0, -1, err
+	}
 	numPages := len(pageNewBlocks)
 	nObjs := make([]int64, numPages)
 	for p, blk := range pageNewBlocks {
@@ -877,15 +946,43 @@ func buildLinearizationHintTables(
 	}
 
 	minNObj, maxNObj := linMinMaxInt64(nObjs)
+	minNObjU32, err := checkHintUint32("minNObj", minNObj)
+	if err != nil {
+		return nil, 0, -1, err
+	}
+	if _, err := checkHintUint32("maxNObj", maxNObj); err != nil {
+		return nil, 0, -1, err
+	}
 	nbDeltaNObj := linBitsNeeded(uint64(maxNObj - minNObj))
 
 	minPLen, maxPLen := linMinMaxInt64(pageLens)
+	minPLenU32, err := checkHintUint32("minPageLen", minPLen)
+	if err != nil {
+		return nil, 0, -1, err
+	}
+	if _, err := checkHintUint32("maxPageLen", maxPLen); err != nil {
+		return nil, 0, -1, err
+	}
 	nbDeltaPLen := linBitsNeeded(uint64(maxPLen - minPLen))
 
 	minCOff, maxCOff := linMinMaxInt64(contentOffs)
+	minCOffU32, err := checkHintUint32("minContentOffset", minCOff)
+	if err != nil {
+		return nil, 0, -1, err
+	}
+	if _, err := checkHintUint32("maxContentOffset", maxCOff); err != nil {
+		return nil, 0, -1, err
+	}
 	nbDeltaCOff := linBitsNeeded(uint64(maxCOff - minCOff))
 
 	minCLen, maxCLen := linMinMaxInt64(contentLens)
+	minCLenU32, err := checkHintUint32("minContentLen", minCLen)
+	if err != nil {
+		return nil, 0, -1, err
+	}
+	if _, err := checkHintUint32("maxContentLen", maxCLen); err != nil {
+		return nil, 0, -1, err
+	}
 	nbDeltaCLen := linBitsNeeded(uint64(maxCLen - minCLen))
 
 	maxNShared := 0
@@ -897,6 +994,14 @@ func buildLinearizationHintTables(
 	nbNShared := linBitsNeeded(uint64(maxNShared))
 
 	nSharedTotal := len(groupLens)
+	nSharedFirstU32, err := checkHintUint32("nSharedFirstPage", int64(nSharedFirstPage))
+	if err != nil {
+		return nil, 0, -1, err
+	}
+	nSharedTotalU32, err := checkHintUint32("nSharedTotal", int64(nSharedTotal))
+	if err != nil {
+		return nil, 0, -1, err
+	}
 	nbSharedID := 0
 	if nSharedTotal > 1 {
 		nbSharedID = linBitsNeeded(uint64(nSharedTotal - 1))
@@ -907,19 +1012,19 @@ func buildLinearizationHintTables(
 	var bw linBitWriter
 
 	// Table F.3 — Page Offset Hint Table Header (36 bytes).
-	bw.writeUint32(uint32(minNObj))         // Item 1: least objects in a page
-	bw.writeUint32(uint32(firstPageOffset)) // Item 2: location of first page object
-	bw.writeUint16(uint16(nbDeltaNObj))     // Item 3: bits for delta objects per page
-	bw.writeUint32(uint32(minPLen))         // Item 4: least length of a page
-	bw.writeUint16(uint16(nbDeltaPLen))     // Item 5: bits for delta page length
-	bw.writeUint32(uint32(minCOff))         // Item 6: least offset of content stream
-	bw.writeUint16(uint16(nbDeltaCOff))     // Item 7: bits for delta content offset
-	bw.writeUint32(uint32(minCLen))         // Item 8: least content stream length
-	bw.writeUint16(uint16(nbDeltaCLen))     // Item 9: bits for delta content length
-	bw.writeUint16(uint16(nbNShared))       // Item 10: bits for number of shared refs
-	bw.writeUint16(uint16(nbSharedID))      // Item 11: bits for greatest shared ID
-	bw.writeUint16(0)                       // Item 12: bits for numerator (0)
-	bw.writeUint16(4)                       // Item 13: denominator (4)
+	bw.writeUint32(minNObjU32)          // Item 1: least objects in a page
+	bw.writeUint32(firstPageOffU32)     // Item 2: location of first page object
+	bw.writeUint16(uint16(nbDeltaNObj)) // Item 3: bits for delta objects per page
+	bw.writeUint32(minPLenU32)          // Item 4: least length of a page
+	bw.writeUint16(uint16(nbDeltaPLen)) // Item 5: bits for delta page length
+	bw.writeUint32(minCOffU32)          // Item 6: least offset of content stream
+	bw.writeUint16(uint16(nbDeltaCOff)) // Item 7: bits for delta content offset
+	bw.writeUint32(minCLenU32)          // Item 8: least content stream length
+	bw.writeUint16(uint16(nbDeltaCLen)) // Item 9: bits for delta content length
+	bw.writeUint16(uint16(nbNShared))   // Item 10: bits for number of shared refs
+	bw.writeUint16(uint16(nbSharedID))  // Item 11: bits for greatest shared ID
+	bw.writeUint16(0)                   // Item 12: bits for numerator (0)
+	bw.writeUint16(4)                   // Item 13: denominator (4)
 
 	// Table F.4 — Page Offset Hint Table Per-Page Entries (each array byte-aligned).
 	if nbDeltaNObj > 0 {
@@ -966,15 +1071,22 @@ func buildLinearizationHintTables(
 
 	// Table F.5 — Shared Object Hint Table Header (24 bytes).
 	minGLen, maxGLen := linMinMaxInt64(groupLens)
+	minGLenU32, err := checkHintUint32("minGroupLen", minGLen)
+	if err != nil {
+		return nil, 0, -1, err
+	}
+	if _, err := checkHintUint32("maxGroupLen", maxGLen); err != nil {
+		return nil, 0, -1, err
+	}
 	nbDeltaGLen := linBitsNeeded(uint64(maxGLen - minGLen))
 
-	bw.writeUint32(firstSharedObj)           // Item 1: first shared object number in Part 8
-	bw.writeUint32(firstSharedOffAdj)        // Item 2: adjusted offset of first shared object in Part 8
-	bw.writeUint32(uint32(nSharedFirstPage)) // Item 3: number of shared entries for first page
-	bw.writeUint32(uint32(nSharedTotal))     // Item 4: total number of shared object entries
-	bw.writeUint16(0)                        // Item 5: bits for objects per group (0 => 1 obj/group)
-	bw.writeUint32(uint32(minGLen))          // Item 6: least length of a shared object group
-	bw.writeUint16(uint16(nbDeltaGLen))      // Item 7: bits for delta group length
+	bw.writeUint32(firstSharedObj)      // Item 1: first shared object number in Part 8
+	bw.writeUint32(firstSharedOffAdj)   // Item 2: adjusted offset of first shared object in Part 8
+	bw.writeUint32(nSharedFirstU32)     // Item 3: number of shared entries for first page
+	bw.writeUint32(nSharedTotalU32)     // Item 4: total number of shared object entries
+	bw.writeUint16(0)                   // Item 5: bits for objects per group (0 => 1 obj/group)
+	bw.writeUint32(minGLenU32)          // Item 6: least length of a shared object group
+	bw.writeUint16(uint16(nbDeltaGLen)) // Item 7: bits for delta group length
 
 	// Table F.6 — Shared Object Hint Table Per-Group Entries.
 	if nbDeltaGLen > 0 {
@@ -998,7 +1110,7 @@ func buildLinearizationHintTables(
 		bw.writeUint32(outlineHint.groupLen)
 	}
 
-	return bw.buf.Bytes(), sharedTableOffset, outlineTableOffset
+	return bw.buf.Bytes(), sharedTableOffset, outlineTableOffset, nil
 }
 
 func buildHintStreamObject(objNum int, raw []byte, sOffset, oOffset int) []byte {

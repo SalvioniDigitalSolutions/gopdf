@@ -1,5 +1,7 @@
 package gopdf
 
+import "math"
+
 // Mesh shadings.
 //
 // The four kinds a gradient cannot express: triangles with a colour at
@@ -60,8 +62,9 @@ func (rn *renderer) shadeMesh(gs *renderState, d Dict, stm *rawStream,
 		}
 		tris = m.freeTriangles()
 	case 5:
+		const maxMeshVerticesPerRow = 65536
 		perRow := intOr(rn.r, d["VerticesPerRow"], 0)
-		if perRow < 2 {
+		if perRow < 2 || perRow > maxMeshVerticesPerRow {
 			return false
 		}
 		tris = m.latticeTriangles(perRow)
@@ -194,9 +197,16 @@ func (m *meshReader) freeTriangles() [][3]meshVertex {
 // latticeTriangles reads a type 5 mesh: rows of vertices of a fixed
 // length, each pair of rows making a strip of triangles.
 func (m *meshReader) latticeTriangles(perRow int) [][3]meshVertex {
+	if perRow < 2 || perRow > maxMeshTriangles {
+		return nil
+	}
 	var rows [][]meshVertex
-	for !m.done && len(rows)*perRow < maxMeshTriangles {
-		row := make([]meshVertex, 0, perRow)
+	rowCap := perRow
+	if rowCap > 1024 {
+		rowCap = 1024
+	}
+	for !m.done && len(rows) < maxMeshTriangles/perRow {
+		row := make([]meshVertex, 0, rowCap)
 		for i := 0; i < perRow; i++ {
 			v := m.vertex()
 			if m.done {
@@ -364,6 +374,9 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 	var dev [3]meshVertex
 	for i, v := range t {
 		x, y := gs.ctm.apply(v.x, v.y)
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) {
+			return
+		}
 		dev[i] = meshVertex{x: x, y: y, rgb: v.rgb}
 	}
 	minX, minY := dev[0].x, dev[0].y
@@ -372,8 +385,11 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 		minX, maxX = minF(minX, v.x), maxF(maxX, v.x)
 		minY, maxY = minF(minY, v.y), maxF(maxY, v.y)
 	}
-	x0, y0 := int(minX)-1, int(minY)-1
-	x1, y1 := int(maxX)+2, int(maxY)+2
+	if maxX < 0 || minX >= float64(rn.w) || maxY < 0 || minY >= float64(rn.h) {
+		return
+	}
+	x0, y0 := int(math.Max(0, minX))-1, int(math.Max(0, minY))-1
+	x1, y1 := int(math.Min(float64(rn.w), maxX))+2, int(math.Min(float64(rn.h), maxY))+2
 	if x0 < 0 {
 		x0 = 0
 	}

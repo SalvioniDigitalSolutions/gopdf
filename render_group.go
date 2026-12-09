@@ -69,12 +69,15 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		// An isolated group starts from nothing. A knockout group that
 		// is not isolated starts from the page, which is what it knocks
 		// out of; the copy is what lets each operation cover the last.
-		dst:        rn.groupCanvas(kind),
-		baseCTM:    rn.baseCTM,
-		maskDepth:  rn.maskDepth,
-		groupDepth: rn.groupDepth + 1,
-		hidden:     rn.hidden,
-		text:       textRenderer{fonts: rn.text.fonts, info: rn.text.info},
+		dst:             rn.groupCanvas(kind),
+		baseCTM:         rn.baseCTM,
+		maskDepth:       rn.maskDepth,
+		groupDepth:      rn.groupDepth + 1,
+		hidden:          rn.hidden,
+		text:            textRenderer{fonts: rn.text.fonts, info: rn.text.info},
+		activeForms:     rn.activeForms,
+		activePatterns:  rn.activePatterns,
+		formInvocations: rn.formInvocations,
 	}
 	// Inside the group the alpha is spent once on the way out, so the
 	// contents are drawn at full strength.

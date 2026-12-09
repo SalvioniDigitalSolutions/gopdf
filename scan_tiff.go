@@ -21,9 +21,10 @@ import (
 // BigTIFF, PNG, JPEG with EXIF orientation).
 
 const (
-	tiffMaxPages = 10000
-	tiffMaxDim   = 65536
-	tiffMaxPix   = 1 << 28 // ~268 megapixels cap per page
+	tiffMaxPages    = 10000
+	tiffMaxDim      = 65536
+	tiffMaxPix      = 1 << 28 // ~268 megapixels cap per page
+	tiffMaxTotalPix = 1 << 29 // ~536 megapixels cumulative cap across all pages
 )
 
 // TIFF tag IDs (TIFF 6.0 specification).
@@ -358,6 +359,7 @@ func decodeTIFFPages(data []byte) ([]*image.NRGBA, []float64, error) {
 	visited := make(map[uint64]bool)
 	var pages []*image.NRGBA
 	var dpis []float64
+	var totalPix uint64
 
 	for ifdOff != 0 {
 		if visited[ifdOff] {
@@ -381,10 +383,19 @@ func decodeTIFFPages(data []byte) ([]*image.NRGBA, []float64, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		img, dpi, err := decodeTIFFIFD(data, bo, entries)
+		var remPix uint64
+		if totalPix < tiffMaxTotalPix {
+			remPix = tiffMaxTotalPix - totalPix
+		}
+		pageCap := uint64(tiffMaxPix)
+		if remPix < pageCap {
+			pageCap = remPix
+		}
+		img, dpi, err := decodeTIFFIFDWithCap(data, bo, entries, pageCap)
 		if err != nil {
 			return nil, nil, fmt.Errorf("tiff page %d: %w", len(pages)+1, err)
 		}
+		totalPix += uint64(img.Bounds().Dx()) * uint64(img.Bounds().Dy())
 		pages = append(pages, img)
 		dpis = append(dpis, dpi)
 		ifdOff = nextIFD
@@ -396,11 +407,16 @@ func decodeTIFFPages(data []byte) ([]*image.NRGBA, []float64, error) {
 }
 
 func decodeTIFFIFD(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDEntry) (*image.NRGBA, float64, error) {
-	imgW := int(tiffGetUint(entries, bo, tiffTagImageWidth, 0))
-	imgH := int(tiffGetUint(entries, bo, tiffTagImageLength, 0))
-	if imgW <= 0 || imgH <= 0 || imgW > tiffMaxDim || imgH > tiffMaxDim || uint64(imgW)*uint64(imgH) > tiffMaxPix {
-		return nil, 0, fmt.Errorf("invalid image dimensions %dx%d", imgW, imgH)
+	return decodeTIFFIFDWithCap(data, bo, entries, tiffMaxPix)
+}
+
+func decodeTIFFIFDWithCap(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDEntry, pageCap uint64) (*image.NRGBA, float64, error) {
+	rawImgW := tiffGetUint(entries, bo, tiffTagImageWidth, 0)
+	rawImgH := tiffGetUint(entries, bo, tiffTagImageLength, 0)
+	if rawImgW == 0 || rawImgH == 0 || rawImgW > tiffMaxDim || rawImgH > tiffMaxDim || uint64(rawImgW)*uint64(rawImgH) > pageCap {
+		return nil, 0, fmt.Errorf("invalid image dimensions %dx%d", rawImgW, rawImgH)
 	}
+	imgW, imgH := int(rawImgW), int(rawImgH)
 
 	comp := tiffGetUint(entries, bo, tiffTagCompression, tiffCompNone)
 	defPhoto := uint32(tiffPhotoBlackIsZero)
@@ -471,11 +487,111 @@ func decodeTIFFIFD(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDE
 
 	dpi := tiffExtractDPI(entries, bo)
 
-	// Determine tile-based vs strip-based layout (using uint64 for BigTIFF).
-	tileW := int(tiffGetUint(entries, bo, tiffTagTileWidth, 0))
-	tileH := int(tiffGetUint(entries, bo, tiffTagTileLength, 0))
+	// Validate compression and predictor before allocating pixel buffers.
+	switch comp {
+	case tiffCompNone, tiffCompLZW, tiffCompJPEG, tiffCompDeflate, tiffCompDeflateOld, tiffCompPackBits:
+	case tiffCompCCITT1D, tiffCompCCITTG3, tiffCompCCITTG4:
+		if bps != 1 || spp != 1 {
+			return nil, 0, fmt.Errorf("CCITT compression %d requires 1-bit 1-sample image, got bps=%d spp=%d", comp, bps, spp)
+		}
+	default:
+		return nil, 0, fmt.Errorf("unsupported compression %d", comp)
+	}
+	if comp != tiffCompJPEG {
+		if predictor != 1 && predictor != 2 {
+			return nil, 0, fmt.Errorf("unsupported Predictor %d", predictor)
+		}
+		if predictor == 2 && bps != 8 && bps != 16 {
+			return nil, 0, fmt.Errorf("TIFF horizontal predictor unsupported for %d bps", bps)
+		}
+	}
+
+	// Determine tile-based vs strip-based layout (using uint64 for BigTIFF)
+	// and validate tags, dimensions, and chunk bounds before allocating dst.
+	rawTileW := tiffGetUint(entries, bo, tiffTagTileWidth, 0)
+	rawTileH := tiffGetUint(entries, bo, tiffTagTileLength, 0)
 	tileOffsets, hasTileOff := tiffGetUint64s(entries, bo, tiffTagTileOffsets)
 	tileCounts, _ := tiffGetUint64s(entries, bo, tiffTagTileByteCounts)
+
+	isTiled := hasTileOff && (rawTileW > 0 || rawTileH > 0)
+	var (
+		tileW, tileH                 int
+		tilesAcross, tilesDown       int
+		tilesPerPlane                int
+		stripOffsets, stripCounts    []uint64
+		rowsPerStrip, stripsPerPlane int
+	)
+	var totalRawBytes uint64
+	if isTiled {
+		if rawTileW == 0 || rawTileH == 0 || rawTileW > tiffMaxDim || rawTileH > tiffMaxDim ||
+			uint64(rawTileW)*uint64(rawTileH) > tiffMaxPix {
+			return nil, 0, fmt.Errorf("invalid tile dimensions %dx%d", rawTileW, rawTileH)
+		}
+		tileW, tileH = int(rawTileW), int(rawTileH)
+		tilesAcross = (imgW + tileW - 1) / tileW
+		tilesDown = (imgH + tileH - 1) / tileH
+		tilesPerPlane64 := int64(tilesAcross) * int64(tilesDown)
+		needTiles := tilesPerPlane64
+		if planar == 2 && spp > 1 {
+			needTiles = tilesPerPlane64 * int64(spp)
+		}
+		if int64(len(tileOffsets)) < needTiles {
+			if planar == 2 && spp > 1 {
+				return nil, 0, errors.New("insufficient planar tile offsets")
+			}
+			return nil, 0, errors.New("insufficient tile offsets")
+		}
+		tilesPerPlane = int(tilesPerPlane64)
+		for i := 0; i < int(needTiles); i++ {
+			chunk, err := sliceTIFFChunk(data, tileOffsets, tileCounts, i)
+			if err != nil {
+				return nil, 0, err
+			}
+			totalRawBytes += uint64(len(chunk))
+		}
+	} else {
+		var hasStripOff bool
+		stripOffsets, hasStripOff = tiffGetUint64s(entries, bo, tiffTagStripOffsets)
+		if !hasStripOff || len(stripOffsets) == 0 {
+			return nil, 0, errors.New("missing StripOffsets and TileOffsets")
+		}
+		stripCounts, _ = tiffGetUint64s(entries, bo, tiffTagStripByteCounts)
+		rawRPS := tiffGetUint(entries, bo, tiffTagRowsPerStrip, uint32(imgH))
+		if rawRPS == 0 || rawRPS > uint32(imgH) {
+			rowsPerStrip = imgH
+		} else {
+			rowsPerStrip = int(rawRPS)
+		}
+		stripsPerPlane = (imgH + rowsPerStrip - 1) / rowsPerStrip
+		needStrips := int64(stripsPerPlane)
+		if planar == 2 && spp > 1 {
+			needStrips = int64(stripsPerPlane) * int64(spp)
+		}
+		if int64(len(stripOffsets)) < needStrips {
+			if planar == 2 && spp > 1 {
+				return nil, 0, errors.New("insufficient planar strip offsets")
+			}
+			return nil, 0, errors.New("insufficient strip offsets")
+		}
+		for i := 0; i < int(needStrips); i++ {
+			chunk, err := sliceTIFFChunk(data, stripOffsets, stripCounts, i)
+			if err != nil {
+				return nil, 0, err
+			}
+			totalRawBytes += uint64(len(chunk))
+		}
+	}
+	if comp == tiffCompNone && uint64(imgW)*uint64(imgH) > 1<<20 {
+		minExpected := ((uint64(imgW)*uint64(bps)*uint64(spp) + 7) / 8) * uint64(imgH)
+		if totalRawBytes == 0 || totalRawBytes < minExpected/4 {
+			return nil, 0, errors.New("truncated uncompressed TIFF image data")
+		}
+	}
+
+	elemBytes := 1
+	if bps > 8 {
+		elemBytes = 2
+	}
 
 	dst := image.NewNRGBA(image.Rect(0, 0, imgW, imgH))
 	// Initialize alpha to opaque so planar writes only need to fill channels.
@@ -498,20 +614,13 @@ func decodeTIFFIFD(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDE
 		return buf, nil
 	}
 
-	if hasTileOff && tileW > 0 && tileH > 0 {
-		tilesAcross := (imgW + tileW - 1) / tileW
-		tilesDown := (imgH + tileH - 1) / tileH
-		tilesPerPlane := tilesAcross * tilesDown
-
+	if isTiled {
 		if planar == 2 && spp > 1 {
-			if len(tileOffsets) < tilesPerPlane*spp {
-				return nil, 0, errors.New("insufficient planar tile offsets")
-			}
 			// Decode all planes into per-plane buffers then combine.
 			planes := make([][]byte, spp)
 			rowBytes1 := (tileW*bps + 7) / 8
 			for p := 0; p < spp; p++ {
-				planes[p] = make([]byte, imgW*imgH*2) // store up to 16-bit sample per pixel
+				planes[p] = make([]byte, imgW*imgH*elemBytes)
 				for ty := 0; ty < tilesDown; ty++ {
 					for tx := 0; tx < tilesAcross; tx++ {
 						ti := p*tilesPerPlane + ty*tilesAcross + tx
@@ -524,22 +633,19 @@ func decodeTIFFIFD(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDE
 							if err != nil {
 								return nil, 0, err
 							}
-							copyJPEGPlaneTile(planes[p], imgW, imgH, tx*tileW, ty*tileH, tileW, tileH, jimg)
+							copyJPEGPlaneTile(planes[p], imgW, imgH, tx*tileW, ty*tileH, tileW, tileH, jimg, elemBytes)
 							continue
 						}
 						buf, err := decChunk(raw, tileW, tileH, 1)
 						if err != nil {
 							return nil, 0, err
 						}
-						copyPlaneTile(planes[p], imgW, imgH, tx*tileW, ty*tileH, buf, tileW, tileH, bps, rowBytes1, bo)
+						copyPlaneTile(planes[p], imgW, imgH, tx*tileW, ty*tileH, buf, tileW, tileH, bps, rowBytes1, elemBytes, bo)
 					}
 				}
 			}
-			combinePlanesToNRGBA(dst, planes, imgW, imgH, bps, spp, photo, colorMap, extraSamples)
+			combinePlanesToNRGBA(dst, planes, imgW, imgH, bps, spp, elemBytes, photo, colorMap, extraSamples)
 		} else {
-			if len(tileOffsets) < tilesPerPlane {
-				return nil, 0, errors.New("insufficient tile offsets")
-			}
 			for ty := 0; ty < tilesDown; ty++ {
 				for tx := 0; tx < tilesAcross; tx++ {
 					ti := ty*tilesAcross + tx
@@ -564,25 +670,11 @@ func decodeTIFFIFD(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDE
 			}
 		}
 	} else {
-		stripOffsets, hasStripOff := tiffGetUint64s(entries, bo, tiffTagStripOffsets)
-		if !hasStripOff || len(stripOffsets) == 0 {
-			return nil, 0, errors.New("missing StripOffsets and TileOffsets")
-		}
-		stripCounts, _ := tiffGetUint64s(entries, bo, tiffTagStripByteCounts)
-		rowsPerStrip := int(tiffGetUint(entries, bo, tiffTagRowsPerStrip, uint32(imgH)))
-		if rowsPerStrip <= 0 || rowsPerStrip > imgH {
-			rowsPerStrip = imgH
-		}
-		stripsPerPlane := (imgH + rowsPerStrip - 1) / rowsPerStrip
-
 		if planar == 2 && spp > 1 {
-			if len(stripOffsets) < stripsPerPlane*spp {
-				return nil, 0, errors.New("insufficient planar strip offsets")
-			}
 			planes := make([][]byte, spp)
 			rowBytes1 := (imgW*bps + 7) / 8
 			for p := 0; p < spp; p++ {
-				planes[p] = make([]byte, imgW*imgH*2)
+				planes[p] = make([]byte, imgW*imgH*elemBytes)
 				for si := 0; si < stripsPerPlane; si++ {
 					y0 := si * rowsPerStrip
 					sh := min(rowsPerStrip, imgH-y0)
@@ -596,21 +688,18 @@ func decodeTIFFIFD(data []byte, bo binary.ByteOrder, entries map[uint16]tiffIFDE
 						if err != nil {
 							return nil, 0, err
 						}
-						copyJPEGPlaneTile(planes[p], imgW, imgH, 0, y0, imgW, sh, jimg)
+						copyJPEGPlaneTile(planes[p], imgW, imgH, 0, y0, imgW, sh, jimg, elemBytes)
 						continue
 					}
 					buf, err := decChunk(raw, imgW, sh, 1)
 					if err != nil {
 						return nil, 0, err
 					}
-					copyPlaneTile(planes[p], imgW, imgH, 0, y0, buf, imgW, sh, bps, rowBytes1, bo)
+					copyPlaneTile(planes[p], imgW, imgH, 0, y0, buf, imgW, sh, bps, rowBytes1, elemBytes, bo)
 				}
 			}
-			combinePlanesToNRGBA(dst, planes, imgW, imgH, bps, spp, photo, colorMap, extraSamples)
+			combinePlanesToNRGBA(dst, planes, imgW, imgH, bps, spp, elemBytes, photo, colorMap, extraSamples)
 		} else {
-			if len(stripOffsets) < stripsPerPlane {
-				return nil, 0, errors.New("insufficient strip offsets")
-			}
 			for si := 0; si < stripsPerPlane; si++ {
 				y0 := si * rowsPerStrip
 				sh := min(rowsPerStrip, imgH-y0)
@@ -722,12 +811,24 @@ func combineTIFFJPEGStream(tables, payload []byte) []byte {
 	return out
 }
 
+func decodeBoundedJPEG(data []byte) (image.Image, error) {
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > tiffMaxDim || cfg.Height > tiffMaxDim ||
+		uint64(cfg.Width)*uint64(cfg.Height) > tiffMaxPix {
+		return nil, fmt.Errorf("JPEG dimensions %dx%d exceed safety limit", cfg.Width, cfg.Height)
+	}
+	return jpeg.Decode(bytes.NewReader(data))
+}
+
 func decodeTIFFJPEGChunk(jpegTables, raw []byte) (image.Image, error) {
 	stream := combineTIFFJPEGStream(jpegTables, raw)
-	img, err := jpeg.Decode(bytes.NewReader(stream))
+	img, err := decodeBoundedJPEG(stream)
 	if err != nil && len(jpegTables) > 0 {
 		// Fallback in case the strip/tile is already a self-contained JPEG.
-		if img2, err2 := jpeg.Decode(bytes.NewReader(raw)); err2 == nil {
+		if img2, err2 := decodeBoundedJPEG(raw); err2 == nil {
 			return img2, nil
 		}
 	}
@@ -770,7 +871,7 @@ func blitTIFFJPEGToNRGBA(dst *image.NRGBA, x0, y0, cw, ch int, src image.Image, 
 	}
 }
 
-func copyJPEGPlaneTile(plane []byte, imgW, imgH, x0, y0, cw, ch int, src image.Image) {
+func copyJPEGPlaneTile(plane []byte, imgW, imgH, x0, y0, cw, ch int, src image.Image, elemBytes int) {
 	if src == nil {
 		return
 	}
@@ -783,16 +884,28 @@ func copyJPEGPlaneTile(plane []byte, imgW, imgH, x0, y0, cw, ch int, src image.I
 		sRow := ly * srcN.Stride
 		for lx := 0; lx < copyW; lx++ {
 			dx := x0 + lx
-			v := uint16(srcN.Pix[sRow+lx*4])
-			po := (dy*imgW + dx) * 2
-			binary.LittleEndian.PutUint16(plane[po:po+2], v)
+			v := srcN.Pix[sRow+lx*4]
+			if elemBytes == 1 {
+				plane[dy*imgW+dx] = v
+			} else {
+				po := (dy*imgW + dx) * 2
+				binary.LittleEndian.PutUint16(plane[po:po+2], uint16(v))
+			}
 		}
 	}
 }
 
 func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder, t4Opts uint32) ([]byte, error) {
-	rowBytes := (w*bps*spp + 7) / 8
-	expected := rowBytes * h
+	if w <= 0 || h <= 0 || w > tiffMaxDim || h > tiffMaxDim || uint64(w)*uint64(h) > tiffMaxPix {
+		return nil, fmt.Errorf("invalid block dimensions %dx%d", w, h)
+	}
+	rowBytesU := (uint64(w)*uint64(bps)*uint64(spp) + 7) / 8
+	expectedU := rowBytesU * uint64(h)
+	const maxTIFFBlockBytes uint64 = 1 << 28
+	if expectedU == 0 || expectedU > maxTIFFBlockBytes {
+		return nil, fmt.Errorf("block size %d exceeds safety limit", expectedU)
+	}
+	expected := int(expectedU)
 
 	switch comp {
 	case tiffCompNone:
@@ -882,6 +995,13 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 }
 
 func readCCITTStream(raw []byte, order ccitt.Order, sf ccitt.SubFormat, w, h, expected int, opts *ccitt.Options) ([]byte, error) {
+	if w <= 0 || h <= 0 || w > tiffMaxDim || h > tiffMaxDim || uint64(w)*uint64(h) > tiffMaxPix {
+		return nil, fmt.Errorf("ccitt: invalid dimensions %dx%d", w, h)
+	}
+	expectedU := ((uint64(w) + 7) / 8) * uint64(h)
+	if expected <= 0 || uint64(expected) != expectedU || expectedU > maxDecodedStream {
+		return nil, fmt.Errorf("ccitt: output size %d exceeds safety limit", expected)
+	}
 	r := ccitt.NewReader(bytes.NewReader(raw), order, sf, w, h, opts)
 	out := make([]byte, expected)
 	n, err := io.ReadFull(r, out)
@@ -1036,6 +1156,14 @@ var tiffCCITTBlackTree = [...][2]int16{
 // EOL codes, each scanline padded to a byte boundary) into MSB-first packed
 // 1-bit scanlines where white=0 and black=1.
 func decodeTIFFCCITT1D(raw []byte, w, h int, lsbFirst bool) ([]byte, error) {
+	if w <= 0 || h <= 0 || w > tiffMaxDim || h > tiffMaxDim || uint64(w)*uint64(h) > tiffMaxPix {
+		return nil, fmt.Errorf("CCITT 1D: invalid dimensions %dx%d", w, h)
+	}
+	rowBytesU := (uint64(w) + 7) / 8
+	expectedU := rowBytesU * uint64(h)
+	if expectedU == 0 || expectedU > maxDecodedStream {
+		return nil, fmt.Errorf("CCITT 1D: output size %d exceeds safety limit", expectedU)
+	}
 	src := raw
 	if lsbFirst {
 		src = make([]byte, len(raw))
@@ -1043,10 +1171,10 @@ func decodeTIFFCCITT1D(raw []byte, w, h int, lsbFirst bool) ([]byte, error) {
 			src[i] = bits.Reverse8(b)
 		}
 	}
-	rowBytes := (w + 7) / 8
-	out := make([]byte, rowBytes*h)
-	bitPos := 0
-	totalBits := len(src) * 8
+	rowBytes := int(rowBytesU)
+	out := make([]byte, int(expectedU))
+	var bitPos int64
+	totalBits := int64(len(src)) * 8
 
 	readRun := func(black bool) (int, error) {
 		tree := tiffCCITTWhiteTree[:]
@@ -1060,7 +1188,7 @@ func decodeTIFFCCITT1D(raw []byte, w, h int, lsbFirst bool) ([]byte, error) {
 				if bitPos >= totalBits {
 					return 0, errors.New("CCITT 1D: unexpected EOF")
 				}
-				b := (src[bitPos>>3] >> uint(7-(bitPos&7))) & 1
+				b := (src[int(bitPos>>3)] >> uint(7-(bitPos&7))) & 1
 				bitPos++
 				state = tree[state][b]
 				if state < 0 {
@@ -1144,7 +1272,7 @@ func unpackTIFFRectToNRGBA(dst *image.NRGBA, x0, y0, cw, ch int, buf []byte,
 	}
 }
 
-func copyPlaneTile(plane []byte, imgW, imgH, x0, y0 int, buf []byte, cw, ch, bps, rowBytes int, bo binary.ByteOrder) {
+func copyPlaneTile(plane []byte, imgW, imgH, x0, y0 int, buf []byte, cw, ch, bps, rowBytes, elemBytes int, bo binary.ByteOrder) {
 	for ly := 0; ly < ch; ly++ {
 		dy := y0 + ly
 		if dy >= imgH {
@@ -1160,22 +1288,33 @@ func copyPlaneTile(plane []byte, imgW, imgH, x0, y0 int, buf []byte, cw, ch, bps
 				break
 			}
 			v := readTIFFSample(buf, srcRowOff, lx, bps, bo)
-			po := (dy*imgW + dx) * 2
-			binary.LittleEndian.PutUint16(plane[po:po+2], v)
+			if elemBytes == 1 {
+				plane[dy*imgW+dx] = byte(v)
+			} else {
+				po := (dy*imgW + dx) * 2
+				binary.LittleEndian.PutUint16(plane[po:po+2], v)
+			}
 		}
 	}
 }
 
-func combinePlanesToNRGBA(dst *image.NRGBA, planes [][]byte, imgW, imgH, bps, spp int,
+func combinePlanesToNRGBA(dst *image.NRGBA, planes [][]byte, imgW, imgH, bps, spp, elemBytes int,
 	photo uint32, colorMap []uint16, extraSamples []uint32) {
 	premultAlpha := len(extraSamples) > 0 && extraSamples[0] == 1
 	for y := 0; y < imgH; y++ {
 		dstRow := y * dst.Stride
 		for x := 0; x < imgW; x++ {
-			po := (y*imgW + x) * 2
 			var s [4]uint16
-			for c := 0; c < spp; c++ {
-				s[c] = binary.LittleEndian.Uint16(planes[c][po : po+2])
+			if elemBytes == 1 {
+				po := y*imgW + x
+				for c := 0; c < spp; c++ {
+					s[c] = uint16(planes[c][po])
+				}
+			} else {
+				po := (y*imgW + x) * 2
+				for c := 0; c < spp; c++ {
+					s[c] = binary.LittleEndian.Uint16(planes[c][po : po+2])
+				}
 			}
 			r, g, b, a := tiffSamplesToNRGBA(s, bps, spp, photo, colorMap, premultAlpha)
 			do := dstRow + x*4
@@ -1285,6 +1424,16 @@ func tiffSamplesToNRGBA(s [4]uint16, bps, spp int, photo uint32, colorMap []uint
 		r = uint8(((255 - c) * (255 - k)) / 255)
 		g = uint8(((255 - m) * (255 - k)) / 255)
 		b = uint8(((255 - y) * (255 - k)) / 255)
+	case tiffPhotoYCbCr:
+		y := float64(scaleSampleToByte(s[0], bps))
+		cb := float64(scaleSampleToByte(s[1], bps)) - 128.0
+		cr := float64(scaleSampleToByte(s[2], bps)) - 128.0
+		r = clampByte(y + 1.402*cr)
+		g = clampByte(y - 0.344136*cb - 0.714136*cr)
+		b = clampByte(y + 1.772*cb)
+		if spp >= 4 {
+			a = scaleSampleToByte(s[3], bps)
+		}
 	default:
 		v := scaleSampleToByte(s[0], bps)
 		r, g, b = v, v, v
@@ -1343,6 +1492,14 @@ func decodeImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
 	}
 	// PNG magic: \x89PNG\r\n\x1a\n
 	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
+		cfg, err := png.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, fmt.Errorf("png decode: %w", err)
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > tiffMaxDim || cfg.Height > tiffMaxDim ||
+			uint64(cfg.Width)*uint64(cfg.Height) > tiffMaxPix {
+			return nil, nil, fmt.Errorf("png decode: image dimensions %dx%d exceed safety limit", cfg.Width, cfg.Height)
+		}
 		img, err := png.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, nil, fmt.Errorf("png decode: %w", err)
@@ -1351,6 +1508,14 @@ func decodeImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
 	}
 	// JPEG magic: FF D8 FF
 	if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, nil, fmt.Errorf("jpeg decode: %w", err)
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > tiffMaxDim || cfg.Height > tiffMaxDim ||
+			uint64(cfg.Width)*uint64(cfg.Height) > tiffMaxPix {
+			return nil, nil, fmt.Errorf("jpeg decode: image dimensions %dx%d exceed safety limit", cfg.Width, cfg.Height)
+		}
 		img, err := jpeg.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, nil, fmt.Errorf("jpeg decode: %w", err)
@@ -1374,14 +1539,15 @@ func decodeImageFilePages(path string) ([]*image.NRGBA, []float64, error) {
 
 func extractPNGDPI(data []byte) float64 {
 	pos := 8
-	for pos+12 <= len(data) {
-		length := int(binary.BigEndian.Uint32(data[pos : pos+4]))
+	for pos <= len(data) && 12 <= len(data)-pos {
+		rawLen := binary.BigEndian.Uint32(data[pos : pos+4])
 		chunkType := string(data[pos+4 : pos+8])
 		dataStart := pos + 8
-		dataEnd := dataStart + length
-		if length < 0 || dataEnd+4 > len(data) {
+		if uint64(rawLen)+4 > uint64(len(data)-dataStart) {
 			break
 		}
+		length := int(rawLen)
+		dataEnd := dataStart + length
 		if chunkType == "pHYs" && length == 9 {
 			ppux := binary.BigEndian.Uint32(data[dataStart : dataStart+4])
 			ppuy := binary.BigEndian.Uint32(data[dataStart+4 : dataStart+8])

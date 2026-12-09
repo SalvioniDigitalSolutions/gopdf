@@ -78,21 +78,34 @@ func (r *Reader) Structure() []*StructNode {
 	return s.children(root["K"], 0)
 }
 
+const maxStructNodes = 100000
+
 // structReader walks the tree, remembering where it has been.
 type structReader struct {
-	r     *Reader
-	roles map[string]string
-	seen  map[int]bool
+	r       *Reader
+	roles   map[string]string
+	seen    map[int]bool
+	visited int
 }
 
 func (s *structReader) children(v any, depth int) []*StructNode {
-	if depth > 64 || v == nil {
+	if depth > 64 || v == nil || s.visited >= maxStructNodes {
 		return nil
 	}
+	if ref, ok := v.(Ref); ok {
+		if s.seen[ref.Num] {
+			return nil
+		}
+		s.seen[ref.Num] = true
+	}
+	s.visited++
 	switch t := s.r.resolve(v).(type) {
 	case Array:
 		var out []*StructNode
 		for _, e := range t {
+			if s.visited >= maxStructNodes {
+				break
+			}
 			out = append(out, s.children(e, depth+1)...)
 		}
 		return out
@@ -105,12 +118,6 @@ func (s *structReader) children(v any, depth int) []*StructNode {
 		}
 		if t["S"] == nil {
 			return nil
-		}
-		if ref, ok := v.(Ref); ok {
-			if s.seen[ref.Num] {
-				return nil
-			}
-			s.seen[ref.Num] = true
 		}
 		return []*StructNode{s.node(t, depth)}
 	}

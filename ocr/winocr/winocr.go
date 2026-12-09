@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SalvioniDigitalSolutions/gopdf"
@@ -30,6 +31,8 @@ import (
 const (
 	defaultTimeout    = 2 * time.Minute
 	waitDelayOnCancel = 250 * time.Millisecond
+	maxStdoutBytes    = 64 << 20 // 64 MiB safety cap on PowerShell JSON stdout
+	maxStderrBytes    = 1 << 20  // 1 MiB safety cap on PowerShell stderr
 )
 
 // ErrUnsupportedOS is returned by New on non-Windows operating systems when no
@@ -40,11 +43,14 @@ var ErrUnsupportedOS = errors.New("winocr: Windows OCR is only supported on Wind
 type Options struct {
 	// Binary overrides the PowerShell executable to invoke.
 	//
-	// When empty on Windows, New locates "powershell.exe" (Windows PowerShell
-	// 5.1, which natively projects WinRT types), falling back to "pwsh.exe" /
-	// "pwsh". On non-Windows systems, leaving Binary empty returns
-	// ErrUnsupportedOS; setting a custom Binary allows cross-platform testing
-	// of subprocess plumbing and cancellation against a local mock executable.
+	// When empty on Windows, New locates Windows PowerShell 5.1
+	// (%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe, falling
+	// back to powershell.exe on PATH), which natively projects WinRT types.
+	// PowerShell 7+ (pwsh) is intentionally not used because .NET removed
+	// built-in WinRT type projection. On non-Windows systems, leaving Binary
+	// empty returns ErrUnsupportedOS; setting a custom Binary allows
+	// cross-platform testing of subprocess plumbing and cancellation against a
+	// local mock executable.
 	Binary string
 
 	// Languages specifies preferred OCR languages as BCP-47 tags (e.g. "en-US",
@@ -70,8 +76,8 @@ var (
 )
 
 // Available reports whether native Windows OCR can be invoked on this host.
-// It returns true only on Windows when powershell.exe or pwsh is available on
-// PATH.
+// It returns true only on Windows when Windows PowerShell 5.1 (powershell.exe)
+// is available.
 func Available() bool {
 	if runtime.GOOS != "windows" {
 		return false
@@ -81,14 +87,19 @@ func Available() bool {
 }
 
 func findPowerShell() (string, error) {
-	// Prefer Windows PowerShell 5.1 (powershell.exe) because WinRT
-	// ContentType=WindowsRuntime type projection is built into .NET Framework.
-	for _, candidate := range []string{"powershell.exe", "pwsh.exe", "pwsh"} {
-		if path, err := exec.LookPath(candidate); err == nil {
-			return path, nil
+	// Require Windows PowerShell 5.1 (powershell.exe) because WinRT
+	// ContentType=WindowsRuntime type projection is built into .NET Framework
+	// and was removed in PowerShell 7+ (pwsh).
+	if sysRoot := strings.TrimSpace(os.Getenv("SystemRoot")); sysRoot != "" {
+		pinned := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		if info, err := os.Stat(pinned); err == nil && !info.IsDir() {
+			return pinned, nil
 		}
 	}
-	return "", errors.New("winocr: neither powershell.exe nor pwsh was found on PATH")
+	if path, err := exec.LookPath("powershell.exe"); err == nil {
+		return path, nil
+	}
+	return "", errors.New("winocr: Windows PowerShell 5.1 (powershell.exe) was not found")
 }
 
 // New validates platform support and PowerShell availability and returns a
@@ -351,9 +362,10 @@ func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (g
 	args := e.buildArgs(scriptPath, imgPath)
 	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
 	cmd.WaitDelay = waitDelayOnCancel
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := newLimitedBuffer(maxStdoutBytes)
+	stderr := newLimitedBuffer(maxStderrBytes)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
@@ -368,8 +380,65 @@ func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (g
 		}
 		return gopdf.OCRPageLayout{}, fmt.Errorf("winocr: %w", err)
 	}
+	if stdout.Truncated() {
+		return gopdf.OCRPageLayout{}, fmt.Errorf("winocr: PowerShell stdout exceeded %d bytes", maxStdoutBytes)
+	}
 
 	return parseWinOCRJSON(stdout.Bytes(), imgW, imgH)
+}
+
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Bytes()
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *limitedBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
 }
 
 func (e *Engine) buildArgs(scriptPath, imagePath string) []string {

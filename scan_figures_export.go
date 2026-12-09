@@ -305,11 +305,11 @@ func buildDOCXFigureParagraphXML(item docxMediaItem, docPrID int) string {
 	var b strings.Builder
 	b.Grow(1024 + len(caption)*2)
 
-	b.WriteString("  <w:p><w:pPr><w:jc w:val=\"center\"/>")
+	b.WriteString("  <w:p><w:pPr>")
 	if caption != "" {
 		b.WriteString("<w:keepNext/>")
 	}
-	b.WriteString("</w:pPr><w:r><w:drawing>")
+	b.WriteString(`<w:jc w:val="center"/></w:pPr><w:r><w:drawing>`)
 	b.WriteString(`<wp:inline distT="0" distB="0" distL="0" distR="0"`)
 	b.WriteString(` xmlns:wp="` + docxNSWordprocessing + `"`)
 	b.WriteString(` xmlns:r="` + docxNSRelationships + `">`)
@@ -346,7 +346,7 @@ func buildDOCXFigureParagraphXML(item docxMediaItem, docPrID int) string {
 	b.WriteString("</w:drawing></w:r></w:p>\n")
 
 	if caption != "" {
-		b.WriteString(`  <w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="40" w:after="120"/></w:pPr>`)
+		b.WriteString(`  <w:p><w:pPr><w:spacing w:before="40" w:after="120"/><w:jc w:val="center"/></w:pPr>`)
 		b.WriteString(`<w:r><w:rPr><w:i/><w:iCs/><w:color w:val="595959"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr>`)
 		lines := strings.Split(strings.ReplaceAll(caption, "\r\n", "\n"), "\n")
 		for i, line := range lines {
@@ -530,20 +530,24 @@ func renderHTMLFigureElement(fig ConvertedFigure) string {
 	return b.String()
 }
 
-// htmlFootnoteAnchorID formats the deterministic HTML anchor/fragment ID
-// linking a body footnote reference to its corresponding <aside> element.
+// htmlFootnoteAnchorID formats a deterministic, valid XML xs:ID / NCName
+// anchor/fragment ID linking a body footnote reference to its corresponding
+// <aside> element across both HTML5 and EPUB 3 XHTML.
 func htmlFootnoteAnchorID(pageNum int, marker string) string {
 	m := strings.TrimSpace(marker)
 	if m == "" {
 		return ""
 	}
 	var cleaned strings.Builder
-	cleaned.Grow(len(m))
+	cleaned.Grow(len(m) + 8)
 	for _, r := range m {
-		if unicode.IsSpace(r) {
-			cleaned.WriteByte('-')
-		} else {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-':
 			cleaned.WriteRune(r)
+		case unicode.IsSpace(r):
+			cleaned.WriteByte('-')
+		default:
+			fmt.Fprintf(&cleaned, "_x%x_", r)
 		}
 	}
 	return fmt.Sprintf("fn-p%d-%s", pageNum, cleaned.String())

@@ -22,8 +22,49 @@ func toNRGBA(src image.Image) *image.NRGBA {
 	if w <= 0 || h <= 0 {
 		return dst
 	}
-	if n, ok := src.(*image.NRGBA); ok && b.Min.X == 0 && b.Min.Y == 0 && n.Stride == dst.Stride {
-		copy(dst.Pix, n.Pix)
+	if n, ok := src.(*image.NRGBA); ok {
+		minXOff := (b.Min.X - n.Rect.Min.X) * 4
+		if b.Min.X == 0 && b.Min.Y == 0 && n.Rect.Min.X == 0 && n.Rect.Min.Y == 0 &&
+			n.Stride == dst.Stride && len(n.Pix) >= len(dst.Pix) {
+			allOpaque := true
+			for i := 3; i < len(dst.Pix); i += 4 {
+				if n.Pix[i] != 255 {
+					allOpaque = false
+					break
+				}
+			}
+			if allOpaque {
+				copy(dst.Pix, n.Pix[:len(dst.Pix)])
+				return dst
+			}
+		}
+		for y := 0; y < h; y++ {
+			sRow := (b.Min.Y+y-n.Rect.Min.Y)*n.Stride + minXOff
+			dRow := y * dst.Stride
+			for x := 0; x < w; x++ {
+				so := sRow + x*4
+				do := dRow + x*4
+				a := n.Pix[so+3]
+				if a == 255 {
+					dst.Pix[do] = n.Pix[so]
+					dst.Pix[do+1] = n.Pix[so+1]
+					dst.Pix[do+2] = n.Pix[so+2]
+					dst.Pix[do+3] = 255
+				} else if a == 0 {
+					dst.Pix[do] = 255
+					dst.Pix[do+1] = 255
+					dst.Pix[do+2] = 255
+					dst.Pix[do+3] = 255
+				} else {
+					ai := int(a)
+					inv := 255 - ai
+					dst.Pix[do] = uint8((int(n.Pix[so])*ai + 255*inv + 127) / 255)
+					dst.Pix[do+1] = uint8((int(n.Pix[so+1])*ai + 255*inv + 127) / 255)
+					dst.Pix[do+2] = uint8((int(n.Pix[so+2])*ai + 255*inv + 127) / 255)
+					dst.Pix[do+3] = 255
+				}
+			}
+		}
 		return dst
 	}
 	for y := 0; y < h; y++ {
@@ -51,23 +92,50 @@ func toNRGBA(src image.Image) *image.NRGBA {
 	return dst
 }
 
-// cloneNRGBA returns an independent copy of src.
+// cloneNRGBA returns an independent 0-origin dense copy of src (or nil if src is nil).
 func cloneNRGBA(src *image.NRGBA) *image.NRGBA {
-	dst := image.NewNRGBA(src.Rect)
-	copy(dst.Pix, src.Pix)
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return dst
+	}
+	rowBytes := w * 4
+	for y := 0; y < h; y++ {
+		sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+		dOff := y * dst.Stride
+		copy(dst.Pix[dOff:dOff+rowBytes], src.Pix[sOff:sOff+rowBytes])
+	}
 	return dst
 }
 
-// invertNRGBA returns a luminance-inverted copy of src (used exclusively as
-// OCR input on dark-background scans such as dark slides, blueprints, and
-// inverted microfilm, while leaving the real page pixels untouched).
+// invertNRGBA returns a luminance-inverted 0-origin dense copy of src (used
+// exclusively as OCR input on dark-background scans such as dark slides,
+// blueprints, and inverted microfilm, while leaving the real page pixels untouched).
 func invertNRGBA(src *image.NRGBA) *image.NRGBA {
-	dst := image.NewNRGBA(src.Rect)
-	for i := 0; i+3 < len(src.Pix); i += 4 {
-		dst.Pix[i] = 255 - src.Pix[i]
-		dst.Pix[i+1] = 255 - src.Pix[i+1]
-		dst.Pix[i+2] = 255 - src.Pix[i+2]
-		dst.Pix[i+3] = src.Pix[i+3]
+	if src == nil {
+		return nil
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if w <= 0 || h <= 0 {
+		return dst
+	}
+	for y := 0; y < h; y++ {
+		sOff := src.PixOffset(b.Min.X, b.Min.Y+y)
+		dOff := y * dst.Stride
+		for x := 0; x < w; x++ {
+			so := sOff + x*4
+			do := dOff + x*4
+			dst.Pix[do] = 255 - src.Pix[so]
+			dst.Pix[do+1] = 255 - src.Pix[so+1]
+			dst.Pix[do+2] = 255 - src.Pix[so+2]
+			dst.Pix[do+3] = src.Pix[so+3]
+		}
 	}
 	return dst
 }
@@ -858,7 +926,7 @@ func mergeCollinearRules(in []detectedRule, maxGap int, horiz bool) []detectedRu
 }
 
 type speckReplacement struct {
-	off     int
+	x, y    int
 	r, g, b uint8
 }
 
@@ -869,15 +937,15 @@ func findIsolatedSpecks(src *image.NRGBA) []speckReplacement {
 	if src == nil {
 		return nil
 	}
-	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
 	if w < 3 || h < 3 {
 		return nil
 	}
 	var specs []speckReplacement
 	pix := src.Pix
-	stride := src.Stride
 	for y := 1; y < h-1; y++ {
-		row := y * stride
+		row := src.PixOffset(b.Min.X, b.Min.Y+y)
 		for x := 1; x < w-1; x++ {
 			off := row + x*4
 			c := rgbLuminance(pix[off], pix[off+1], pix[off+2])
@@ -888,7 +956,7 @@ func findIsolatedSpecks(src *image.NRGBA) []speckReplacement {
 			var sr, sg, sb int
 			isolated := true
 			for dy := -1; dy <= 1 && isolated; dy++ {
-				nRow := (y + dy) * stride
+				nRow := src.PixOffset(b.Min.X, b.Min.Y+y+dy)
 				for dx := -1; dx <= 1; dx++ {
 					if dx == 0 && dy == 0 {
 						continue
@@ -907,10 +975,11 @@ func findIsolatedSpecks(src *image.NRGBA) []speckReplacement {
 			}
 			if isolated {
 				specs = append(specs, speckReplacement{
-					off: off,
-					r:   uint8((sr + 4) / 8),
-					g:   uint8((sg + 4) / 8),
-					b:   uint8((sb + 4) / 8),
+					x: x,
+					y: y,
+					r: uint8((sr + 4) / 8),
+					g: uint8((sg + 4) / 8),
+					b: uint8((sb + 4) / 8),
 				})
 			}
 		}
@@ -927,10 +996,11 @@ func despeckleForOCR(src *image.NRGBA) *image.NRGBA {
 	}
 	dst := cloneNRGBA(src)
 	for _, s := range findIsolatedSpecks(src) {
-		dst.Pix[s.off] = s.r
-		dst.Pix[s.off+1] = s.g
-		dst.Pix[s.off+2] = s.b
-		dst.Pix[s.off+3] = 255
+		off := s.y*dst.Stride + s.x*4
+		dst.Pix[off] = s.r
+		dst.Pix[off+1] = s.g
+		dst.Pix[off+2] = s.b
+		dst.Pix[off+3] = 255
 	}
 	return dst
 }
@@ -1097,7 +1167,7 @@ func preprocessForOCR(src *image.NRGBA, bg [3]uint8) *image.NRGBA {
 		if spread > 28 {
 			dst := work
 			if !owned {
-				dst = image.NewNRGBA(work.Rect)
+				dst = image.NewNRGBA(image.Rect(0, 0, w, h))
 			}
 			// Precompute horizontal bilinear interpolation parameters.
 			x0s := make([]int, w)
@@ -1170,10 +1240,11 @@ func preprocessForOCR(src *image.NRGBA, bg [3]uint8) *image.NRGBA {
 		work = cloneNRGBA(work)
 	}
 	for _, s := range specks {
-		work.Pix[s.off] = s.r
-		work.Pix[s.off+1] = s.g
-		work.Pix[s.off+2] = s.b
-		work.Pix[s.off+3] = 255
+		off := s.y*work.Stride + s.x*4
+		work.Pix[off] = s.r
+		work.Pix[off+1] = s.g
+		work.Pix[off+2] = s.b
+		work.Pix[off+3] = 255
 	}
 	return work
 }

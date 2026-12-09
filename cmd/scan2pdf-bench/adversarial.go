@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -443,24 +444,40 @@ func buildAdvDuplexEXIFCase(dpi float64) (adversarialCaseSpec, error) {
 
 // verifyExternalConformance runs local `qpdf --check` and `verapdf` against
 // pdfPath ONLY if those binaries are installed in PATH (never failing if
-// absent). It reports whether qpdf passed cleanly, whether veraPDF was invoked,
-// and a concise diagnostic detail string.
-func verifyExternalConformance(pdfPath string) (qpdfOK bool, verapdfChecked bool, detail string) {
+// absent). It derives subprocess timeouts from ctx, resolves an absolute path,
+// passes "--" before the target path for qpdf, bounds output buffers, and
+// reports qpdf pass status, verapdf pass status, and a concise diagnostic
+// detail string.
+func verifyExternalConformance(ctx context.Context, pdfPath string) (qpdfOK bool, verapdfOK bool, detail string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, false, fmt.Sprintf("canceled: %v", err)
+	}
 	if strings.TrimSpace(pdfPath) == "" {
 		return false, false, "empty pdf path"
 	}
-	if _, err := os.Stat(pdfPath); err != nil {
+	absPath, err := filepath.Abs(pdfPath)
+	if err != nil {
+		return false, false, fmt.Sprintf("resolving pdf path: %v", err)
+	}
+	if _, err := os.Stat(absPath); err != nil {
 		return false, false, fmt.Sprintf("pdf not accessible: %v", err)
 	}
 
 	var parts []string
 
 	if qpdfBin, err := exec.LookPath("qpdf"); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		cmd := exec.CommandContext(ctx, qpdfBin, "--check", pdfPath)
-		out, runErr := cmd.CombinedOutput()
+		qCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		cmd := exec.CommandContext(qCtx, qpdfBin, "--check", "--", absPath)
+		cmd.WaitDelay = benchWaitDelay
+		outBuf := newLimitedBuffer(benchMaxCmdOutputBytes)
+		cmd.Stdout = outBuf
+		cmd.Stderr = outBuf
+		runErr := cmd.Run()
 		cancel()
-		trimmed := strings.TrimSpace(string(out))
+		trimmed := strings.TrimSpace(outBuf.String())
 		if runErr == nil {
 			qpdfOK = true
 			if strings.Contains(trimmed, "File is linearized") {
@@ -468,6 +485,8 @@ func verifyExternalConformance(pdfPath string) (qpdfOK bool, verapdfChecked bool
 			} else {
 				parts = append(parts, "qpdf: OK")
 			}
+		} else if ctx.Err() != nil {
+			parts = append(parts, fmt.Sprintf("qpdf: FAIL (%v)", ctx.Err()))
 		} else {
 			parts = append(parts, fmt.Sprintf("qpdf: FAIL (%v: %s)", runErr, compactOneLine(trimmed)))
 		}
@@ -475,23 +494,36 @@ func verifyExternalConformance(pdfPath string) (qpdfOK bool, verapdfChecked bool
 		parts = append(parts, "qpdf: not installed in PATH")
 	}
 
+	if err := ctx.Err(); err != nil {
+		parts = append(parts, fmt.Sprintf("verapdf: FAIL (%v)", err))
+		return qpdfOK, false, strings.Join(parts, "; ")
+	}
+
 	if veraBin, err := exec.LookPath("verapdf"); err == nil {
-		verapdfChecked = true
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		cmd := exec.CommandContext(ctx, veraBin, "--format", "text", pdfPath)
-		out, runErr := cmd.CombinedOutput()
+		vCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		cmd := exec.CommandContext(vCtx, veraBin, "--format", "text", absPath)
+		cmd.WaitDelay = benchWaitDelay
+		outBuf := newLimitedBuffer(benchMaxCmdOutputBytes)
+		cmd.Stdout = outBuf
+		cmd.Stderr = outBuf
+		runErr := cmd.Run()
 		cancel()
-		trimmed := compactOneLine(string(out))
-		if runErr == nil {
+		trimmed := compactOneLine(outBuf.String())
+		if runErr == nil && !strings.HasPrefix(trimmed, "FAIL") {
+			verapdfOK = true
 			parts = append(parts, fmt.Sprintf("verapdf: PASS (%s)", trimmed))
-		} else {
+		} else if ctx.Err() != nil {
+			parts = append(parts, fmt.Sprintf("verapdf: FAIL (%v)", ctx.Err()))
+		} else if runErr != nil {
 			parts = append(parts, fmt.Sprintf("verapdf: FAIL (%v: %s)", runErr, trimmed))
+		} else {
+			parts = append(parts, fmt.Sprintf("verapdf: FAIL (%s)", trimmed))
 		}
 	} else {
 		parts = append(parts, "verapdf: not installed in PATH")
 	}
 
-	return qpdfOK, verapdfChecked, strings.Join(parts, "; ")
+	return qpdfOK, verapdfOK, strings.Join(parts, "; ")
 }
 
 func compactOneLine(s string) string {

@@ -225,10 +225,27 @@ func TestPDFA1bConformanceAndViolations(t *testing.T) {
 	})
 
 	t.Run("RejectsOpacityTransparency", func(t *testing.T) {
+		// Authoring directly with PDFA1b rejects transparency at WriteTo time.
+		doc1b := New()
+		doc1b.CompressObjects = false
+		doc1b.SetInfo(Info{Title: "Transparent Doc"})
+		doc1b.SetPDFA(PDFA1b)
+		p1b := doc1b.AddPage()
+		p1b.SetFont(font, 12)
+		p1b.Push()
+		p1b.SetAlpha(0.5, 1.0)
+		p1b.Text(72, 72, "Semi-transparent text")
+		p1b.Pop()
+		var tmp bytes.Buffer
+		if _, err := doc1b.WriteTo(&tmp); err == nil {
+			t.Fatal("expected WriteTo(PDFA1b) to reject opacity < 1")
+		}
+
+		// Checking an existing file claiming PDFA1b with /ca < 1 also flags it.
 		doc := New()
 		doc.CompressObjects = false
 		doc.SetInfo(Info{Title: "Transparent Doc"})
-		doc.SetPDFA(PDFA1b)
+		doc.SetPDFA(PDFA2b)
 		p := doc.AddPage()
 		p.SetFont(font, 12)
 		p.Push()
@@ -249,19 +266,39 @@ func TestPDFA1bConformanceAndViolations(t *testing.T) {
 	})
 
 	t.Run("RejectsImageSMaskTransparency", func(t *testing.T) {
-		doc := New()
-		doc.CompressObjects = false
-		doc.SetInfo(Info{Title: "SMask Doc"})
-		doc.SetPDFA(PDFA1b)
-		p := doc.AddPage()
-		p.SetFont(font, 12)
-		p.Text(72, 72, "Alpha image below")
 		alphaImg := image.NewNRGBA(image.Rect(0, 0, 16, 16))
 		for y := 0; y < 16; y++ {
 			for x := 0; x < 16; x++ {
 				alphaImg.SetNRGBA(x, y, color.NRGBA{R: 20, G: 80, B: 180, A: 128})
 			}
 		}
+
+		// Authoring directly with PDFA1b rejects soft-mask images at WriteTo time.
+		doc1b := New()
+		doc1b.CompressObjects = false
+		doc1b.SetInfo(Info{Title: "SMask Doc"})
+		doc1b.SetPDFA(PDFA1b)
+		p1b := doc1b.AddPage()
+		p1b.SetFont(font, 12)
+		p1b.Text(72, 72, "Alpha image below")
+		im1b, err := doc1b.AddImage(alphaImg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p1b.DrawImage(im1b, 72, 100, 64, 64)
+		var tmp bytes.Buffer
+		if _, err := doc1b.WriteTo(&tmp); err == nil {
+			t.Fatal("expected WriteTo(PDFA1b) to reject image soft mask")
+		}
+
+		// Checking an existing file claiming PDFA1b with /SMask also flags it.
+		doc := New()
+		doc.CompressObjects = false
+		doc.SetInfo(Info{Title: "SMask Doc"})
+		doc.SetPDFA(PDFA2b)
+		p := doc.AddPage()
+		p.SetFont(font, 12)
+		p.Text(72, 72, "Alpha image below")
 		im, err := doc.AddImage(alphaImg)
 		if err != nil {
 			t.Fatal(err)

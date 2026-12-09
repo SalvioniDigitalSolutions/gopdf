@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"math"
 	"strings"
 )
 
@@ -435,14 +436,46 @@ func (rd *Redactor) matchesAnyRule(text string) bool {
 }
 
 // pageRectFor converts a fraction of an image into the page rectangle it
-// occupies, so a mark can say where on the page the word was.
+// occupies, applying img.Matrix forward when available so rotated or flipped
+// images map accurately onto the page.
 func pageRectFor(img ImageRef, r rect) rect {
-	return rect{
-		x0: img.X + r.x0*img.W,
-		y0: img.Y + r.y0*img.H,
-		x1: img.X + r.x1*img.W,
-		y1: img.Y + r.y1*img.H,
+	if img.Matrix == [6]float64{} {
+		return rect{
+			x0: img.X + r.x0*img.W,
+			y0: img.Y + r.y0*img.H,
+			x1: img.X + r.x1*img.W,
+			y1: img.Y + r.y1*img.H,
+		}
 	}
+	m := matrix(img.Matrix)
+	box0, box3 := imagePageOrigin(img)
+	// PDF image space maps pixel fraction (rx, ry) to unit-square (u=rx, v=1-ry).
+	corners := [4][2]float64{
+		{r.x0, 1 - r.y0},
+		{r.x1, 1 - r.y0},
+		{r.x0, 1 - r.y1},
+		{r.x1, 1 - r.y1},
+	}
+	minX, minY := math.Inf(1), math.Inf(1)
+	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	for _, pt := range corners {
+		px, py := m.apply(pt[0], pt[1])
+		tx := px - box0
+		ty := box3 - py
+		if tx < minX {
+			minX = tx
+		}
+		if tx > maxX {
+			maxX = tx
+		}
+		if ty < minY {
+			minY = ty
+		}
+		if ty > maxY {
+			maxY = ty
+		}
+	}
+	return rect{x0: minX, y0: minY, x1: maxX, y1: maxY}
 }
 
 // verifyOCR reads the written document's images again and reports any

@@ -31,6 +31,7 @@ type offsetWriter struct {
 	// are encrypted with a key derived from the object being written.
 	crypt *stdCrypt
 	obj   int
+	gen   int
 }
 
 // encryptBytes protects data belonging to the object currently being
@@ -39,7 +40,7 @@ func (ow *offsetWriter) encryptBytes(data []byte, method cryptMethod) []byte {
 	if ow.crypt == nil {
 		return data
 	}
-	out, err := ow.crypt.encrypt(ow.obj, 0, data, method)
+	out, err := ow.crypt.encrypt(ow.obj, ow.gen, data, method)
 	if err != nil {
 		if ow.err == nil {
 			ow.err = err

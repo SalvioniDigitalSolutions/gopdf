@@ -8,8 +8,6 @@ import (
 	"image"
 	"image/jpeg"
 	"math"
-	"os"
-	"runtime"
 
 	"github.com/SalvioniDigitalSolutions/gopdf/internal/ccitt"
 )
@@ -98,40 +96,6 @@ func writeJBIG2Segment(dst *bytes.Buffer, segNum uint32, kind byte, pageAssoc by
 	}
 }
 
-// ensureAnonymousSpool attaches a self-cleaning media spool to doc when
-// doc.mediaSpool is nil, allowing pre-encoded JBIG2 streams to serialize raw
-// through Document.images without double Flate compression and without leaking
-// temporary files on disk.
-func ensureAnonymousSpool(doc *Document) (*mediaSpooler, error) {
-	if doc.mediaSpool != nil && doc.mediaSpool.file != nil {
-		return doc.mediaSpool, nil
-	}
-	f, err := os.CreateTemp("", "gopdf-jbig2-*")
-	if err != nil {
-		return nil, err
-	}
-	path := f.Name()
-	// Immediately unlink on Unix so the OS reclaims space automatically even if
-	// doc.Close() is never called; keep path for cleanup on OSes that reject
-	// removing an open file.
-	if remErr := os.Remove(path); remErr == nil {
-		path = ""
-	}
-	sp := &mediaSpooler{file: f, path: path}
-	runtime.SetFinalizer(sp, func(m *mediaSpooler) {
-		if m.file != nil {
-			_ = m.file.Close()
-			m.file = nil
-		}
-		if m.path != "" {
-			_ = os.Remove(m.path)
-			m.path = ""
-		}
-	})
-	doc.mediaSpool = sp
-	return sp, nil
-}
-
 // addJBIG2MaskImage encodes mask (1 byte per pixel: 0 = white, non-zero = black)
 // using encodeJBIG2GenericMMR and embeds it into doc as a 1-bit
 // /Filter /JBIG2Decode /ColorSpace /DeviceGray /BitsPerComponent 1 Image
@@ -146,47 +110,15 @@ func addJBIG2MaskImage(doc *Document, mask []byte, w, h int) (Image, error) {
 		return Image{}, err
 	}
 
-	// Emits exact PDF dictionary keys:
-	//   /ColorSpace /DeviceGray /Filter /JBIG2Decode /BitsPerComponent 1
-	const csAndFilter = "DeviceGray /Filter /JBIG2Decode"
-
-	imgData := &imageData{
+	im := doc.addImageData(&imageData{
 		width:       w,
 		height:      h,
-		colorSpace:  csAndFilter,
+		colorSpace:  "DeviceGray",
 		bitsPerComp: 1,
-	}
-
-	if doc.mediaSpool != nil && doc.mediaSpool.file != nil {
-		off, n, err := doc.mediaSpool.write(encoded)
-		if err != nil {
-			return Image{}, fmt.Errorf("gopdf: spooling JBIG2 image: %w", err)
-		}
-		imgData.spoolOff = off
-		imgData.spoolLen = n
-		imgData.spoolCompressed = false
-	} else if !doc.Compress {
-		imgData.data = encoded
-	} else {
-		sp, err := ensureAnonymousSpool(doc)
-		if err != nil {
-			return Image{}, fmt.Errorf("gopdf: preparing JBIG2 stream: %w", err)
-		}
-		off, n, err := sp.write(encoded)
-		if err != nil {
-			return Image{}, fmt.Errorf("gopdf: spooling JBIG2 stream: %w", err)
-		}
-		imgData.spoolOff = off
-		imgData.spoolLen = n
-		imgData.spoolCompressed = false
-	}
-
-	doc.images = append(doc.images, imgData)
-	return Image{
-		index:  len(doc.images) - 1,
-		width:  w,
-		height: h,
-	}, nil
+		jbig2:       true,
+		data:        encoded,
+	})
+	return *im, nil
 }
 
 // mrcBackdropLayers holds the 3-layer Mixed Raster Content (MRC) XObjects
@@ -194,6 +126,8 @@ func addJBIG2MaskImage(doc *Document, mask []byte, w, h int) (Image, error) {
 // shrink the page) plus quantitative compression diagnostics.
 type mrcBackdropLayers struct {
 	bgImg        *Image
+	fgImg        *Image
+	maskImg      *Image
 	fgRawRef     rawRef
 	maskRawRef   rawRef
 	fallbackImg  *Image
@@ -238,7 +172,7 @@ func encodeMRCBackdrop(doc *Document, img *image.NRGBA, bg [3]uint8, bgDPI, fgDP
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("gopdf: empty image bounds")
 	}
-	if b.Min.X != 0 || b.Min.Y != 0 {
+	if b.Min.X != 0 || b.Min.Y != 0 || img.Stride != w*4 {
 		img = toNRGBA(img)
 	}
 
@@ -384,6 +318,42 @@ func encodeMRCBackdrop(doc *Document, img *image.NRGBA, bg [3]uint8, bgDPI, fgDP
 		return nil, err
 	}
 
+	// Register Layer 2 (1-bit explicit ImageMask XObject) and Layer 3 (dilated
+	// low-DPI foreground color XObject referencing /Mask). When MediaSpool is
+	// enabled, register both via doc.addImageData so stream bytes spill to disk
+	// and peak RAM stays O(1).
+	if doc.mediaSpool != nil && doc.mediaSpool.file != nil {
+		maskImg := doc.addImageData(&imageData{
+			width:         w,
+			height:        h,
+			colorSpace:    "ImageMask",
+			bitsPerComp:   1,
+			jbig2:         useJBIG2,
+			ccitt:         !useJBIG2,
+			ccittBlackIs1: false,
+			data:          maskEncoded,
+		})
+		fgImgData := &imageData{
+			width:       layers.fgW,
+			height:      layers.fgH,
+			colorSpace:  "DeviceRGB",
+			bitsPerComp: 8,
+			smaskOff:    int64(maskImg.index + 1), // explicit /Mask image index + 1 (hasSoftMask == false)
+		}
+		if fgIsJPEG {
+			fgImgData.dct = true
+			fgImgData.data = fgData
+		} else {
+			fgImgData.data = extractRawRGBFromNRGBA(fgLayer)
+		}
+		fgImg := doc.addImageData(fgImgData)
+
+		layers.bgImg = bgRef
+		layers.maskImg = maskImg
+		layers.fgImg = fgImg
+		return layers, nil
+	}
+
 	// Register Layer 2 (1-bit explicit ImageMask XObject) in doc.raw.
 	maskRef := rawRef(len(doc.raw))
 	doc.raw = append(doc.raw, &rawStream{
@@ -438,7 +408,11 @@ func drawMRCBackdrop(p *Page, layers *mrcBackdropLayers, pageW, pageH float64) {
 		p.DrawImage(layers.bgImg, 0, 0, pageW, pageH)
 	}
 
-	// 2. Register masked foreground XObject in page resources and paint on top.
+	// 2. Paint masked foreground XObject on top.
+	if layers.fgImg != nil {
+		p.DrawImage(layers.fgImg, 0, 0, pageW, pageH)
+		return
+	}
 	if p.ownResources == nil {
 		p.ownResources = Dict{}
 	}
@@ -718,14 +692,12 @@ func dilateMRCForeground(src *image.NRGBA, mask []byte) *image.NRGBA {
 	return dst
 }
 
-// mrcEncodeColorLayer encodes img into either JPEG (at quality) or Flate RGB,
-// returning whichever representation is smaller in bytes.
-func mrcEncodeColorLayer(img *image.NRGBA, quality int) (encoded []byte, isJPEG bool, err error) {
+func extractRawRGBFromNRGBA(img *image.NRGBA) []byte {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	rawRGB := make([]byte, w*h*3)
 	for y := 0; y < h; y++ {
-		sRow := y * img.Stride
+		sRow := img.PixOffset(b.Min.X, b.Min.Y+y)
 		dRow := y * w * 3
 		for x := 0; x < w; x++ {
 			so := sRow + x*4
@@ -735,6 +707,13 @@ func mrcEncodeColorLayer(img *image.NRGBA, quality int) (encoded []byte, isJPEG 
 			rawRGB[do+2] = img.Pix[so+2]
 		}
 	}
+	return rawRGB
+}
+
+// mrcEncodeColorLayer encodes img into either JPEG (at quality) or Flate RGB,
+// returning whichever representation is smaller in bytes.
+func mrcEncodeColorLayer(img *image.NRGBA, quality int) (encoded []byte, isJPEG bool, err error) {
+	rawRGB := extractRawRGBFromNRGBA(img)
 	flateBytes, flateErr := flateCompress(rawRGB)
 
 	var jpgBuf bytes.Buffer

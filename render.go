@@ -172,8 +172,14 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 		base = rotationMatrix(pi.rotate, visSize, dpiScale).mul(base)
 	}
 
-	rn := &renderer{r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
-		hidden: hiddenLayers(r)}
+	formInv := 0
+	rn := &renderer{
+		r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
+		hidden:          hiddenLayers(r),
+		activeForms:     make(map[*rawStream]bool),
+		activePatterns:  make(map[*rawStream]bool),
+		formInvocations: &formInv,
+	}
 	rn.run(content, pi.resources, base, newRenderState(), 0)
 	if opts.IncludeAnnotations {
 		rn.drawAnnotations(pi.dict, base, 0)
@@ -323,6 +329,11 @@ type renderer struct {
 	// govern colour inheritance and vector/image operators represent text.
 	inType3     bool
 	ignoreColor bool
+	// activeForms and activePatterns track streams currently on the call stack
+	// so recursive Form XObjects and tiling patterns terminate immediately.
+	activeForms     map[*rawStream]bool
+	activePatterns  map[*rawStream]bool
+	formInvocations *int
 }
 
 // newCanvas makes a surface for a mask group: black where a luminosity
@@ -337,7 +348,10 @@ func newCanvas(w, h int, opaqueBlack bool) *image.NRGBA {
 	return m
 }
 
-const maxRenderDepth = 12
+const (
+	maxRenderDepth     = 12
+	maxFormInvocations = 4096
+)
 
 // run interprets one content stream.
 func (rn *renderer) run(content []byte, resources any, base matrix, gs renderState, depth int) {
@@ -489,7 +503,7 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 		case "n":
 			rn.endPath(&path, &gs, &pendingClip)
 		case "f", "F", "f*":
-			rn.fillArt(&path, &gs, string(op) == "f*", res)
+			rn.fillArt(&path, &gs, string(op) == "f*", res, depth)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "S":
 			rn.strokeArt(&path, &gs)
@@ -499,12 +513,12 @@ func (rn *renderer) run(content []byte, resources any, base matrix, gs renderSta
 			rn.strokeArt(&path, &gs)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "B", "B*":
-			rn.fillArt(&path, &gs, string(op) == "B*", res)
+			rn.fillArt(&path, &gs, string(op) == "B*", res, depth)
 			rn.strokeArt(&path, &gs)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "b", "b*":
 			path.close()
-			rn.fillArt(&path, &gs, string(op) == "b*", res)
+			rn.fillArt(&path, &gs, string(op) == "b*", res, depth)
 			rn.strokeArt(&path, &gs)
 			rn.endPath(&path, &gs, &pendingClip)
 		case "W":
@@ -772,9 +786,9 @@ func (rn *renderer) intersectClip(old *clipMask, path *rasterPath, evenOdd bool)
 // fillArt and strokeArt are the path operators' way in, and are the one
 // place the artwork switch is read. A glyph goes to fill directly,
 // because it is drawn on the strength of IncludeText instead.
-func (rn *renderer) fillArt(path *rasterPath, gs *renderState, evenOdd bool, res Dict) {
+func (rn *renderer) fillArt(path *rasterPath, gs *renderState, evenOdd bool, res Dict, depth int) {
 	if rn.opts.IncludeVector {
-		rn.fill(path, gs, evenOdd, res)
+		rn.fill(path, gs, evenOdd, res, depth)
 	}
 }
 
@@ -787,12 +801,12 @@ func (rn *renderer) strokeArt(path *rasterPath, gs *renderState) {
 // fill paints a path. Whether the caller was allowed to draw is the
 // caller's business: a glyph is filled because text was asked for, and a
 // rectangle because artwork was.
-func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Dict) {
+func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Dict, depth int) {
 	if path.empty() {
 		return
 	}
 	if gs.fillPattern != "" {
-		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern) {
+		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern, depth) {
 			return
 		}
 		// Too fine to tile, or a kind not drawn: a mid grey says
@@ -1077,6 +1091,26 @@ func (rn *renderer) doXObject(res Dict, name Name, gs renderState, depth int) {
 	}
 	switch rn.r.resolve(stm.dict["Subtype"]) {
 	case Name("Form"):
+		if depth >= maxRenderDepth {
+			return
+		}
+		if rn.activeForms == nil {
+			rn.activeForms = make(map[*rawStream]bool)
+		}
+		if rn.activeForms[stm] {
+			return
+		}
+		if rn.formInvocations == nil {
+			n := 0
+			rn.formInvocations = &n
+		}
+		if *rn.formInvocations >= maxFormInvocations {
+			return
+		}
+		*rn.formInvocations++
+		rn.activeForms[stm] = true
+		defer delete(rn.activeForms, stm)
+
 		content, err := rn.r.decodeStream(stm.dict, stm.data)
 		if err != nil {
 			return
@@ -1166,6 +1200,7 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 	}
 	box.close()
 	b := src.Bounds()
+	nrgba, isNRGBA := src.(*image.NRGBA)
 	fillPath(&box, rn.w, rn.h, false, func(y, x0, x1 int, cov []float64) {
 		for x := x0; x < x1; x++ {
 			a := cov[x]
@@ -1180,9 +1215,27 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 				continue
 			}
 			u, v := inv.apply(float64(x)+0.5, float64(y)+0.5)
+			if math.IsNaN(u) || math.IsInf(u, 0) || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
 			sx := b.Min.X + int(u*float64(b.Dx()))
 			sy := b.Min.Y + int((1-v)*float64(b.Dy()))
 			if sx < b.Min.X || sy < b.Min.Y || sx >= b.Max.X || sy >= b.Max.Y {
+				continue
+			}
+			if isNRGBA {
+				c := nrgba.NRGBAAt(sx, sy)
+				if c.A == 0 {
+					continue
+				}
+				if stencil {
+					if c.R >= 0x80 {
+						continue // an unpainted sample
+					}
+					rn.blended(x, y, ink[0], ink[1], ink[2], a, gs.mode)
+					continue
+				}
+				rn.blended(x, y, c.R, c.G, c.B, a*float64(c.A)/255, gs.mode)
 				continue
 			}
 			cr, cg, cb, ca := src.At(sx, sy).RGBA()
@@ -1196,7 +1249,24 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState) {
 				rn.blended(x, y, ink[0], ink[1], ink[2], a, gs.mode)
 				continue
 			}
-			rn.blended(x, y, uint8(cr>>8), uint8(cg>>8), uint8(cb>>8),
+			var r8, g8, b8 uint8
+			if ca < 0xffff {
+				// color.Color.RGBA() returns alpha-premultiplied 16-bit channels;
+				// un-premultiply before passing straight RGB to rn.blended.
+				unpre := func(c uint32) uint8 {
+					v := (c*255 + ca/2) / ca
+					if v > 255 {
+						return 255
+					}
+					return uint8(v)
+				}
+				r8, g8, b8 = unpre(cr), unpre(cg), unpre(cb)
+			} else {
+				r8 = uint8(cr >> 8)
+				g8 = uint8(cg >> 8)
+				b8 = uint8(cb >> 8)
+			}
+			rn.blended(x, y, r8, g8, b8,
 				a*float64(ca)/65535, gs.mode)
 		}
 	})

@@ -34,27 +34,36 @@ func ConvertScannedImages(pages []*image.NRGBA, pageDPIs []float64, opts ScanCon
 // ConvertScannedImagesContext behaves like ConvertScannedImages while honoring
 // cancellation and deadlines on ctx.
 func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, pageDPIs []float64, opts ScanConvertOptions) (*Document, *ScanConvertReport, error) {
+	doc, report, chk, err := convertScannedImagesContextWithCheckpointer(ctx, pages, pageDPIs, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanupImageBatchCheckpoint(chk)
+	return doc, report, nil
+}
+
+func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*image.NRGBA, pageDPIs []float64, opts ScanConvertOptions) (*Document, *ScanConvertReport, *scanCheckpointer, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if len(pages) == 0 {
-		return nil, nil, errors.New("gopdf: no source images provided")
+		return nil, nil, nil, errors.New("gopdf: no source images provided")
 	}
 	opts = opts.normalized()
 	if opts.OCR == nil {
-		return nil, nil, errors.New("gopdf: OCR engine is required to convert scanned images")
+		return nil, nil, nil, errors.New("gopdf: OCR engine is required to convert scanned images")
 	}
 
 	pageIndices, err := parsePageRanges(opts.PageRange, len(pages))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	nSrc := len(pageIndices)
 	if nSrc == 0 {
-		return nil, nil, errors.New("gopdf: page range selected zero images")
+		return nil, nil, nil, errors.New("gopdf: page range selected zero images")
 	}
 
 	doc := New()
@@ -74,7 +83,7 @@ func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, page
 	}
 	if opts.StreamMedia {
 		if err := doc.EnableMediaSpool(opts.SpoolTempDir); err != nil {
-			return nil, nil, fmt.Errorf("gopdf: enabling media spool: %w", err)
+			return nil, nil, nil, fmt.Errorf("gopdf: enabling media spool: %w", err)
 		}
 	}
 	succeeded := false
@@ -87,7 +96,7 @@ func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, page
 	// Optional mid-batch per-image atomic checkpointing for crash/SIGINT resume.
 	chk, err := newImageBatchCheckpointerFromPages(opts.CheckpointDir, pages, pageDPIs, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	info := Info{
@@ -113,11 +122,12 @@ func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, page
 	outSrcPages := make([]int, 0, nSrc)
 	outSpreadHalves := make([]int, 0, nSrc)
 	spreadsSplit := 0
+	var chkWarnings []string
 	var progMu sync.Mutex
 
 	for bStart := 0; bStart < nSrc; bStart += opts.BatchSize {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		bEnd := min(nSrc, bStart+opts.BatchSize)
 		work := make([]imgWork, 0, bEnd-bStart)
@@ -145,11 +155,18 @@ func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, page
 			if im == nil {
 				continue
 			}
+			// Normalize caller-supplied *image.NRGBA into a dense 0-origin
+			// opaque white-flattened buffer so sub-images (Stride > w*4 or
+			// non-zero Rect.Min) and transparent images are always safe.
+			im = toNRGBA(im)
+			b := im.Bounds()
+			if b.Dx() <= 0 || b.Dy() <= 0 {
+				continue
+			}
 			dpi := opts.DPI
 			if srcIdx < len(pageDPIs) && pageDPIs[srcIdx] >= 36 && pageDPIs[srcIdx] <= 2400 {
 				dpi = pageDPIs[srcIdx]
 			}
-			b := im.Bounds()
 			pw := float64(b.Dx()) * 72.0 / dpi
 			ph := float64(b.Dy()) * 72.0 / dpi
 			if pw <= 0 {
@@ -273,21 +290,44 @@ func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, page
 		wg.Wait()
 
 		var chkPending map[int][]convertedPageData
+		var chkOrder []int
 		if chk != nil {
 			chkPending = make(map[int][]convertedPageData)
 		}
 		for k := 0; k < wLen; k++ {
 			res := &batchResults[k]
 			if res.err != nil {
-				return nil, nil, res.err
+				return nil, nil, nil, res.err
 			}
 			if chk != nil && work[k].preloaded == nil {
-				chkPending[work[k].srcPage] = append(chkPending[work[k].srcPage], *res)
+				sp := work[k].srcPage
+				if _, seen := chkPending[sp]; !seen {
+					chkOrder = append(chkOrder, sp)
+				}
+				snap := *res
+				if len(res.figures) > 0 {
+					snap.figures = append([]extractedFigure(nil), res.figures...)
+				}
+				chkPending[sp] = append(chkPending[sp], snap)
 			}
+		}
+		// Persist checkpoints BEFORE registerPageMediaOnDoc clears figure/backdrop pixel buffers.
+		if chk != nil && len(chkOrder) > 0 {
+			for _, sp := range chkOrder {
+				if serr := saveImageBatchCheckpointPage(chk, sp, chkPending[sp]); serr != nil {
+					if !opts.BestEffort {
+						return nil, nil, nil, fmt.Errorf("gopdf: saving checkpoint for image %d: %w", sp+1, serr)
+					}
+					chkWarnings = append(chkWarnings, fmt.Sprintf("checkpoint save for image %d failed: %v", sp+1, serr))
+				}
+			}
+		}
+		for k := 0; k < wLen; k++ {
+			res := &batchResults[k]
 			if res.fallbackErr == nil {
 				if regErr := registerPageMediaOnDoc(doc, res, opts); regErr != nil {
 					if !opts.BestEffort {
-						return nil, nil, fmt.Errorf("gopdf: encoding image page %d backdrop: %w", work[k].srcPage+1, regErr)
+						return nil, nil, nil, fmt.Errorf("gopdf: encoding image page %d backdrop: %w", work[k].srcPage+1, regErr)
 					}
 					res.fallbackErr = regErr
 					res.report.Warnings = append(res.report.Warnings, regErr.Error())
@@ -297,22 +337,17 @@ func ConvertScannedImagesContext(ctx context.Context, pages []*image.NRGBA, page
 			outSrcPages = append(outSrcPages, work[k].srcPage)
 			outSpreadHalves = append(outSpreadHalves, work[k].spreadHalf)
 		}
-		if chk != nil && len(chkPending) > 0 {
-			for sp, items := range chkPending {
-				_ = saveImageBatchCheckpointPage(chk, sp, items)
-			}
-		}
 	}
 
 	report, err := assembleConvertedDocument(doc, nil, fm, results, outSrcPages, outSpreadHalves, spreadsSplit, nil, opts)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	if chk != nil {
-		cleanupImageBatchCheckpoint(chk)
+	if len(chkWarnings) > 0 {
+		report.Warnings = append(report.Warnings, chkWarnings...)
 	}
 	succeeded = true
-	return doc, report, nil
+	return doc, report, chk, nil
 }
 
 // ConvertScannedImageBytes decodes single/multi-page TIFF, PNG, JPEG, WebP,
@@ -335,13 +370,18 @@ func ConvertScannedImageBytesContext(ctx context.Context, imgData []byte, opts S
 	if err != nil {
 		return nil, nil, err
 	}
-	doc, report, err := ConvertScannedImagesContext(ctx, pages, dpis, opts)
+	doc, report, chk, err := convertScannedImagesContextWithCheckpointer(ctx, pages, dpis, opts)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer func() { _ = doc.Close() }()
 
-	return finalizeConvertedPDFBytes(doc, report, opts)
+	out, rep, err := finalizeConvertedPDFBytes(doc, report, opts)
+	if err != nil {
+		return out, rep, err
+	}
+	cleanupImageBatchCheckpoint(chk)
+	return out, rep, nil
 }
 
 // ConvertScannedImageFiles reads one or more TIFF (single or multi-page), PNG,
@@ -376,11 +416,16 @@ func ConvertScannedImageFilesContext(ctx context.Context, inPaths []string, outP
 		allPages = append(allPages, imgs...)
 		allDPIs = append(allDPIs, dpis...)
 	}
-	doc, report, err := ConvertScannedImagesContext(ctx, allPages, allDPIs, opts)
+	doc, report, chk, err := convertScannedImagesContextWithCheckpointer(ctx, allPages, allDPIs, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = doc.Close() }()
 
-	return finalizeConvertedPDFToFile(doc, outPath, report, opts)
+	rep, err := finalizeConvertedPDFToFile(doc, outPath, report, opts)
+	if err != nil {
+		return rep, err
+	}
+	cleanupImageBatchCheckpoint(chk)
+	return rep, nil
 }

@@ -16,7 +16,12 @@ const funcShadeMax = 512
 // could.
 func (rn *renderer) shadeFunction(gs *renderState, d Dict, space *colorSpace, fn pdfFunction) bool {
 	dom := [4]float64{0, 1, 0, 1}
-	if v := floatArray(rn.r, d["Domain"]); len(v) == 4 && v[0] < v[1] && v[2] < v[3] {
+	if v := floatArray(rn.r, d["Domain"]); len(v) == 4 &&
+		!math.IsNaN(v[0]) && !math.IsInf(v[0], 0) &&
+		!math.IsNaN(v[1]) && !math.IsInf(v[1], 0) &&
+		!math.IsNaN(v[2]) && !math.IsInf(v[2], 0) &&
+		!math.IsNaN(v[3]) && !math.IsInf(v[3], 0) &&
+		v[0] < v[1] && v[2] < v[3] {
 		copy(dom[:], v)
 	}
 	m := matrix{1, 0, 0, 1, 0, 0}
@@ -52,16 +57,24 @@ func (rn *renderer) shadeFunction(gs *renderState, d Dict, space *colorSpace, fn
 				continue
 			}
 			u, v := inv.apply(float64(x)+0.5, float64(y)+0.5)
-			if u < dom[0] || u > dom[1] || v < dom[2] || v > dom[3] {
+			if math.IsNaN(u) || math.IsInf(u, 0) || math.IsNaN(v) || math.IsInf(v, 0) ||
+				u < dom[0] || u > dom[1] || v < dom[2] || v > dom[3] {
 				continue
 			}
 			fx := (u - dom[0]) / (dom[1] - dom[0]) * float64(nx-1)
 			fy := (v - dom[2]) / (dom[3] - dom[2]) * float64(ny-1)
+			if math.IsNaN(fx) || math.IsInf(fx, 0) || math.IsNaN(fy) || math.IsInf(fy, 0) {
+				continue
+			}
 			i, j := int(fx), int(fy)
-			if i > nx-2 {
+			if i < 0 {
+				i = 0
+			} else if i > nx-2 {
 				i = nx - 2
 			}
-			if j > ny-2 {
+			if j < 0 {
+				j = 0
+			} else if j > ny-2 {
 				j = ny - 2
 			}
 			tx, ty := fx-float64(i), fy-float64(j)
@@ -80,8 +93,14 @@ func (rn *renderer) shadeFunction(gs *renderState, d Dict, space *colorSpace, fn
 }
 
 func funcShadeCount(pixels float64) int {
+	if math.IsNaN(pixels) || pixels <= 0 {
+		return 2
+	}
+	if math.IsInf(pixels, 1) || pixels >= float64(funcShadeMax) {
+		return funcShadeMax
+	}
 	n := int(math.Ceil(pixels)) + 1
-	if n < 2 || math.IsNaN(pixels) {
+	if n < 2 {
 		return 2
 	}
 	if n > funcShadeMax {

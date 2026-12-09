@@ -104,10 +104,18 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		if bpc == 0 {
 			bpc = 8
 		}
-		extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent %d ",
-			img.width, img.height, img.colorSpace, bpc)
+		var extra string
+		if img.colorSpace == "ImageMask" {
+			extra = fmt.Sprintf("/Type /XObject /Subtype /Image /ImageMask true /Width %d /Height %d /BitsPerComponent %d ",
+				img.width, img.height, bpc)
+		} else {
+			extra = fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent %d ",
+				img.width, img.height, img.colorSpace, bpc)
+		}
 		if img.hasSoftMask() {
 			extra += fmt.Sprintf("/SMask %d 0 R ", rs.smaskNums[i])
+		} else if maskIdx := img.explicitMaskIndex(len(rs.imageNums)); maskIdx >= 0 {
+			extra += fmt.Sprintf("/Mask %d 0 R ", rs.imageNums[maskIdx])
 		}
 		if img.invert {
 			extra += "/Decode [1 0 1 0 1 0 1 0] "
@@ -128,19 +136,23 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 				extra += "/Filter /DCTDecode "
 			} else if img.ccitt {
 				extra += ccittFilter()
+			} else if img.jbig2 {
+				extra += "/Filter /JBIG2Decode "
 			} else if img.spoolCompressed {
 				extra += "/Filter /FlateDecode "
 			}
 			if err := writeSpooledStream(ow, extra, d.mediaSpool.file, img.spoolOff, img.spoolLen); err != nil {
 				return err
 			}
-		} else if img.dct || img.ccitt {
-			// JPEG and CCITT Group 4 streams are pre-encoded and must not be
+		} else if img.dct || img.ccitt || img.jbig2 {
+			// JPEG, CCITT Group 4, and JBIG2 streams are pre-encoded and must not be
 			// double-compressed (but are still encrypted when encryption is enabled).
 			if img.dct {
 				extra += "/Filter /DCTDecode "
-			} else {
+			} else if img.ccitt {
 				extra += ccittFilter()
+			} else {
+				extra += "/Filter /JBIG2Decode "
 			}
 			data := ow.encryptBytes(img.data, ow.stmMethod())
 			ow.wroteStream = true
@@ -214,6 +226,20 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 	return nil
 }
 
+// explicitMaskIndex returns the 0-based index into d.images of an explicit
+// 1-bit /Mask ImageMask XObject referenced by img (stored in smaskOff as
+// index+1 when !img.hasSoftMask()), or -1 if none.
+func (img *imageData) explicitMaskIndex(nImages int) int {
+	if img == nil || img.hasSoftMask() || img.smaskOff <= 0 {
+		return -1
+	}
+	idx := int(img.smaskOff - 1)
+	if idx < 0 || idx >= nImages {
+		return -1
+	}
+	return idx
+}
+
 // writeSpooledStream emits a pre-encoded stream object read from the media
 // spool file at [off, off+length). For unencrypted documents, bytes are
 // streamed directly through io.Copy with zero per-image full-slice allocation.
@@ -256,6 +282,9 @@ func (rs *resourceSet) entries(prefix, category string) string {
 		}
 	case "XObject":
 		for i, num := range rs.imageNums {
+			if rs.d.images[i].colorSpace == "ImageMask" {
+				continue
+			}
 			fmt.Fprintf(&b, " /%sI%d %d 0 R", prefix, i+1, num)
 		}
 		for i, num := range rs.xobjNums {
@@ -302,6 +331,9 @@ func (rs *resourceSet) entryDict(prefix, category string) Dict {
 		}
 	case "XObject":
 		for i, num := range rs.imageNums {
+			if rs.d.images[i].colorSpace == "ImageMask" {
+				continue
+			}
 			add(fmt.Sprintf("I%d", i+1), num)
 		}
 		for i, num := range rs.xobjNums {

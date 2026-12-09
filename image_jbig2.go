@@ -35,20 +35,39 @@ func decodeJBIG2(data, globals []byte, width, height int) ([]byte, error) {
 	if width <= 0 || height <= 0 {
 		return nil, errors.New("gopdf: JBIG2 image has no size")
 	}
-	if width > 1<<16 || height > 1<<16 || width*height > 1<<28 {
+	if width > 1<<16 || height > 1<<16 || uint64(width)*uint64(height) > 1<<28 {
 		return nil, errors.New("gopdf: JBIG2 image is implausibly large")
 	}
+
+	// Parse and validate segment framing before allocating the full page bitmap.
+	globSegs, err := parseJBIG2Segments(globals)
+	if err != nil {
+		return nil, err
+	}
+	dataSegs, err := parseJBIG2Segments(data)
+	if err != nil {
+		return nil, err
+	}
+	hasRegion := false
+	for _, segs := range [][]jbig2Segment{globSegs, dataSegs} {
+		for _, s := range segs {
+			switch s.kind {
+			case 6, 7, 22, 23, 38, 39, 42, 43:
+				hasRegion = true
+			}
+		}
+	}
+	if !hasRegion {
+		return nil, errors.New("gopdf: JBIG2 image has no region to decode")
+	}
+
 	d := newJBIG2Decoder(newBitmap(width, height))
 	d.work += jbig2WorkPerByte * int64(len(data)+len(globals))
 
 	// The globals stream carries the segments shared between images,
 	// which for a scanned document is where the symbol dictionary lives:
 	// one set of shapes for every page. It is read first for that reason.
-	for _, part := range [][]byte{globals, data} {
-		segs, err := parseJBIG2Segments(part)
-		if err != nil {
-			return nil, err
-		}
+	for _, segs := range [][]jbig2Segment{globSegs, dataSegs} {
 		for _, s := range segs {
 			if err := d.segment(s); err != nil {
 				return nil, err
@@ -139,14 +158,18 @@ func (d *jbig2Decoder) spendArea(w, h int) error {
 // allocating. Such a thing may be wider than the page, which a region
 // may not, so it is bounded by area: several pages' worth and no more.
 func (d *jbig2Decoder) sideFits(w, h int) bool {
-	if w <= 0 || h <= 0 {
+	if w <= 0 || h <= 0 || w > 1<<26 || h > 1<<26 {
 		return false
 	}
-	limit := int64(1 << 26)
+	const maxSideArea = int64(1 << 26)
+	limit := maxSideArea
 	if d.page != nil {
-		limit = 4*int64(d.page.w)*int64(d.page.h) + 1<<20
+		pageLimit := 4*int64(d.page.w)*int64(d.page.h) + 1<<20
+		if pageLimit < limit {
+			limit = pageLimit
+		}
 	}
-	return int64(w)*int64(h) <= limit
+	return int64(w) <= limit/int64(h)
 }
 
 // segment decodes one segment.
@@ -384,14 +407,19 @@ func parseJBIG2Segments(data []byte) ([]jbig2Segment, error) {
 		count := int(rt >> 5)
 		longForm := count == 7
 		if count == 7 {
-			if q+4 > len(data) {
+			if 4 > len(data)-q {
 				return nil, errJBIG2
 			}
-			count = int(be32(data, q)) & 0x1FFFFFFF
-			if count < 0 || count > 1<<20 {
+			rawCount := be32(data, q) & 0x1FFFFFFF
+			if rawCount > 1<<20 {
 				return nil, errJBIG2
 			}
-			q += 4 + (count+8)/8
+			count = int(rawCount)
+			retainBytes := 4 + (count+8)/8
+			if retainBytes > len(data)-q {
+				return nil, errJBIG2
+			}
+			q += retainBytes
 		} else {
 			q++
 		}
@@ -405,13 +433,14 @@ func parseJBIG2Segments(data []byte) ([]jbig2Segment, error) {
 			refSize = 2
 		}
 		refStart := q
-		q += count * refSize
+		refBytes := count * refSize
+		if refBytes > len(data)-refStart {
+			return nil, errJBIG2
+		}
+		q += refBytes
 		refers := make([]int, 0, count)
 		for i := 0; i < count; i++ {
 			at := refStart + i*refSize
-			if at+refSize > len(data) {
-				return nil, errJBIG2
-			}
 			switch refSize {
 			case 1:
 				refers = append(refers, int(data[at]))
@@ -422,18 +451,22 @@ func parseJBIG2Segments(data []byte) ([]jbig2Segment, error) {
 			}
 		}
 		_ = longForm
+		assocBytes := 1
 		if pageAssoc4 {
-			q += 4
-		} else {
-			q++
+			assocBytes = 4
 		}
-		if q+4 > len(data) {
+		if assocBytes > len(data)-q {
 			return nil, errJBIG2
 		}
-		length := int(be32(data, q))
+		q += assocBytes
+		if 4 > len(data)-q {
+			return nil, errJBIG2
+		}
+		rawLen := be32(data, q)
 		q += 4
 		unknown := false
-		if uint32(length) == 0xFFFFFFFF {
+		var length int
+		if rawLen == 0xFFFFFFFF {
 			// A length nobody wrote down is allowed for one kind of
 			// segment, the immediate generic region, which an encoder
 			// may start before it knows how many rows are coming. Its
@@ -442,7 +475,7 @@ func parseJBIG2Segments(data []byte) ([]jbig2Segment, error) {
 			if kind != 38 {
 				return nil, errors.New("gopdf: JBIG2 segment of unknown length")
 			}
-			if q+18 > len(data) {
+			if 18 > len(data)-q {
 				return nil, errJBIG2
 			}
 			// The search starts where the coded data does: past the
@@ -454,17 +487,22 @@ func parseJBIG2Segments(data []byte) ([]jbig2Segment, error) {
 			case gflags&6 == 0:
 				from = 18 + 8 // template 0 has four pixels
 			}
-			if q+from > len(data) {
+			if from > len(data)-q {
 				return nil, errJBIG2
 			}
 			at := bytes.Index(data[q+from:], end)
-			if at < 0 || q+from+at+6 > len(data) {
+			if at < 0 || from+at+6 > len(data)-q {
 				return nil, errJBIG2
 			}
 			length = from + at + 6
 			unknown = true
+		} else {
+			if uint64(rawLen) > uint64(len(data)-q) {
+				return nil, errJBIG2
+			}
+			length = int(rawLen)
 		}
-		if length < 0 || q+length > len(data) {
+		if length < 0 || length > len(data)-q {
 			return nil, errJBIG2
 		}
 		out = append(out, jbig2Segment{
@@ -501,7 +539,7 @@ func regionFits(w, h int, page *bitmap) bool {
 		return false
 	}
 	if page == nil {
-		return w <= 1<<16 && h <= 1<<16 && w*h <= 1<<26
+		return w <= 1<<16 && h <= 1<<16 && uint64(w)*uint64(h) <= 1<<26
 	}
 	return w <= page.w && h <= page.h
 }
@@ -845,10 +883,59 @@ func (d *mqDecoder) decode(cx *mqContext) int {
 	return bit
 }
 
+const maxJBIG2GlobalsDepth = 8
+
 // jbig2Globals reads the /JBIG2Globals stream a decode-parms dictionary
 // may point at.
 func jbig2Globals(r *Reader, parms any) []byte {
-	switch t := r.resolve(parms).(type) {
+	return jbig2GlobalsDepth(r, parms, 0, nil)
+}
+
+func jbig2GlobalsDepth(r *Reader, parms any, depth int, visited map[int]bool) []byte {
+	if depth >= maxJBIG2GlobalsDepth {
+		return nil
+	}
+	var seenRefs []int
+	cur := parms
+	for i := 0; i < 32; i++ {
+		ref, ok := cur.(Ref)
+		if !ok {
+			break
+		}
+		if r == nil {
+			return nil
+		}
+		if ref.Num != 0 {
+			if visited[ref.Num] {
+				for _, num := range seenRefs {
+					delete(visited, num)
+				}
+				return nil
+			}
+			if visited == nil {
+				visited = make(map[int]bool)
+			}
+			visited[ref.Num] = true
+			seenRefs = append(seenRefs, ref.Num)
+		}
+		obj, err := r.object(ref.Num)
+		if err != nil {
+			for _, num := range seenRefs {
+				delete(visited, num)
+			}
+			return nil
+		}
+		cur = obj
+	}
+	defer func() {
+		for _, num := range seenRefs {
+			delete(visited, num)
+		}
+	}()
+	if _, stillRef := cur.(Ref); stillRef {
+		return nil
+	}
+	switch t := cur.(type) {
 	case Dict:
 		if stm, ok := r.resolve(t["JBIG2Globals"]).(*rawStream); ok {
 			data, err := r.decodeStream(stm.dict, stm.data)
@@ -858,7 +945,7 @@ func jbig2Globals(r *Reader, parms any) []byte {
 		}
 	case Array:
 		for _, e := range t {
-			if g := jbig2Globals(r, e); g != nil {
+			if g := jbig2GlobalsDepth(r, e, depth+1, visited); g != nil {
 				return g
 			}
 		}
