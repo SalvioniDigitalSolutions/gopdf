@@ -147,3 +147,34 @@ func TestReviewColorPDFXChecksPatternContent(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewColorPDFX1aInlineImageRGB verifies that CheckPDFX(1a) reports an
+// inline image in DeviceRGB (abbreviated /CS /RGB), which PDF/X-1a forbids
+// as it does rg and RGB image XObjects.
+func TestReviewColorPDFX1aInlineImageRGB(t *testing.T) {
+	for _, c := range []struct{ res, content string }{
+		{"", "q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q"},
+	} {
+		raw := auditPDF(map[int]string{
+			1: "<< /Type /Catalog /Pages 2 0 R >>",
+			2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+			3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /TrimBox [0 0 100 100] /Resources << " + c.res + " >> /Contents 4 0 R >>",
+			4: auditStream("", c.content),
+		})
+		rules, details := reviewColorPDFXIssues(NewReaderOrFail(t, raw), PDFX1a)
+		if !reviewColorHasIssue(rules, details, "forbidden in PDF/X-1a", "inline image") {
+			t.Errorf("%q: CheckPDFX(1a) accepted an RGB inline image; got %q", c.content, rules)
+		}
+	}
+	// A CMYK inline image is fine.
+	raw := auditPDF(map[int]string{
+		1: "<< /Type /Catalog /Pages 2 0 R >>",
+		2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /TrimBox [0 0 100 100] /Contents 4 0 R >>",
+		4: auditStream("", "q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /CMYK /BPC 8 ID \x00\x00\x00\xff EI Q"),
+	})
+	rules, details := reviewColorPDFXIssues(NewReaderOrFail(t, raw), PDFX1a)
+	if reviewColorHasIssue(rules, details, "forbidden in PDF/X-1a", "inline image") {
+		t.Errorf("CheckPDFX(1a) rejected a CMYK inline image: %q", rules)
+	}
+}

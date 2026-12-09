@@ -335,9 +335,35 @@ func (r *Reader) CheckPDFX(level PDFXConformance) []PDFXIssue {
 				}
 				tokens := tokenizeContent(data)
 				var prevName Name
-				for _, tok := range tokens {
+				lastOp := -1
+				for ti, tok := range tokens {
 					if op, isOp := tok.val.(opKeyword); isOp {
+						operands := tokens[lastOp+1 : ti]
+						lastOp = ti
 						switch op {
+						case "ID":
+							// An inline image names its space with /CS (or
+							// /ColorSpace), abbreviated or not.
+							for j := 0; j+1 < len(operands); j++ {
+								if k, ok := operands[j].val.(Name); !ok || (k != "CS" && k != "ColorSpace") {
+									continue
+								}
+								csv := operands[j+1].val
+								if n, ok := csv.(Name); ok && res != nil {
+									if spaces, ok := r.resolve(res["ColorSpace"]).(Dict); ok && spaces[n] != nil {
+										csv = spaces[n]
+									}
+								}
+								if bad := pdfx1aForbiddenColorSpace(r, csv, 0); bad != "" {
+									rule := fmt.Sprintf("%s forbidden in PDF/X-1a", bad)
+									if bad == "DeviceRGB" || bad == "RGB" {
+										rule = "RGB forbidden in PDF/X-1a"
+									}
+									add(page, rule, fmt.Sprintf("%s has an inline image in %s", scope, bad))
+									foundRGBOp = true
+								}
+								break
+							}
 						case "rg", "RG":
 							add(page, "RGB forbidden in PDF/X-1a", fmt.Sprintf("%s uses DeviceRGB operator %s", scope, op))
 							foundRGBOp = true
