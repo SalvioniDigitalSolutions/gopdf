@@ -520,22 +520,41 @@ func checkOfflineVerifyRoots(roots *x509.CertPool) error {
 	if roots == nil {
 		return errors.New("gopdf: certificate verification requires an explicit non-nil Roots pool (system trust stores are disabled to guarantee offline verification)")
 	}
-	if isSystemCertPool(roots) {
+	system, known := certPoolSystemFlag(roots)
+	if !known {
+		return errors.New("gopdf: cannot tell whether Roots is an OS-backed x509.SystemCertPool (crypto/x509 internals changed); refusing to verify so verification stays offline")
+	}
+	if system {
 		return errors.New("gopdf: certificate verification does not accept an OS-backed x509.SystemCertPool because the OS verifier may make network requests; pass an explicit x509.NewCertPool instead")
 	}
 	return nil
 }
 
+// certPoolSystemField names crypto/x509.CertPool's unexported flag that marks
+// a pool handed to the platform verifier.
+var certPoolSystemField = "systemPool"
+
 func isSystemCertPool(p *x509.CertPool) bool {
+	system, _ := certPoolSystemFlag(p)
+	return system
+}
+
+// certPoolSystemFlag reports whether p is an OS-backed pool, and whether that
+// could be determined at all: when the flag cannot be found the answer is
+// unknown and the caller must fail closed.
+func certPoolSystemFlag(p *x509.CertPool) (system, known bool) {
 	if p == nil {
-		return false
+		return false, true
 	}
 	v := reflect.ValueOf(p)
-	if v.Kind() != reflect.Pointer || v.IsNil() {
-		return false
+	if v.Kind() != reflect.Pointer || v.IsNil() || v.Elem().Kind() != reflect.Struct {
+		return false, false
 	}
-	f := v.Elem().FieldByName("systemPool")
-	return f.IsValid() && f.Kind() == reflect.Bool && f.Bool()
+	f := v.Elem().FieldByName(certPoolSystemField)
+	if !f.IsValid() || f.Kind() != reflect.Bool {
+		return false, false
+	}
+	return f.Bool(), true
 }
 
 // verifyCMS validates ByteRange, parses CMS SignedData, verifies the
