@@ -23,6 +23,10 @@ type strokeStyle struct {
 	miterLimit float64
 	dash       []float64
 	dashPhase  float64
+	// canvasDiag is the diagonal of the picture being drawn, in device
+	// units, where it is known: no part of a segment longer than it can
+	// be seen, which is what sizes the work a dash pattern may take.
+	canvasDiag float64
 }
 
 // strokeOutline returns the region a stroke covers, ready to be filled
@@ -287,7 +291,29 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 		phase = math.Mod(phase, cycle)
 	}
 
-	const maxDashSegments = 100000
+	// The pattern is walked a step at a time, so the steps are bounded.
+	// Every step of a segment as long as the picture is wide may be one
+	// that shows, so the bound is what the path's own segments need,
+	// each counted at most a picture's diagonal long; past that, or with
+	// no picture to measure by, a fixed allowance.
+	maxDashSegments := 100000
+	if st.canvasDiag > 0 {
+		need := 0.0
+		for _, s := range p.subs {
+			for i := 1; i < len(s.pts); i++ {
+				a, b := s.pts[i-1], s.pts[i]
+				l := math.Min(math.Hypot(b.x-a.x, b.y-a.y), st.canvasDiag)
+				if math.IsNaN(l) {
+					continue
+				}
+				need += (l/total + 2) * float64(len(pattern))
+			}
+			need += 2 * float64(len(pattern)) // the closing segment
+		}
+		if need > float64(maxDashSegments) {
+			maxDashSegments = int(math.Min(need, 1<<26))
+		}
+	}
 	dashSteps := 0
 	var out []subpath
 	for _, s := range p.subs {

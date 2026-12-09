@@ -28,6 +28,10 @@ type colorSpace struct {
 	calGray *calGraySpace
 	calRGB  *calRGBSpace
 	lab     *labSpace
+	// none marks a Separation whose colorant is /None, or a DeviceN all
+	// of whose colorants are: painting in it leaves no mark at all
+	// (ISO 32000-1 §8.6.6.4).
+	none bool
 }
 
 // lookupSpace resolves a colour space named by cs or CS.
@@ -167,15 +171,27 @@ func readColorSpace(r *Reader, v any, depth int) *colorSpace {
 			// The tint runs through a function into an alternate space.
 			at := 2
 			n := 1
-			if family == "DeviceN" {
-				if names, ok := r.resolve(t[1]).(Array); ok {
-					n = len(names)
+			none := false
+			if len(t) >= 2 {
+				switch names := r.resolve(t[1]).(type) {
+				case Name:
+					none = family == "Separation" && names == "None"
+				case Array:
+					if family == "DeviceN" {
+						n = len(names)
+						none = n > 0
+						for _, nm := range names {
+							if r.resolve(nm) != Name("None") {
+								none = false
+							}
+						}
+					}
 				}
 			}
 			if len(t) <= at {
-				return &colorSpace{n: n, family: family}
+				return &colorSpace{n: n, family: family, none: none}
 			}
-			cs := &colorSpace{n: n, family: family, alt: readColorSpace(r, t[at], depth+1)}
+			cs := &colorSpace{n: n, family: family, none: none, alt: readColorSpace(r, t[at], depth+1)}
 			if len(t) > at+1 {
 				cs.tint = loadFunction(r, t[at+1])
 			}

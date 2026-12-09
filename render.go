@@ -822,6 +822,9 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 	if path.empty() {
 		return
 	}
+	if gs.fillPattern == "" && gs.fillSpace != nil && gs.fillSpace.none {
+		return // a colorant of /None leaves no mark
+	}
 	if gs.fillPattern != "" {
 		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern, depth) {
 			return
@@ -841,7 +844,7 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 
 // stroke paints the current path's outline.
 func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
-	if len(path.subs) == 0 {
+	if len(path.subs) == 0 || (gs.strokeSpace != nil && gs.strokeSpace.none) {
 		return
 	}
 	st := gs.line
@@ -854,6 +857,7 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
 		}
 		st.dash = scaled
 		st.dashPhase = gs.line.dashPhase * matrixScale(gs.ctm)
+		st.canvasDiag = math.Hypot(float64(rn.w), float64(rn.h))
 	}
 	outline := strokeOutline(path, st)
 	if gs.strokeOverprint && gs.overprintMode == 1 && gs.strokeIsCMYK &&

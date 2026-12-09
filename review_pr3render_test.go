@@ -302,3 +302,69 @@ func FuzzJBIG2Halftone(f *testing.F) {
 		}
 	})
 }
+
+// TestReviewPR3RenderSeparationNoneLeavesNoMark: a Separation whose
+// colorant is /None "shall never produce any visible output" (ISO 32000-1
+// §8.6.6.4), but its tint was run through the alternate space like any
+// ink's and painted — here solid black. The /Black square beside it is
+// the control. Poppler leaves the /None square white.
+func TestReviewPR3RenderSeparationNoneLeavesNoMark(t *testing.T) {
+	doc := New()
+	doc.Compress = false
+	page := doc.AddPageSize(PageSize{W: 100, H: 100})
+	page.op("/None cs 1 scn 10 10 30 30 re f /None CS 1 SCN 4 w 10 60 m 40 60 l S " +
+		"/Black cs 1 scn 60 10 30 30 re f")
+	src := withResources(t, docBytes(t, doc), func(u *Updater) Dict {
+		ink := func(name string) Array {
+			return Array{Name("Separation"), Name(name), Name("DeviceGray"), Dict{
+				"FunctionType": int64(2), "Domain": Array{0.0, 1.0},
+				"C0": Array{1.0}, "C1": Array{0.0}, "N": 1.0}}
+		}
+		return Dict{"ColorSpace": Dict{"None": ink("None"), "Black": ink("Black")}}
+	})
+	r := NewReaderOrFail(t, src)
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _, _ := at(t, img, 72, 75, 75); v > 10 {
+		t.Fatalf("the /Black control square is %d, not black", v)
+	}
+	if v, _, _, _ := at(t, img, 72, 25, 75); v != 255 {
+		t.Errorf("a fill in a /None separation left a mark: %d", v)
+	}
+	if v, _, _, _ := at(t, img, 72, 25, 40); v != 255 {
+		t.Errorf("a stroke in a /None separation left a mark: %d", v)
+	}
+}
+
+// TestReviewPR3RenderLongDashedPathStaysDashed: past 100000 dash steps a
+// whole path was drawn solid. A dotted grid is one path of many lines —
+// here 150 lines of 2800 points dashed [4 4], 105000 steps — and came
+// out as solid bars. The allowance now comes from the path's own
+// segments, each counted at most the picture's diagonal long.
+func TestReviewPR3RenderLongDashedPathStaysDashed(t *testing.T) {
+	doc := New()
+	doc.Compress = false
+	page := doc.AddPageSize(PageSize{W: 3000, H: 700})
+	var b strings.Builder
+	b.WriteString("0 G 2 w [4 4] 0 d ")
+	for i := 0; i < 150; i++ {
+		y := 20 + 4*i
+		b.WriteString(" ")
+		b.WriteString(itoa(50) + " " + itoa(y) + " m " + itoa(2850) + " " + itoa(y) + " l")
+	}
+	b.WriteString(" S")
+	page.op(b.String())
+	r := NewReaderOrFail(t, docBytes(t, doc))
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _, _ := at(t, img, 72, 52, 700-20); v > 64 {
+		t.Fatalf("a dash of the first line is %d, not ink", v)
+	}
+	if v, _, _, _ := at(t, img, 72, 56, 700-20); v < 192 {
+		t.Errorf("a gap of the first line is %d: the path was drawn solid", v)
+	}
+}
