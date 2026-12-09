@@ -178,3 +178,26 @@ func TestReviewCalculatorRepeatedEvaluationStable(t *testing.T) {
 		t.Fatalf("after %d evaluations got %v, want %v", calls, got, want)
 	}
 }
+
+// TestReviewRenderFineDashDrawsWholeLine verifies that a dash pattern too
+// fine to cut the whole path within the dash cap still draws the whole
+// line. A [0.0005] pattern on a 200-unit line needs 400,000 dashes; the
+// cap of 100,000 cut the first half and silently dropped the rest, where
+// pdftoppm draws the line end to end.
+func TestReviewRenderFineDashDrawsWholeLine(t *testing.T) {
+	r := NewReaderOrFail(t, auditPDF(map[int]string{
+		1: "<< /Type /Catalog /Pages 2 0 R >>",
+		2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+		4: auditStream("", "[0.0005] 0 d 4 w 0 100 m 200 100 l S"),
+	}))
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []int{10, 100, 150, 190} {
+		if c := reviewRGBA(img, x, 100); c.R > 200 {
+			t.Fatalf("line at x=%d painted %v, want it drawn", x, c)
+		}
+	}
+}
