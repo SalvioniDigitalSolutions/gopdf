@@ -8,6 +8,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/hex"
+	"fmt"
 	"image"
 	"strings"
 	"testing"
@@ -254,4 +255,75 @@ func TestReviewPR3CoreLinearizeAcroFormHints(t *testing.T) {
 		t.Fatalf("linearized copy has %d form fields, want 4", len(fields))
 	}
 	verifyLinearizedWithQPDF(t, out, "acroform.pdf")
+}
+
+// An incremental update now keeps an existing object's generation number
+// when it rewrites it ("3 1 obj"), but references the update builds itself
+// (the reordered /Kids here) still said "3 0 R". A reader that honours
+// generation numbers — Poppler, qpdf — resolves those to null and loses the
+// pages. Every reference written by the update must carry the generation of
+// the object it names.
+func TestReviewPR3CoreUpdateKeepsReferenceGenerations(t *testing.T) {
+	objs := map[int]string{
+		1: "<< /Type /Catalog /Pages 2 0 R >>",
+		2: "<< /Type /Pages /Kids [3 1 R 6 1 R] /Count 2 >>",
+		3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+		6: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 7 0 R >>",
+		4: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+		5: kstream("", "BT /F1 12 Tf 20 150 Td (First) Tj ET"),
+		7: kstream("", "BT /F1 12 Tf 20 150 Td (Second) Tj ET"),
+	}
+	raw := rawPDFOf(objs, "")
+	// Give both pages generation 1, in their headers and the xref.
+	for _, num := range []int{3, 6} {
+		hdr := []byte(fmt.Sprintf("\n%d 0 obj", num))
+		at := bytes.Index(raw, hdr)
+		raw[at+len(hdr)-5] = '1'
+		off := fmt.Sprintf("%010d 00000 n", at+1)
+		raw = bytes.Replace(raw, []byte(off), []byte(fmt.Sprintf("%010d 00001 n", at+1)), 1)
+	}
+	r := NewReaderOrFail(t, raw)
+	if r.xref[3].gen != 1 || r.xref[6].gen != 1 {
+		t.Fatalf("fixture: page generations %d %d, want 1 1", r.xref[3].gen, r.xref[6].gen)
+	}
+	u := Update(r)
+	if err := u.SetPageOrder([]int{1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := u.WriteTo(&out); err != nil {
+		t.Fatal(err)
+	}
+	back := NewReaderOrFail(t, out.Bytes())
+	var check func(v any, depth int)
+	check = func(v any, depth int) {
+		if depth > 32 {
+			return
+		}
+		switch x := v.(type) {
+		case Ref:
+			if e, ok := back.xref[x.Num]; ok && !e.inObjStm && e.offset >= 0 && e.gen != x.Gen {
+				t.Errorf("reference %d %d R names an object whose generation is %d", x.Num, x.Gen, e.gen)
+			}
+		case Dict:
+			for _, k := range sortedKeys(x) {
+				check(x[k], depth+1)
+			}
+		case Array:
+			for _, e := range x {
+				check(e, depth+1)
+			}
+		case *rawStream:
+			check(x.dict, depth+1)
+		}
+	}
+	check(back.trailer, 0)
+	for num := range back.xref {
+		if obj, err := back.object(num); err == nil {
+			check(obj, 0)
+		}
+	}
+	if txt, _ := back.PageText(0); !strings.Contains(txt, "Second") {
+		t.Fatalf("page order not applied: %q", txt)
+	}
 }

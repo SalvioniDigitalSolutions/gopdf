@@ -563,7 +563,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 			ow.str("endobj\n")
 			continue
 		}
-		switch v := u.changed[num].(type) {
+		switch v := u.withLiveGens(u.changed[num], 0).(type) {
 		case *rawStream:
 			data := v.data
 			dict := cloneDict(v.dict)
@@ -621,6 +621,38 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		return ow.n, err
 	}
 	return ow.n, ow.err
+}
+
+// withLiveGens returns v with every reference carrying the generation
+// number its object is written under (objectGen): references built by the
+// update itself say generation 0, and an existing object rewritten under
+// its own generation would otherwise be named by a reference that misses.
+func (u *Updater) withLiveGens(v any, depth int) any {
+	if depth > maxCopyDepth {
+		return v
+	}
+	switch t := v.(type) {
+	case Ref:
+		if g := u.objectGen(t.Num); g != t.Gen {
+			return Ref{Num: t.Num, Gen: g}
+		}
+		return t
+	case Dict:
+		out := make(Dict, len(t))
+		for k, e := range t {
+			out[k] = u.withLiveGens(e, depth+1)
+		}
+		return out
+	case Array:
+		out := make(Array, len(t))
+		for i, e := range t {
+			out[i] = u.withLiveGens(e, depth+1)
+		}
+		return out
+	case *rawStream:
+		return &rawStream{dict: u.withLiveGens(t.dict, depth+1).(Dict), data: t.data}
+	}
+	return v
 }
 
 // objectGen returns the generation number of an existing indirect object, or 0
