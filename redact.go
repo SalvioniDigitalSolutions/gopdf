@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -691,6 +692,9 @@ func (rd *Redactor) buildPlan() error {
 			return fmt.Errorf("gopdf: redacting page %d: %w", page, err)
 		}
 	}
+	if err := rd.planUnscannedForms(); err != nil {
+		return err
+	}
 	if err := rd.planImages(byImage); err != nil {
 		return err
 	}
@@ -733,6 +737,114 @@ func (rd *Redactor) buildPlan() error {
 		return err
 	}
 	return nil
+}
+
+// planUnscannedForms removes the literal and pattern matches from every
+// form XObject the page scans did not reach: one a page lists in its
+// resources but never paints, the luminosity group of a soft mask, an
+// appearance stream. What such a form shows is still in the file, and a
+// soft mask's text is even drawn — as the shape of what it masks.
+func (rd *Redactor) planUnscannedForms() error {
+	if len(rd.literals) == 0 && len(rd.patterns) == 0 {
+		return nil
+	}
+	live, err := rd.rw.reachableFromTrailer()
+	if err != nil {
+		return err
+	}
+	nums := make([]int, 0, len(live))
+	for num := range live {
+		nums = append(nums, num)
+	}
+	sort.Ints(nums)
+	for _, num := range nums {
+		if _, done := rd.rw.replace[num]; done || rd.rw.drop[num] {
+			continue // already rewritten by a page scan, or going
+		}
+		stm, ok := rd.r.resolve(Ref{Num: num}).(*rawStream)
+		if !ok || rd.r.resolve(stm.dict["Subtype"]) != Name("Form") {
+			continue
+		}
+		data, err := rd.r.decodeStream(stm.dict, stm.data)
+		if err != nil {
+			continue
+		}
+		target := &editTarget{content: data, resources: stm.dict["Resources"], stream: stm}
+		box := [4]float64{-1e6, -1e6, 1e6, 1e6}
+		sc := &runScanner{
+			r:         rd.r,
+			mediaBox:  &box,
+			targets:   []*editTarget{target},
+			seen:      make(map[Ref]bool),
+			infos:     make(map[any]*fontInfo),
+			adoptForm: func(any) *rawStream { return nil }, // nested forms get their own turn
+		}
+		sc.scan(target, stm.dict["Resources"], identityMatrix, 0)
+		matched := rd.matchesInChains(sc.runs)
+		for _, run := range sc.runs {
+			ranges := mergeRanges(matched[run], len(run.Text))
+			if len(ranges) == 0 || run.target != target {
+				continue
+			}
+			repl, removed, err := redactedOps(run, ranges)
+			if err != nil {
+				repl, removed = []byte(""), run.Text
+			}
+			target.splices = append(target.splices, splice{run.start, run.end, repl})
+			run.replaced = true
+			rd.removedText = append(rd.removedText, removed)
+		}
+		out, err := applySplices(target.content, target.settledSplices())
+		if err != nil {
+			return err
+		}
+		out = rd.dropTaintedComments(out)
+		if len(target.splices) == 0 && bytes.Equal(out, data) {
+			continue
+		}
+		rd.rw.replace[num] = compressedStreamWith(stm.dict, out)
+	}
+	return nil
+}
+
+// dropTaintedComments removes the comments of a content stream that hold
+// what the redaction takes out. A comment draws nothing, so no page scan
+// sees it, but its bytes are in the file for anyone who decompresses it.
+func (rd *Redactor) dropTaintedComments(data []byte) []byte {
+	if len(rd.literals) == 0 && len(rd.patterns) == 0 || bytes.IndexByte(data, '%') < 0 {
+		return data
+	}
+	toks, truncated := tokenizeContentLimited(data)
+	if truncated {
+		return data
+	}
+	var out []byte
+	cursor, prevEnd := 0, 0
+	afterID := false
+	gap := func(end int) {
+		g := data[prevEnd:end]
+		if afterID || bytes.IndexByte(g, '%') < 0 {
+			return
+		}
+		text := string(g)
+		if redactString(text, rd.literals, rd.patterns, rd.mode()) == text {
+			return
+		}
+		out = append(out, data[cursor:prevEnd]...)
+		out = append(out, '\n')
+		cursor = end
+	}
+	for _, t := range toks {
+		gap(t.start)
+		op, isOp := t.val.(opKeyword)
+		afterID = isOp && op == "ID" // inline image data follows, not a comment
+		prevEnd = t.end
+	}
+	gap(len(data))
+	if out == nil {
+		return data
+	}
+	return append(out, data[cursor:]...)
 }
 
 // scrubRedactedStrings deletes matches of rd.literals (honoring rd.mode()) and
@@ -815,6 +927,11 @@ func (rd *Redactor) scrubRedactedStrings() error {
 				if got != orig {
 					return &rawStream{dict: nd, data: []byte(got)}, true
 				}
+			} else if t.dict["Subtype"] == Name("XML") || t.dict["Type"] == Name("Metadata") {
+				// A compressed packet holds the same text once inflated.
+				if got, ok := rd.scrubStreamText(t); ok {
+					return compressedStreamWith(nd, got), true
+				}
 			}
 			if ch {
 				return &rawStream{dict: nd, data: t.data}, true
@@ -823,6 +940,35 @@ func (rd *Redactor) scrubRedactedStrings() error {
 		}
 		return v, false
 	}
+	// A script given as a stream rather than a string (/JS stream) is
+	// text as much as a string is, and nothing marks the stream itself.
+	jsStreams := map[int]bool{}
+	for num := range live {
+		obj, err := rd.rw.object(num)
+		if err != nil {
+			continue
+		}
+		var find func(v any, depth int)
+		find = func(v any, depth int) {
+			if depth > maxCopyDepth {
+				return
+			}
+			switch t := v.(type) {
+			case Dict:
+				if ref, ok := t["JS"].(Ref); ok {
+					jsStreams[ref.Num] = true
+				}
+				for _, e := range t {
+					find(e, depth+1)
+				}
+			case Array:
+				for _, e := range t {
+					find(e, depth+1)
+				}
+			}
+		}
+		find(obj, 0)
+	}
 	for num := range live {
 		obj, err := rd.rw.object(num)
 		if err != nil || obj == nil {
@@ -830,9 +976,29 @@ func (rd *Redactor) scrubRedactedStrings() error {
 		}
 		if out, changed := walk(obj, 0); changed {
 			rd.rw.replace[num] = out
+			obj = out
+		}
+		if stm, ok := obj.(*rawStream); ok && jsStreams[num] {
+			if got, ok := rd.scrubStreamText(stm); ok {
+				rd.rw.replace[num] = compressedStreamWith(stm.dict, got)
+			}
 		}
 	}
 	return nil
+}
+
+// scrubStreamText returns a text stream's decoded bytes with every match
+// removed, reporting whether anything was.
+func (rd *Redactor) scrubStreamText(stm *rawStream) ([]byte, bool) {
+	data, err := rd.r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		return nil, false
+	}
+	got := redactString(string(data), rd.literals, rd.patterns, rd.mode())
+	if got == string(data) {
+		return nil, false
+	}
+	return []byte(got), true
 }
 
 func redactString(text string, literals []string, patterns []*regexp.Regexp, mode matchMode) string {
@@ -1007,6 +1173,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	if err != nil {
 		return err
 	}
+	newContent = rd.dropTaintedComments(newContent)
 	bars := rd.bars[page]
 	for _, a := range areas {
 		bars = append(bars, redactBar{box: a, label: rd.label})
@@ -1041,6 +1208,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		if err != nil {
 			return err
 		}
+		data = rd.dropTaintedComments(data)
 		rd.rw.replace[ref.Num] = compressedStreamWith(target.stream.dict, data)
 	}
 
