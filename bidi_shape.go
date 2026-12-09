@@ -569,15 +569,20 @@ func classifyBidi(r rune) bidiClass {
 		r == 0x2066 || r == 0x2067 || r == 0x2068 || r == 0x2069 || r == 0xFEFF:
 		return bcBN
 	// Hebrew (0590-05FF, FB1D-FB4F)
-	case (r >= 0x0590 && r <= 0x05FF) || (r >= 0xFB1D && r <= 0xFB4F):
+	// and the other right-to-left scripts: NKo, Samaritan, Mandaic
+	// (07C0-085F) and the supplementary-plane RTL blocks.
+	case (r >= 0x0590 && r <= 0x05FF) || (r >= 0xFB1D && r <= 0xFB4F) ||
+		(r >= 0x07C0 && r <= 0x085F) || (r >= 0x10800 && r <= 0x10FFF) ||
+		(r >= 0x1E800 && r <= 0x1EDFF):
 		if unicode.Is(unicode.Mn, r) {
 			return bcNSM
 		}
 		return bcR
 	// Arabic, Syriac, Thaana, NKo, Arabic Presentation Forms A/B (excluding U+FEFF BOM)
-	case (r >= 0x0600 && r <= 0x06FF) || (r >= 0x0750 && r <= 0x077F) ||
+	case (r >= 0x0600 && r <= 0x074F) || (r >= 0x0750 && r <= 0x077F) ||
+		(r >= 0x0780 && r <= 0x07BF) || (r >= 0x0860 && r <= 0x089F) ||
 		(r >= 0x08A0 && r <= 0x08FF) || (r >= 0xFB50 && r <= 0xFDFF) ||
-		(r >= 0xFE70 && r <= 0xFEFC):
+		(r >= 0xFE70 && r <= 0xFEFC) || (r >= 0x1EE00 && r <= 0x1EEFF):
 		if (r >= 0x0660 && r <= 0x0669) || r == 0x066B || r == 0x066C {
 			return bcAN // Arabic-Indic digits and Arabic decimal/thousands separators
 		}
