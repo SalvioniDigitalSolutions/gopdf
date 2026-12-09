@@ -468,6 +468,19 @@ func (r *Reader) CheckPDFX(level PDFXConformance) []PDFXIssue {
 				}
 			}
 		}
+		// A tiling pattern's cell is page content drawn with its own
+		// resources, so it is held to the same rules as a form.
+		if pats, ok := r.resolve(res["Pattern"]).(Dict); ok {
+			for _, k := range sortedKeys(pats) {
+				stm, ok := r.resolve(pats[k]).(*rawStream)
+				if !ok || visited[stm] {
+					continue
+				}
+				visited[stm] = true
+				patRes, _ := r.resolve(stm.dict["Resources"]).(Dict)
+				checkScope(page, patRes, []*rawStream{stm}, fmt.Sprintf("Pattern /%s", k), visited, depth+1)
+			}
+		}
 	}
 
 	for i := range r.pages {
@@ -478,11 +491,23 @@ func (r *Reader) CheckPDFX(level PDFXConformance) []PDFXIssue {
 		if pd["TrimBox"] != nil && pd["ArtBox"] != nil {
 			add(i, "TrimBox and ArtBox are mutually exclusive", "ISO 15930 forbids declaring both /TrimBox and /ArtBox on the same page")
 		}
+		// ISO 15930: the TrimBox or ArtBox lies inside the BleedBox, when
+		// there is one, and the BleedBox inside the MediaBox.
+		mb := normalizeRectCorners(r.pages[i].mediaBox)
+		outer, outerName := mb, "MediaBox"
 		if bleed := floatArray(r, pd["BleedBox"]); len(bleed) == 4 {
 			nb := normalizeRectCorners([4]float64{bleed[0], bleed[1], bleed[2], bleed[3]})
-			mb := normalizeRectCorners(r.pages[i].mediaBox)
 			if nb[0] < mb[0]-0.5 || nb[1] < mb[1]-0.5 || nb[2] > mb[2]+0.5 || nb[3] > mb[3]+0.5 {
 				add(i, "BleedBox exceeds MediaBox", "page /BleedBox must lie inside /MediaBox")
+			}
+			outer, outerName = nb, "BleedBox"
+		}
+		for _, key := range []Name{"TrimBox", "ArtBox"} {
+			if box := floatArray(r, pd[key]); len(box) == 4 {
+				nb := normalizeRectCorners([4]float64{box[0], box[1], box[2], box[3]})
+				if nb[0] < outer[0]-0.5 || nb[1] < outer[1]-0.5 || nb[2] > outer[2]+0.5 || nb[3] > outer[3]+0.5 {
+					add(i, fmt.Sprintf("%s exceeds %s", key, outerName), fmt.Sprintf("page /%s must lie inside /%s", key, outerName))
+				}
 			}
 		}
 		if noTrans {
