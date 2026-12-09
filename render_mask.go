@@ -104,6 +104,13 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 	}
 	st := newRenderState()
 	st.ctm = inner
+	// The mask is a form, and a form is clipped to its box: outside it
+	// the mask is its backdrop (§11.6.5.2), not whatever the form drew
+	// past its edge.
+	if bb := floatArray(rn.r, group.dict["BBox"]); len(bb) == 4 {
+		st.baseClip = sub.intersectClip(nil, boxPath(bb, inner), false)
+		st.clip = st.baseClip
+	}
 	sub.run(content, group.dict["Resources"], inner, st, rn.maskDepth+1)
 
 	out := fullMask(rn.w, rn.h, make([]float32, rn.w*rn.h))

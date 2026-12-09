@@ -201,3 +201,30 @@ func TestReviewRenderFineDashDrawsWholeLine(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewRenderSoftMaskClippedToBBox verifies that a soft mask's form
+// is clipped to its /BBox, as pdftoppm draws it: a luminosity mask whose
+// 50x50 box holds a white fill drawn over the whole page lets the masked
+// red through only inside the box. Unclipped, the mask was white across
+// the page and the red covered all of it.
+func TestReviewRenderSoftMaskClippedToBBox(t *testing.T) {
+	r := NewReaderOrFail(t, auditPDF(map[int]string{
+		1: "<< /Type /Catalog /Pages 2 0 R >>",
+		2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /M << /SMask << /S /Luminosity /G 5 0 R >> >> >> >> /Contents 4 0 R >>",
+		4: auditStream("", "/M gs 1 0 0 rg 0 0 100 100 re f"),
+		5: auditStream("/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Group << /S /Transparency /CS /DeviceGray >>", "1 g 0 0 100 100 re f"),
+	}))
+	img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := reviewRGBA(img, 25, 75); c.R < 200 || c.G > 60 {
+		t.Fatalf("inside the mask box painted %v, want red", c)
+	}
+	for _, p := range []image.Point{{75, 75}, {25, 25}, {75, 25}} {
+		if c := reviewRGBA(img, p.X, p.Y); c.G < 200 {
+			t.Fatalf("outside the mask box at %v painted %v, want white", p, c)
+		}
+	}
+}
