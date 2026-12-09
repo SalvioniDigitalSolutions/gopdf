@@ -656,6 +656,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			beginObj(annotNums[i][j])
 			ow.printf("<< /Type /Annot /Subtype /Link /Rect [%s %s %s %s] /Border [0 0 0]",
 				fl(l.x), fl(p.h-l.y-l.h), fl(l.x+l.w), fl(p.h-l.y))
+			if d.pdfa != "" {
+				// ISO 19005 (PDF/A-1 6.5.3, PDF/A-2/3/4 6.3.2): every annotation
+				// needs /F with the Print flag set.
+				ow.str(" /F 4")
+			}
 			if l.url != "" {
 				ow.str(" /A << /S /URI /URI ")
 				ow.pdfString(l.url)

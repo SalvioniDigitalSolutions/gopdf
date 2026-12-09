@@ -607,6 +607,7 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	}
 	// Disallowed actions & scripts across Catalog, Pages, and Annotations.
 	checkPDFAActions(r, add)
+	checkPDFAAnnotationFlags(r, add)
 
 	// Every font on every page (including nested Form XObjects) must travel
 	// with the file.

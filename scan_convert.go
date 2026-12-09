@@ -1467,7 +1467,13 @@ func assembleConvertedDocument(
 
 		// 4. Optional low-confidence QA review highlight annotations.
 		if opts.HighlightLowConfidence && len(rep.LowConfidenceWords) > 0 {
-			emitLowConfidenceHighlights(p, rep.LowConfidenceWords)
+			if part, _, _, _ := pdfaExtendedPartConfRev(opts.PDFA); part == "1" {
+				// The review highlights are translucent (/CA + /BM Multiply),
+				// and PDF/A-1 (ISO 19005-1 §6.4) forbids all transparency.
+				rep.Warnings = append(rep.Warnings, "low-confidence review highlights omitted: PDF/A-1 forbids transparency")
+			} else {
+				emitLowConfidenceHighlights(p, rep.LowConfidenceWords)
+			}
 		}
 
 		// 4b. Clickable internal footnote links (body reference -> bottom /Note).
@@ -1807,6 +1813,15 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 	}
 
 	if opts.OutputEncryption != nil {
+		if opts.PDFA != "" {
+			// ISO 19005 forbids encryption in every PDF/A part, so the read-back
+			// verification above no longer describes the file being returned.
+			if !opts.BestEffort {
+				return nil, report, fmt.Errorf("gopdf: PDF/A-%s output cannot be encrypted (ISO 19005 forbids encryption)", opts.PDFA)
+			}
+			report.PDFAVerified = false
+			report.Warnings = append(report.Warnings, "output encryption voids PDF/A conformance (ISO 19005 forbids encryption)")
+		}
 		encBytes, eerr := applyOutputEncryptionToPDFBytes(out, *opts.OutputEncryption)
 		if eerr != nil {
 			return nil, report, fmt.Errorf("gopdf: encrypting output PDF: %w", eerr)

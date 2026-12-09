@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image/png"
 	"io"
 	"math"
@@ -922,12 +923,17 @@ func (r *ScanConvertReport) WriteEPUB(w io.Writer) error {
 	zw := zip.NewWriter(w)
 
 	// 1. EPUB OCF requirement: `mimetype` MUST be the very first entry, stored
-	// uncompressed (zip.Store) with no extra header fields.
+	// uncompressed (zip.Store) with no extra header fields. CreateRaw with a
+	// precomputed CRC and sizes keeps the local header self-describing (no
+	// bit-3 data descriptor), which streaming readers require for stored data.
 	mh := &zip.FileHeader{
-		Name:   "mimetype",
-		Method: zip.Store,
+		Name:               "mimetype",
+		Method:             zip.Store,
+		CRC32:              crc32.ChecksumIEEE([]byte(epubMimetype)),
+		CompressedSize64:   uint64(len(epubMimetype)),
+		UncompressedSize64: uint64(len(epubMimetype)),
 	}
-	mw, err := zw.CreateHeader(mh)
+	mw, err := zw.CreateRaw(mh)
 	if err != nil {
 		_ = zw.Close()
 		return fmt.Errorf("gopdf: creating epub mimetype entry: %w", err)

@@ -265,6 +265,7 @@ func checkPDFAExtended(r *Reader, level PDFAConformance) []PDFAIssue {
 
 	// 4. Prohibited actions / scripts across Catalog, Pages, and Annotations.
 	checkPDFAActions(r, add)
+	checkPDFAAnnotationFlags(r, add)
 
 	// 5. Font embedding and (for PDF/A-4*) ToUnicode checks across every page
 	// and Form XObject.
@@ -363,6 +364,44 @@ func checkPDFAActions(r *Reader, add func(page int, rule, detail string)) {
 				if ad["AA"] != nil {
 					inspectAA(page, ad["AA"], fmt.Sprintf("annotation %d", idx))
 				}
+			}
+		}
+	}
+}
+
+// checkPDFAAnnotationFlags enforces ISO 19005-1 §6.5.3 / ISO 19005-2/3/4
+// §6.3.2: every annotation (other than /Popup) carries an /F entry whose
+// Print flag is set and whose Invisible, Hidden and NoView flags are clear.
+func checkPDFAAnnotationFlags(r *Reader, add func(page int, rule, detail string)) {
+	const (
+		flagInvisible = 1
+		flagHidden    = 2
+		flagPrint     = 4
+		flagNoView    = 32
+	)
+	for page := 0; page < len(r.pages); page++ {
+		annots, ok := r.resolve(r.pages[page].dict["Annots"]).(Array)
+		if !ok {
+			continue
+		}
+		for idx, aRaw := range annots {
+			ad, ok := r.resolve(aRaw).(Dict)
+			if !ok {
+				continue
+			}
+			sub, _ := r.resolve(ad["Subtype"]).(Name)
+			if sub == Name("Popup") {
+				continue
+			}
+			f, ok := toInt(r.resolve(ad["F"]))
+			if !ok {
+				add(page, "every annotation must carry the /F key",
+					fmt.Sprintf("annotation %d (/%s) has no /F flags", idx, sub))
+				continue
+			}
+			if f&flagPrint == 0 || f&(flagInvisible|flagHidden|flagNoView) != 0 {
+				add(page, "every annotation must be printable and visible",
+					fmt.Sprintf("annotation %d (/%s) has /F %d", idx, sub, f))
 			}
 		}
 	}
@@ -614,7 +653,57 @@ func checkPDFA1Rules(r *Reader, add func(page int, rule, detail string)) {
 		if pd["AF"] != nil {
 			add(page, "PDF/A-1 forbids embedded associated files (/AF)", "page declares /AF")
 		}
-		checkRes(page, r.InheritedPageValue(page, "Resources"), make(map[int]bool), 0)
+		seenObjs := make(map[int]bool)
+		checkRes(page, r.InheritedPageValue(page, "Resources"), seenObjs, 0)
+
+		// Annotation opacity and appearance streams are page content too
+		// (ISO 19005-1 §6.4, §6.5.3).
+		annots, _ := r.resolve(pd["Annots"]).(Array)
+		for idx, aRaw := range annots {
+			ad, ok := r.resolve(aRaw).(Dict)
+			if !ok {
+				continue
+			}
+			if ca, ok := toFloat(r.resolve(ad["CA"])); ok && ca < 0.999999 {
+				reportOnce(page, fmt.Sprintf("annotCA:%d", idx),
+					"PDF/A-1 forbids transparency",
+					fmt.Sprintf("annotation %d sets /CA = %s (< 1)", idx, fl(ca)))
+			}
+			ap, ok := r.resolve(ad["AP"]).(Dict)
+			if !ok {
+				continue
+			}
+			for _, apKey := range sortedKeys(ap) {
+				var streams []any
+				switch v := r.resolve(ap[apKey]).(type) {
+				case *rawStream:
+					streams = append(streams, ap[apKey])
+				case Dict:
+					for _, sk := range sortedKeys(v) {
+						streams = append(streams, v[sk])
+					}
+				}
+				for _, sRaw := range streams {
+					if ref, isRef := sRaw.(Ref); isRef {
+						if seenObjs[ref.Num] {
+							continue
+						}
+						seenObjs[ref.Num] = true
+					}
+					stm, ok := r.resolve(sRaw).(*rawStream)
+					if !ok || stm == nil {
+						continue
+					}
+					label := fmt.Sprintf("annotation %d appearance /%s", idx, apKey)
+					if grp, exists := stm.dict["Group"]; exists {
+						checkTransparencyGroup(page, grp, label)
+					}
+					if stm.dict["Resources"] != nil {
+						checkRes(page, stm.dict["Resources"], seenObjs, 1)
+					}
+				}
+			}
+		}
 	}
 }
 
