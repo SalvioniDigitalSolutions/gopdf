@@ -650,6 +650,17 @@ func (s Signature) VerifyIncrementalChanges() ([]MDPViolation, error) {
 	for _, f := range s.r.FormFields() {
 		currFields[f.Name] = f
 	}
+	// Signature fields that carry a signature: only these are co-signatures
+	// or document timestamps. An empty signature field is a field like any
+	// other, and with an appearance of its own it draws over the page.
+	signedFields := make(map[string]bool)
+	for _, w := range s.r.formWidgets() {
+		if w.field.Type == FieldSignature {
+			if _, ok := s.r.resolve(w.fieldD["V"]).(Dict); ok {
+				signedFields[w.field.Name] = true
+			}
+		}
+	}
 	lockedFieldReported := make(map[string]bool)
 
 	currNames := make([]string, 0, len(currFields))
@@ -670,8 +681,11 @@ func (s Signature) VerifyIncrementalChanges() ([]MDPViolation, error) {
 						Message: fmt.Sprintf("signature field %q added despite /DocMDP /P 1", name),
 						Page:    -1,
 					})
+					continue
 				}
-				continue
+				if signedFields[name] {
+					continue
+				}
 			}
 			if s.Certified && s.Permissions <= 2 {
 				out = append(out, MDPViolation{
