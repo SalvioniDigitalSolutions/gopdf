@@ -940,8 +940,10 @@ func (rd *Redactor) scrubRedactedStrings() error {
 		}
 		return v, false
 	}
-	// A script given as a stream rather than a string (/JS stream) is
-	// text as much as a string is, and nothing marks the stream itself.
+	// A script given as a stream rather than a string (/JS stream), and
+	// the XML packets of an XFA form (/AcroForm /XFA), are text as much as
+	// a string is, and nothing marks the stream itself. scrubXFA reaches
+	// the latter only for literals, not for patterns.
 	jsStreams := map[int]bool{}
 	for num := range live {
 		obj, err := rd.rw.object(num)
@@ -957,6 +959,20 @@ func (rd *Redactor) scrubRedactedStrings() error {
 			case Dict:
 				if ref, ok := t["JS"].(Ref); ok {
 					jsStreams[ref.Num] = true
+				}
+				xfa := t["XFA"]
+				if ref, ok := xfa.(Ref); ok {
+					jsStreams[ref.Num] = true
+					if arr, err := rd.rw.object(ref.Num); err == nil {
+						xfa = arr
+					}
+				}
+				if arr, ok := xfa.(Array); ok {
+					for _, e := range arr {
+						if ref, ok := e.(Ref); ok {
+							jsStreams[ref.Num] = true
+						}
+					}
 				}
 				for _, e := range t {
 					find(e, depth+1)

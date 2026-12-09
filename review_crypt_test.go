@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"crypto/md5"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -281,5 +282,25 @@ func TestReviewCryptLegacyWriterPDFDocPassword(t *testing.T) {
 		[]byte("0123456789abcdef"), 4, 16, true)
 	if !bytes.Equal(c.key, want) {
 		t.Fatalf("file key was not derived from the PDFDocEncoded password")
+	}
+}
+
+// An XFA form's datasets packet holds every field value. scrubXFA only
+// applies the literals, so a value removed by a pattern stayed in it.
+func TestReviewCryptRedactXFAPatternLeak(t *testing.T) {
+	objs := reviewCryptBase("BT /F1 12 Tf 72 650 Td (SSN 123-45-6789) Tj ET", " /AcroForm << /Fields [] /XFA [(datasets) 6 0 R] >>", "", "")
+	objs[6] = "STREAM:|<xfa:datasets><ssn>123-45-6789</ssn></xfa:datasets>"
+	r, err := NewReader(reviewCryptPDF(t, objs, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := Redact(r)
+	rd.Pattern(regexp.MustCompile(`\d{3}-\d{2}-\d{4}`))
+	var buf bytes.Buffer
+	if _, err := rd.WriteTo(&buf); err != nil {
+		t.Fatalf("redaction failed: %v", err)
+	}
+	if leaks := reviewCryptLeaks(t, buf.Bytes(), "123-45-6789"); len(leaks) > 0 {
+		t.Fatalf("redacted value survives: %v", leaks)
 	}
 }
