@@ -798,13 +798,92 @@ func (rd *Redactor) planUnscannedForms() error {
 		if err != nil {
 			return err
 		}
-		out = rd.dropTaintedComments(out)
+		out = rd.cleanContent(out)
 		if len(target.splices) == 0 && bytes.Equal(out, data) {
 			continue
 		}
 		rd.rw.replace[num] = compressedStreamWith(stm.dict, out)
 	}
 	return nil
+}
+
+// cleanContent removes from a rewritten content stream what no page
+// scan reads: the comments, and the strings of the inline dictionaries
+// of marked content (/Alt, /ActualText, /E) where no text is shown —
+// scrubContentStrings applies the literals there but not the patterns.
+func (rd *Redactor) cleanContent(data []byte) []byte {
+	data = rd.dropTaintedComments(data)
+	if len(rd.patterns) == 0 {
+		return data
+	}
+	toks, truncated := tokenizeContentLimited(data)
+	if truncated {
+		return data
+	}
+	var scrub func(v any, depth int) (any, bool)
+	scrub = func(v any, depth int) (any, bool) {
+		if depth > maxCopyDepth {
+			return v, false
+		}
+		switch t := v.(type) {
+		case String:
+			text := decodeTextString(t)
+			got := redactString(text, rd.literals, rd.patterns, rd.mode())
+			if got == text {
+				return t, false
+			}
+			return String(textStringBytes(got)), true
+		case Dict:
+			var out Dict
+			for _, k := range sortedKeys(t) {
+				if cp, ch := scrub(t[k], depth+1); ch {
+					if out == nil {
+						out = cloneDict(t)
+					}
+					out[k] = cp
+				}
+			}
+			if out == nil {
+				return t, false
+			}
+			return out, true
+		case Array:
+			var out Array
+			for i, e := range t {
+				if cp, ch := scrub(e, depth+1); ch {
+					if out == nil {
+						out = append(Array{}, t...)
+					}
+					out[i] = cp
+				}
+			}
+			if out == nil {
+				return t, false
+			}
+			return out, true
+		}
+		return v, false
+	}
+	var out bytes.Buffer
+	cursor := 0
+	for _, t := range toks {
+		d, ok := t.val.(Dict)
+		if !ok {
+			continue
+		}
+		nd, ch := scrub(d, 0)
+		if !ch {
+			continue
+		}
+		out.Write(data[cursor:t.start])
+		writeValue(&out, nd, &writeCtx{})
+		cursor = t.end
+	}
+	if cursor == 0 {
+		return data
+	}
+	out.Write(data[cursor:])
+	return out.Bytes()
 }
 
 // dropTaintedComments removes the comments of a content stream that hold
@@ -1189,7 +1268,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	if err != nil {
 		return err
 	}
-	newContent = rd.dropTaintedComments(newContent)
+	newContent = rd.cleanContent(newContent)
 	bars := rd.bars[page]
 	for _, a := range areas {
 		bars = append(bars, redactBar{box: a, label: rd.label})
@@ -1224,7 +1303,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		if err != nil {
 			return err
 		}
-		data = rd.dropTaintedComments(data)
+		data = rd.cleanContent(data)
 		rd.rw.replace[ref.Num] = compressedStreamWith(target.stream.dict, data)
 	}
 

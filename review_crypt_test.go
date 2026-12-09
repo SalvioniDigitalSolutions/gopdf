@@ -304,3 +304,23 @@ func TestReviewCryptRedactXFAPatternLeak(t *testing.T) {
 		t.Fatalf("redacted value survives: %v", leaks)
 	}
 }
+
+// A marked-content inline dictionary (/Alt, /ActualText) around no shown
+// text: scrubContentStrings applies only the literals, so a value a
+// Pattern removed stayed in the rewritten page content.
+func TestReviewCryptRedactInlineAltPatternLeak(t *testing.T) {
+	objs := reviewCryptBase("/P <</MCID 0 /Alt (id 123-45-6789)>> BDC EMC\nBT /F1 12 Tf 72 650 Td (SSN 123-45-6789) Tj ET", "", "", "")
+	r, err := NewReader(reviewCryptPDF(t, objs, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rd := Redact(r)
+	rd.Pattern(regexp.MustCompile(`\d{3}-\d{2}-\d{4}`))
+	var buf bytes.Buffer
+	if _, err := rd.WriteTo(&buf); err != nil {
+		t.Fatalf("redaction failed: %v", err)
+	}
+	if leaks := reviewCryptLeaks(t, buf.Bytes(), "123-45-6789"); len(leaks) > 0 {
+		t.Fatalf("redacted value survives: %v", leaks)
+	}
+}
