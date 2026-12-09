@@ -228,3 +228,39 @@ func TestReviewRenderSoftMaskClippedToBBox(t *testing.T) {
 		}
 	}
 }
+
+// TestReviewRenderZeroLengthDashesAreDots verifies that a dash pattern
+// whose dashes have no length draws a dot at each under round caps
+// (ISO 32000-1 §8.4.3.6), as pdftoppm does. The dash cutter stopped at
+// the first zero-length dash and drew nothing at all.
+func TestReviewRenderZeroLengthDashesAreDots(t *testing.T) {
+	page := func(content string) image.Image {
+		t.Helper()
+		r := NewReaderOrFail(t, auditPDF(map[int]string{
+			1: "<< /Type /Catalog /Pages 2 0 R >>",
+			2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+			3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+			4: auditStream("", content),
+		}))
+		img, err := r.RenderPage(0, RenderOpts{DPI: 72, IncludeVector: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	// Dots every 8 units from x=10: 10, 18, ..., 50, ..., 82.
+	img := page("4 w [0 8] 0 d 1 J 10 50 m 90 50 l S")
+	for _, x := range []int{10, 50, 82} {
+		if c := reviewRGBA(img, x, 49); c.R > 100 {
+			t.Fatalf("round-capped zero-length dash at x=%d painted %v, want a dark dot", x, c)
+		}
+	}
+	if c := reviewRGBA(img, 54, 49); c.R < 200 {
+		t.Fatalf("between dots at x=54 painted %v, want white", c)
+	}
+	// Butt caps: a dash of no length draws nothing.
+	img = page("4 w [0 8] 0 d 0 J 10 50 m 90 50 l S")
+	if n := auditDarkIn(img, img.Bounds()); n != 0 {
+		t.Fatalf("butt-capped zero-length dashes painted %d dark pixels, want none", n)
+	}
+}

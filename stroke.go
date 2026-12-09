@@ -323,6 +323,28 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 			}
 			pos := 0.0
 			for segLen-pos > 1e-9 && len(out) < maxDashSegments {
+				if left <= 1e-9 {
+					// A dash of no length (§8.4.3.6): under a round or
+					// square cap it is a dot, so it is kept as a single
+					// point; the pattern then moves on without advancing.
+					at := point{a.x + (b.x-a.x)*pos/segLen, a.y + (b.y-a.y)*pos/segLen}
+					if on {
+						if len(cur) > 1 {
+							out = append(out, subpath{pts: cur})
+						} else {
+							out = append(out, subpath{pts: []point{at}})
+						}
+					}
+					on = !on
+					idx = (idx + 1) % len(pattern)
+					left = pattern[idx]
+					if on {
+						cur = []point{at}
+					} else {
+						cur = nil
+					}
+					continue
+				}
 				step := math.Min(left, segLen-pos)
 				nextPos := pos + step
 				if nextPos <= pos || math.IsNaN(nextPos) || math.IsInf(nextPos, 0) {
