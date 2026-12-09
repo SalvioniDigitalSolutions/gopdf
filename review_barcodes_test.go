@@ -1,6 +1,9 @@
 package gopdf
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 // reviewQRStripesBin is a binary plane of vertical stripes whose every row is
 // a 1:1:3:1:1 finder-like run sequence while every column is a single run
@@ -153,4 +156,46 @@ func TestReviewBarcodesDedupeITFAcrossZBar(t *testing.T) {
 	if out := dedupeBarcodes(in); len(out) != 1 {
 		t.Fatalf("dedupeBarcodes kept %d entries for one ITF symbol: %+v", len(out), out)
 	}
+}
+
+// findBlackComponentBBoxes (DataMatrix candidate search) used to allocate
+// ~40 bytes per pixel on noisy scans (int-sized runs grown by append plus a
+// root->box map): 1.5 GB for a 6000x6000 noise page, several GB at the
+// 200 MP raster limit.
+func TestReviewBarcodesComponentBBoxesAllocBounded(t *testing.T) {
+	const n = 1024
+	bin := make([]uint8, n*n)
+	seed := uint32(12345)
+	for i := range bin {
+		seed = seed*1664525 + 1013904223
+		bin[i] = uint8(seed >> 31)
+	}
+	var boxes []ccBBox
+	allocs := reviewTotalAlloc(func() { boxes = findBlackComponentBBoxes(bin, n, n) })
+	if len(boxes) == 0 {
+		t.Fatal("no components found")
+	}
+	area := 0
+	for _, b := range boxes {
+		area += b.area
+	}
+	black := 0
+	for _, v := range bin {
+		black += int(v)
+	}
+	if area != black {
+		t.Fatalf("component areas sum to %d, want %d black pixels", area, black)
+	}
+	if limit := uint64(12 * n * n); allocs > limit {
+		t.Fatalf("findBlackComponentBBoxes allocated %d bytes for %dx%d, want <= %d", allocs, n, n, limit)
+	}
+}
+
+func reviewTotalAlloc(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
 }
