@@ -3,6 +3,7 @@ package gopdf
 import (
 	"bytes"
 	"compress/zlib"
+	"crypto/md5"
 	"fmt"
 	"sort"
 	"strings"
@@ -25,6 +26,11 @@ func reviewCryptPDF(t *testing.T, objs map[int]string, trailerExtra string) []by
 	for _, n := range nums {
 		offs[n] = out.Len()
 		body := objs[n]
+		if rest, ok := strings.CutPrefix(body, "RAWSTREAM:"); ok {
+			dict, data, _ := strings.Cut(rest, "|")
+			fmt.Fprintf(&out, "%d 0 obj\n<<%s /Length %d>>\nstream\n%s\nendstream\nendobj\n", n, dict, len(data), data)
+			continue
+		}
 		if rest, ok := strings.CutPrefix(body, "STREAM:"); ok {
 			dict, data, _ := strings.Cut(rest, "|")
 			var z bytes.Buffer
@@ -189,5 +195,91 @@ func TestReviewCryptRedactContentCommentLeak(t *testing.T) {
 	}
 	if txt, _ := r.PageText(0); !strings.Contains(txt, "kept") {
 		t.Fatalf("content after the comment was lost: %q", txt)
+	}
+}
+
+// reviewCryptR4File builds an AES-128 (V=4 R=4) document whose user and
+// owner passwords are the given byte strings, the way Acrobat and qpdf
+// write one: Algorithms 2, 3 and 5 over the raw password bytes.
+func reviewCryptR4File(t *testing.T, userPw, ownerPw []byte) []byte {
+	t.Helper()
+	id := []byte("0123456789abcdef")
+	const n = 16
+	p := int32(-4)
+	sum := md5.Sum(padPassword(ownerPw))
+	okey := sum[:]
+	for i := 0; i < 50; i++ {
+		s := md5.Sum(okey)
+		okey = s[:]
+	}
+	okey = okey[:n]
+	o, _ := rc4Apply(okey, padPassword(userPw))
+	tmp := make([]byte, n)
+	for i := 1; i <= 19; i++ {
+		for j := range okey {
+			tmp[j] = okey[j] ^ byte(i)
+		}
+		o, _ = rc4Apply(tmp, o)
+	}
+	key := legacyFileKey(userPw, o, p, id, 4, n, true)
+	h := md5.New()
+	h.Write(padBytes)
+	h.Write(id)
+	u, _ := rc4Apply(key, h.Sum(nil))
+	for i := 1; i <= 19; i++ {
+		for j := range key {
+			tmp[j] = key[j] ^ byte(i)
+		}
+		u, _ = rc4Apply(tmp, u)
+	}
+	u = append(u, make([]byte, 16)...)
+	c := &stdCrypt{key: key, r: 4}
+	content, _ := c.encrypt(4, 0, []byte("BT /F1 12 Tf 72 700 Td (Opened) Tj ET"), cryptAESV2)
+	hexs := func(b []byte) string { return fmt.Sprintf("<%x>", b) }
+	objs := map[int]string{
+		1: "<< /Type /Catalog /Pages 2 0 R >>",
+		2: "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		3: "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+		5: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		6: "<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /O " + hexs(o) + " /U " + hexs(u) +
+			" /StmF /StdCF /StrF /StdCF /CF << /StdCF << /CFM /AESV2 /AuthEvent /DocOpen /Length 16 >> >> >>",
+	}
+	objs[4] = "RAWSTREAM:|" + string(content)
+	return reviewCryptPDF(t, objs, " /Encrypt 6 0 R /ID ["+hexs(id)+" "+hexs(id)+"]")
+}
+
+// A revision 2-4 password is PDFDocEncoded (ISO 32000-1 §7.6.3.3); the
+// reader only tried its UTF-8 bytes, so a file Acrobat or qpdf encrypted
+// with "pässwörd" could not be opened with that password.
+func TestReviewCryptLegacyPDFDocPassword(t *testing.T) {
+	user := []byte("p\xe4ssw\xf6rd") // PDFDocEncoding of "pässwörd"
+	owner := []byte("\xf6wner")      // "öwner"
+	data := reviewCryptR4File(t, user, owner)
+	for _, pw := range []string{"pässwörd", "öwner"} {
+		r, err := NewReaderPassword(data, pw)
+		if err != nil {
+			t.Errorf("password %q: %v", pw, err)
+			continue
+		}
+		if txt, _ := r.PageText(0); !strings.Contains(txt, "Opened") {
+			t.Errorf("password %q: page text %q", pw, txt)
+		}
+	}
+	if _, err := NewReaderPassword(data, "wrong"); err == nil {
+		t.Error("a wrong password opened the file")
+	}
+}
+
+// The AES-128 writer must store a non-ASCII password as PDFDocEncoding,
+// as other readers look for it there.
+func TestReviewCryptLegacyWriterPDFDocPassword(t *testing.T) {
+	c, err := buildAES128("pässwörd", "öwner", -4, []byte("0123456789abcdef"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := legacyFileKey([]byte("p\xe4ssw\xf6rd"), []byte(c.encDict["O"].(String)), -4,
+		[]byte("0123456789abcdef"), 4, 16, true)
+	if !bytes.Equal(c.key, want) {
+		t.Fatalf("file key was not derived from the PDFDocEncoded password")
 	}
 }

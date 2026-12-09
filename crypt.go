@@ -253,21 +253,64 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		return nil, errors.New("gopdf: malformed /Encrypt dictionary")
 	}
 
-	// Try the password as the user password, then as the owner password
-	// (which recovers the user password first).
-	key := legacyFileKey(pw, []byte(o), int32(pVal), c.id, rev, n, encryptMetadata)
-	if legacyAuthUser(key, []byte(u), c.id, rev) {
-		c.key = key
-		return c, nil
+	// Revisions 2-4 take the password in PDFDocEncoding (ISO 32000-1
+	// §7.6.3.3), which is how Acrobat and qpdf store a non-ASCII one; the
+	// UTF-8 bytes are tried as well, for producers that used them.
+	cands := [][]byte{pw}
+	if doc, ok := legacyPasswordBytes(password); ok && !bytes.Equal(doc, pw) {
+		cands = append(cands, doc)
 	}
-	if userPw, ok := legacyRecoverUserPassword(pw, []byte(o), rev, n); ok {
-		key = legacyFileKey(userPw, []byte(o), int32(pVal), c.id, rev, n, encryptMetadata)
+	for _, pw := range cands {
+		// Try the password as the user password, then as the owner password
+		// (which recovers the user password first).
+		key := legacyFileKey(pw, []byte(o), int32(pVal), c.id, rev, n, encryptMetadata)
 		if legacyAuthUser(key, []byte(u), c.id, rev) {
 			c.key = key
 			return c, nil
 		}
+		if userPw, ok := legacyRecoverUserPassword(pw, []byte(o), rev, n); ok {
+			key = legacyFileKey(userPw, []byte(o), int32(pVal), c.id, rev, n, encryptMetadata)
+			if legacyAuthUser(key, []byte(u), c.id, rev) {
+				c.key = key
+				return c, nil
+			}
+		}
 	}
 	return nil, ErrPasswordRequired
+}
+
+// legacyPasswordBytes encodes a password in PDFDocEncoding, as revisions
+// 2-4 of the standard security handler require, reporting false when a
+// character has no PDFDocEncoding code.
+func legacyPasswordBytes(s string) ([]byte, bool) {
+	out := make([]byte, 0, len(s))
+	for _, r := range s {
+		found := false
+		for b := 0; b < 256; b++ {
+			code := pdfDocEncoding[b]
+			if code == 0 {
+				code = rune(b)
+			}
+			if code == r {
+				out = append(out, byte(b))
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, false
+		}
+	}
+	return out, true
+}
+
+// legacyPasswordOrUTF8 is the byte form a revision 2-4 password is
+// written with: PDFDocEncoding where it can be, the UTF-8 otherwise.
+func legacyPasswordOrUTF8(s string) []byte {
+	if b, ok := legacyPasswordBytes(s); ok {
+		return b
+	}
+	return []byte(s)
 }
 
 func bytesOf(v any) []byte {
@@ -816,14 +859,14 @@ func (r *Reader) AuthEvent() string {
 func buildAES128(userPw, ownerPw string, p int32, id []byte, encryptMetadata bool) (*stdCrypt, error) {
 	const n = 16 // 128-bit key
 	// Algorithm 3: the /O entry.
-	sum := md5.Sum(padPassword([]byte(ownerPw)))
+	sum := md5.Sum(padPassword(legacyPasswordOrUTF8(ownerPw)))
 	okey := sum[:]
 	for i := 0; i < 50; i++ {
 		s := md5.Sum(okey)
 		okey = s[:]
 	}
 	okey = okey[:n]
-	o, err := rc4Apply(okey, padPassword([]byte(userPw)))
+	o, err := rc4Apply(okey, padPassword(legacyPasswordOrUTF8(userPw)))
 	if err != nil {
 		return nil, err
 	}
@@ -837,7 +880,7 @@ func buildAES128(userPw, ownerPw string, p int32, id []byte, encryptMetadata boo
 		}
 	}
 
-	key := legacyFileKey([]byte(userPw), o, p, id, 4, n, encryptMetadata)
+	key := legacyFileKey(legacyPasswordOrUTF8(userPw), o, p, id, 4, n, encryptMetadata)
 
 	// Algorithm 5: the /U entry.
 	h := md5.New()
