@@ -392,6 +392,34 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	}
 	fileDigest := h.Sum(nil)
 
+	// When EncapContentInfo carries eContent (adbe.pkcs7.sha1, ISO 32000-1
+	// §12.8.3.2), eContent is the SHA-1 digest of the byte range and the
+	// signed messageDigest attribute is the digest of eContent itself
+	// (RFC 5652 §5.4), not of the byte range.
+	expectedDigest := fileDigest
+	var encap []byte
+	hasEncap := len(sd.EncapContentInfo.EContent.Bytes) > 0
+	if hasEncap {
+		if rest, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &encap); err != nil || len(rest) != 0 {
+			return nil, nil, errors.New("gopdf: malformed encapsulated content")
+		}
+		wantEncap := fileDigest
+		if s.subFilter == "adbe.pkcs7.sha1" && hashAlg != crypto.SHA1 {
+			sh1 := sha1.New()
+			for i := 0; i < len(s.ByteRange); i += 2 {
+				off, length := s.ByteRange[i], s.ByteRange[i+1]
+				sh1.Write(s.r.data[off : off+length])
+			}
+			wantEncap = sh1.Sum(nil)
+		}
+		if !bytes.Equal(encap, wantEncap) {
+			return nil, nil, errors.New("gopdf: encapsulated digest does not match document")
+		}
+		eh := newHash()
+		eh.Write(encap)
+		expectedDigest = eh.Sum(nil)
+	}
+
 	var signedMsg []byte    // raw message (for Ed25519)
 	var signedDigest []byte // hashed message (for RSA / ECDSA)
 
@@ -439,7 +467,7 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 		if contentTypeCount != 1 {
 			return nil, nil, errors.New("gopdf: CMS signed attributes must contain contentType exactly once")
 		}
-		if !bytes.Equal(gotDigest, fileDigest) {
+		if !bytes.Equal(gotDigest, expectedDigest) {
 			return nil, nil, errors.New("gopdf: document digest does not match signature")
 		}
 		signedMsg = signedForm
@@ -449,18 +477,9 @@ func (s Signature) verifyCMS() (*x509.Certificate, []*x509.Certificate, error) {
 	} else {
 		// No signed attributes: either adbe.pkcs7.sha1 (digest carried in
 		// EncapContentInfo.EContent) or direct detached signing.
-		if len(sd.EncapContentInfo.EContent.Bytes) > 0 {
-			var encap []byte
-			if _, err := asn1.Unmarshal(sd.EncapContentInfo.EContent.Bytes, &encap); err != nil {
-				return nil, nil, fmt.Errorf("gopdf: malformed encapsulated content: %w", err)
-			}
-			if !bytes.Equal(encap, fileDigest) {
-				return nil, nil, errors.New("gopdf: encapsulated digest does not match document")
-			}
+		if hasEncap {
 			signedMsg = encap
-			sh := newHash()
-			sh.Write(encap)
-			signedDigest = sh.Sum(nil)
+			signedDigest = expectedDigest
 		} else {
 			signedDigest = fileDigest
 			if si.SignatureAlgorithm.Algorithm.Equal(oidEd25519) {

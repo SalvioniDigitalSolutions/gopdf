@@ -618,6 +618,18 @@ func findObjectGraphResidue(r *Reader, sc textScrubber) error {
 			}
 		}
 		pt, _ := toInt(stm.dict["PatternType"])
+		if stm.dict["Subtype"] == Name("Form") || pt == 1 {
+			// A form the pages never draw is not read back by the page
+			// text check, yet the file still carries what it shows.
+			if extracted := extractAppearanceText(r, stm); extracted != "" {
+				dehy := dehyphenate(extracted)
+				for _, reading := range []string{extracted, dehy, flattenSpace(dehy)} {
+					if m, hit := sc.findMatch(reading); hit {
+						return fmt.Errorf("gopdf: %q survives in form XObject %d after redaction; the output has been withheld", m, num)
+					}
+				}
+			}
+		}
 		if contents[num] || stm.dict["Subtype"] == Name("Form") || pt == 1 {
 			data, err := r.decodeStream(stm.dict, stm.data)
 			if err != nil {
