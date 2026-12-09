@@ -196,12 +196,16 @@ type jpxDecoder struct {
 	tiles              map[int]*jpxTile
 	budget             int // approximate bytes still allowed for precincts/blocks/tag-trees in the tile in hand
 	// packetSteps is the decoder-wide work still allowed: resolutions,
-	// sub-bands, precincts and code-blocks laid out, progression steps
-	// taken, and code-block passes, wavelet and component transforms
-	// run, across every tile. It is never refunded, and running
+	// sub-bands, precincts and code-blocks laid out, and progression
+	// steps taken, across every tile. It is never refunded, and running
 	// out is an error rather than a picture decoded part of the way.
 	packetSteps int
-	workOut     bool // packetSteps ran out
+	// sampleSteps is the further work allowed for decoding samples —
+	// code-block passes, wavelet and component transforms — which grows
+	// with the picture rather than with its bytes. That work draws on it
+	// first and on packetSteps after; laying structure out never does.
+	sampleSteps int
+	workOut     bool // the work budget ran out
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -236,12 +240,12 @@ const (
 	// laid out.
 	jpxMaxPacketSteps = 4_000_000
 	jpxWorkPerByte    = 16
-	// jpxWorkPerSample more is allowed for every sample the picture
-	// declares (and jpxMaxSamples caps): the code-block passes, wavelet
-	// and component transforms grow with the picture, not with its bytes,
-	// and a well-compressed picture of many samples needs up to about one
-	// unit a sample (a 7.2 MP lossless scan of 140 KB, 0.8; 4x4
-	// code-blocks, 0.9).
+	// jpxWorkPerSample more is allowed for decoding samples, for every
+	// sample the picture declares (and jpxMaxSamples caps): code-block passes,
+	// wavelet and component transforms grow with the picture, not with
+	// its bytes, and a well-compressed picture of many samples needs up
+	// to about one unit a sample (a 7.2 MP lossless scan of 140 KB, 0.8;
+	// 4x4 code-blocks, 0.9).
 	jpxWorkPerSample = 2
 	jpxWorkBytes     = 16
 	jpxMaxATKSteps   = 16
@@ -250,9 +254,27 @@ const (
 )
 
 // jpxWorkBudget is the decoder-wide work budget for a codestream of n
-// bytes; parse adds jpxWorkPerSample for each sample its SIZ declares.
+// bytes; parse allows sample decoding jpxWorkPerSample more for each
+// sample its SIZ declares.
 func jpxWorkBudget(n int) int {
 	return jpxMaxPacketSteps + jpxWorkPerByte*n
+}
+
+// spendSamples charges n units of sample-decoding work, from
+// sampleSteps and then packetSteps, and reports whether there was
+// enough.
+func (d *jpxDecoder) spendSamples(n int64) bool {
+	if n <= int64(d.sampleSteps) {
+		d.sampleSteps -= int(n)
+		return true
+	}
+	n -= int64(d.sampleSteps)
+	d.sampleSteps = 0
+	if n > int64(d.packetSteps) {
+		d.workOut = true
+		return false
+	}
+	return d.spend(int(n))
 }
 
 // spend charges n units of decoder-wide work and reports whether there
@@ -515,10 +537,11 @@ func (d *jpxDecoder) parse(cs []byte) error {
 	}
 	// The work that decoding samples takes is allowed for in proportion
 	// to the samples there are; readSIZ has held them to jpxMaxSamples.
+	// Layout is not: what a stream lays out is still paid for by bytes.
 	for _, c := range d.comps {
 		w := jpxCeilDiv(d.xsiz, c.dx) - jpxCeilDiv(d.xo, c.dx)
 		h := jpxCeilDiv(d.ysiz, c.dy) - jpxCeilDiv(d.yo, c.dy)
-		d.packetSteps += jpxWorkPerSample * max(w, 0) * max(h, 0)
+		d.sampleSteps += jpxWorkPerSample * max(w, 0) * max(h, 0)
 	}
 	if _, err := d.applyHeaderPart(&d.main, segs[1:], true, true); err != nil {
 		return err

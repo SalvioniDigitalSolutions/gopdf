@@ -160,13 +160,13 @@ func TestAuditW1_1D_F25_JPXPart2MCTBudgetAndLimits(t *testing.T) {
 	if err := d.parse(csSmall); err != nil {
 		t.Fatalf("parse small Part 2 MCT: %v", err)
 	}
-	before := d.packetSteps
+	before := d.packetSteps + d.sampleSteps
 	img, err := d.decode(&jpxImage{alpha: -1})
 	if err != nil {
 		t.Fatalf("decode small Part 2 MCT: %v", err)
 	}
-	if before-d.packetSteps < 4000 {
-		t.Errorf("Part 2 MCT did not meter sample work: steps delta = %d", before-d.packetSteps)
+	if before-(d.packetSteps+d.sampleSteps) < 4000 {
+		t.Errorf("Part 2 MCT did not meter sample work: steps delta = %d", before-(d.packetSteps+d.sampleSteps))
 	}
 	// Part 2 MCT active -> Part 1 DC shift skipped -> sample should be 10, not 138!
 	if img.planes[0][0] != 10 {
