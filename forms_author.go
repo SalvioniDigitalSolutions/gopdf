@@ -471,6 +471,11 @@ func (p *Page) AddRadioButton(group, value string, x, y, size float64, opts Fiel
 	}
 	if opts.Selected {
 		field.value = value
+		// One button of a group is on at a time: selecting this one turns
+		// off any button selected before it, so /AS agrees with /V.
+		for _, w := range field.widgets {
+			w.current = "Off"
+		}
 	}
 	off, on := radioAppearances(size, opts)
 	current := "Off"

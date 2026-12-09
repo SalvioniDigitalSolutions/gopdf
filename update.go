@@ -420,7 +420,26 @@ func (u *Updater) applyWidgetValue(w *widget, value string, acro Dict) error {
 	}
 
 	field["V"] = String(textStringBytes(value))
-	ap, err := u.buildAppearance(w, value, acro)
+	if w.field.Type == FieldChoice && w.field.MultiSelect && strings.Contains(value, "\n") {
+		// Several selections are an array of strings (Table 231), not one
+		// string with line breaks in it.
+		var vArr Array
+		for _, part := range strings.Split(value, "\n") {
+			if part != "" {
+				vArr = append(vArr, String(textStringBytes(part)))
+			}
+		}
+		if len(vArr) > 0 {
+			field["V"] = vArr
+		}
+		delete(field, "I")
+	}
+	display := value
+	if w.field.Password {
+		// A password field never shows its value (Table 228, bit 14).
+		display = strings.Repeat("*", len([]rune(value)))
+	}
+	ap, err := u.buildAppearance(w, display, acro)
 	if err != nil {
 		return err
 	}

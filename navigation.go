@@ -185,7 +185,11 @@ func (u *Updater) SetNamedDestination(name string, page int, y float64) error {
 		dedup[ks] = len(items)
 		items = append(items, encodedDest{keyBytes: kb, val: v})
 	}
-	for _, e := range u.nameTree(names["Dests"]) {
+	existing, err := u.nameTree(names["Dests"])
+	if err != nil {
+		return err
+	}
+	for _, e := range existing {
 		putEntry(e.key, e.value)
 	}
 	putEntry(name, destArr)
