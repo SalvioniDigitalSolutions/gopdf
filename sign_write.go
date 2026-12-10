@@ -3,7 +3,10 @@ package gopdf
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/x509"
 	"fmt"
+	"hash"
 	"strings"
 )
 
@@ -38,14 +41,34 @@ func (u *Updater) Sign(opts SignOptions) error {
 	if opts.Certificate == nil || opts.Key == nil {
 		return fmt.Errorf("gopdf: signing needs a certificate and a private key")
 	}
+	// A field's fully qualified name is unique in the form: a second field
+	// named like an existing one is read as that field.
+	taken := make(map[string]bool)
+	for _, f := range u.r.FormFields() {
+		taken[f.Name] = true
+	}
 	if opts.FieldName == "" {
-		opts.FieldName = "Signature1"
+		for i := 1; ; i++ {
+			if name := fmt.Sprintf("Signature%d", i); !taken[name] {
+				opts.FieldName = name
+				break
+			}
+		}
+	} else if taken[opts.FieldName] {
+		return fmt.Errorf("gopdf: the document already has a field named %q", opts.FieldName)
 	}
 	if opts.ReservedBytes <= 0 {
 		opts.ReservedBytes = defaultSigReserve
 	}
+	if opts.CertifyPermissions < 0 || opts.CertifyPermissions > 3 {
+		return fmt.Errorf("gopdf: CertifyPermissions must be 0, 1, 2, or 3")
+	}
+	existing := u.r.Signatures()
+	if opts.CertifyPermissions > 0 && len(existing) > 0 {
+		return fmt.Errorf("gopdf: a certifying signature must be the first signature on the document")
+	}
 	// A certifying signature may forbid the very change being made.
-	for _, s := range u.r.Signatures() {
+	for _, s := range existing {
 		if s.Certified && s.Permissions == 1 {
 			return fmt.Errorf("gopdf: %q certifies the document and forbids any change",
 				s.Field)
@@ -59,11 +82,28 @@ func (u *Updater) Sign(opts SignOptions) error {
 // hangs the field off the document's form and first page.
 func (u *Updater) prepareSignature() error {
 	opts := u.signing
+	subFilter := Name("adbe.pkcs7.detached")
+	if opts.PAdES {
+		subFilter = Name("ETSI.CAdES.detached")
+	}
 	sig := Dict{
 		"Type":      Name("Sig"),
 		"Filter":    Name("Adobe.PPKLite"),
-		"SubFilter": Name("adbe.pkcs7.detached"),
+		"SubFilter": subFilter,
 		"M":         String(strings.Trim(pdfDate(opts.signingTime()), "()")),
+	}
+	if opts.CertifyPermissions > 0 {
+		sig["Reference"] = Array{
+			Dict{
+				"Type":            Name("SigRef"),
+				"TransformMethod": Name("DocMDP"),
+				"TransformParams": Dict{
+					"Type": Name("TransformParams"),
+					"P":    int64(opts.CertifyPermissions),
+					"V":    Name("1.2"),
+				},
+			},
+		}
 	}
 	for key, value := range map[Name]string{
 		"Name": opts.Name, "Reason": opts.Reason,
@@ -84,39 +124,40 @@ func (u *Updater) prepareSignature() error {
 		"F":    int64(132),
 	})
 
-	rootRef, ok := u.r.trailer["Root"].(Ref)
-	if !ok {
-		return fmt.Errorf("gopdf: the catalog is not an indirect object")
+	rootNum, newRoot, err := u.catalogForEdit()
+	if err != nil {
+		return err
 	}
-	root, ok := u.r.resolve(rootRef).(Dict)
-	if !ok {
-		return fmt.Errorf("gopdf: document has no catalog")
-	}
-	acro, _ := u.r.resolve(root["AcroForm"]).(Dict)
+	acro, _ := u.resolveForEdit(newRoot["AcroForm"]).(Dict)
 	newAcro := cloneDict(acro)
-	fields, _ := u.r.resolve(newAcro["Fields"]).(Array)
+	fields, _ := u.resolveForEdit(newAcro["Fields"]).(Array)
 	newAcro["Fields"] = append(append(Array{}, fields...), Ref{Num: u.sigFieldNum})
 	// SigFlags 3 tells a viewer the form holds signatures and must be
 	// saved incrementally.
 	newAcro["SigFlags"] = int64(3)
 
-	newRoot := cloneDict(root)
 	newRoot["AcroForm"] = newAcro
-	u.set(rootRef.Num, newRoot)
+	if opts.CertifyPermissions > 0 {
+		perms, _ := u.resolveForEdit(newRoot["Perms"]).(Dict)
+		newPerms := cloneDict(perms)
+		newPerms["DocMDP"] = Ref{Num: u.sigValueNum}
+		newRoot["Perms"] = newPerms
+	}
+	u.set(rootNum, newRoot)
 
 	pageNum, ok := u.r.pageObjectNumber(0)
 	if !ok {
 		return fmt.Errorf("gopdf: the first page is not an indirect object")
 	}
 	pageDict := cloneDict(u.pageDict(pageNum, 0))
-	annots, _ := u.r.resolve(pageDict["Annots"]).(Array)
+	annots, _ := u.resolveForEdit(pageDict["Annots"]).(Array)
 	pageDict["Annots"] = append(append(Array{}, annots...), Ref{Num: u.sigFieldNum})
 	u.set(pageNum, pageDict)
 	return nil
 }
 
 // writeSignatureValue emits the signature dictionary with placeholders in
-// place of the byte range and the blob.
+// place of the byte range and the blob, recording their exact file offsets.
 func (u *Updater) writeSignatureValue(ow *offsetWriter, ctx *writeCtx, sig Dict) {
 	ow.str("<<")
 	for _, k := range sortedKeys(sig) {
@@ -125,8 +166,12 @@ func (u *Updater) writeSignatureValue(ow *offsetWriter, ctx *writeCtx, sig Dict)
 		ow.str(" ")
 		writeValue(ow, sig[k], ctx)
 	}
-	ow.printf(" %s%s", sigByteRangeKey, sigByteRangePlaceholder)
-	ow.printf(" %s<%s> >>\n", sigContentsKey, strings.Repeat("0", u.signing.ReservedBytes*2))
+	ow.printf(" %s", sigByteRangeKey)
+	u.sigByteRangeOff = int(ow.n)
+	ow.str(sigByteRangePlaceholder)
+	ow.printf(" %s", sigContentsKey)
+	u.sigContentsOff = int(ow.n)
+	ow.printf("<%s> >>\n", strings.Repeat("0", u.signing.ReservedBytes*2))
 }
 
 // signBuffer measures the span around the placeholder, computes the
@@ -136,19 +181,12 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	opts := u.signing
 	reserved := opts.ReservedBytes * 2
 
-	// Only the appended region is searched. An earlier signature in the
-	// original bytes has placeholders of its own, and patching those
-	// would corrupt the very bytes that signature covers.
-	region := file[updateStart:]
-	marker := []byte(sigContentsKey + "<" + strings.Repeat("0", 32))
-	start := bytes.Index(region, marker)
-	if start < 0 {
+	open := u.sigContentsOff
+	if open < updateStart || open >= len(file) {
 		return nil, fmt.Errorf("gopdf: the signature placeholder was not written")
 	}
-	start += updateStart
-	open := start + len(sigContentsKey) // the '<'
 	contentsEnd := open + 1 + reserved + 1
-	if contentsEnd > len(file) || file[contentsEnd-1] != '>' {
+	if contentsEnd > len(file) || file[open] != '<' || file[contentsEnd-1] != '>' {
 		return nil, fmt.Errorf("gopdf: the signature placeholder is malformed")
 	}
 
@@ -156,11 +194,11 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	// brackets, brackets included.
 	ranges := []int{0, open, contentsEnd, len(file) - contentsEnd}
 
-	at := bytes.Index(region, []byte(sigByteRangeKey+"["))
-	if at < 0 {
+	brOff := u.sigByteRangeOff
+	if brOff < updateStart || brOff+len(sigByteRangePlaceholder) > len(file) ||
+		!bytes.Equal(file[brOff:brOff+len(sigByteRangePlaceholder)], []byte(sigByteRangePlaceholder)) {
 		return nil, fmt.Errorf("gopdf: the byte range placeholder was not written")
 	}
-	at += updateStart
 	var text strings.Builder
 	text.WriteString("[")
 	for i, v := range ranges {
@@ -173,9 +211,12 @@ func (u *Updater) signBuffer(file []byte, updateStart int) ([]byte, error) {
 	if text.Len() != len(sigByteRangePlaceholder) {
 		return nil, fmt.Errorf("gopdf: a byte range value is too large for its placeholder")
 	}
-	copy(file[at+len(sigByteRangeKey):], text.String())
+	copy(file[brOff:], text.String())
 
-	digest := sha256.New()
+	var digest hash.Hash = sha256.New()
+	if opts.Certificate.PublicKeyAlgorithm == x509.Ed25519 {
+		digest = sha512.New()
+	}
 	digest.Write(file[:open])
 	digest.Write(file[contentsEnd:])
 

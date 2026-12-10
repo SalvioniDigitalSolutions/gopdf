@@ -46,9 +46,13 @@ type Updater struct {
 	pageOrder []int
 
 	// signing holds a pending signature; sigValueNum and sigFieldNum are
-	// the objects created for it.
+	// the objects created for it. sigByteRangeOff and sigContentsOff record
+	// the exact byte offsets written by writeSignatureValue so signBuffer
+	// patches only the new signature's placeholders.
 	signing                  *SignOptions
 	sigValueNum, sigFieldNum int
+	sigByteRangeOff          int
+	sigContentsOff           int
 }
 
 // Update opens a parsed document for incremental modification.
@@ -76,6 +80,46 @@ func (u *Updater) add(v any) int {
 	u.nextID++
 	u.set(num, v)
 	return num
+}
+
+// resolveForEdit follows indirect references, preferring objects already
+// modified or added in this update over the original reader.
+func (u *Updater) resolveForEdit(v any) any {
+	for i := 0; i < 32; i++ {
+		ref, ok := v.(Ref)
+		if !ok {
+			return v
+		}
+		if pending, exists := u.changed[ref.Num]; exists {
+			v = pending
+			continue
+		}
+		obj, err := u.r.object(ref.Num)
+		if err != nil {
+			return nil
+		}
+		v = obj
+	}
+	return nil
+}
+
+// catalogForEdit returns the catalog's object number and a mutable clone of
+// its latest dictionary (preserving any pending edits made on this Updater).
+func (u *Updater) catalogForEdit() (int, Dict, error) {
+	rootRef, ok := u.r.trailer["Root"].(Ref)
+	if !ok {
+		return 0, nil, fmt.Errorf("gopdf: document catalog is not an indirect object")
+	}
+	if existing, ok := u.changed[rootRef.Num]; ok {
+		if d, ok := existing.(Dict); ok {
+			return rootRef.Num, cloneDict(d), nil
+		}
+	}
+	cat := u.r.Catalog()
+	if cat == nil {
+		return 0, nil, fmt.Errorf("gopdf: document has no catalog")
+	}
+	return rootRef.Num, cloneDict(cat), nil
 }
 
 // SetFitMode selects how text replacements of a different width are
@@ -495,6 +539,8 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 
 // writeAll emits the original bytes followed by the update.
 func (u *Updater) writeAll(w io.Writer) (int64, error) {
+	u.sigByteRangeOff = -1
+	u.sigContentsOff = -1
 	// Drawing resources need object numbers before the pages that name
 	// them are rebuilt.
 	if u.needsResources() {

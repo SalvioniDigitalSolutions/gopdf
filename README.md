@@ -6,9 +6,10 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/SalvioniDigitalSolutions/gopdf.svg)](https://pkg.go.dev/github.com/SalvioniDigitalSolutions/gopdf)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-No cgo. No third-party dependencies. No native PDF library underneath — the
-document writer, the file parser, the font subsetter, the filters and
-the encryption are all implemented here.
+No cgo. No third-party dependencies. No network I/O — everything runs strictly
+locally and offline, with no native PDF library underneath: the document
+writer, the file parser, the font subsetter, the filters and the encryption
+are all implemented here.
 
 📖 **[Documentation](https://salvionidigitalsolutions.github.io/gopdf/)**
 
@@ -110,9 +111,11 @@ go get github.com/SalvioniDigitalSolutions/gopdf
 - **Incremental update**: edit text, draw, annotate and reorder, appended
   so the original file survives byte for byte — including everything the
   library does not model
-- **Digital signatures**: sign a document with an X.509 certificate, read
-  the signatures already on one, and tell whether a file was changed after
-  it was signed
+- **Digital signatures**: sign a document with an X.509 certificate (RSA,
+  ECDSA or Ed25519) using `adbe.pkcs7.detached` or PAdES
+  (`ETSI.CAdES.detached`), certify with `/DocMDP`, attach offline RFC 3161
+  timestamps and `/DSS` validation material, and verify signatures and
+  certificate chains strictly offline against caller-supplied roots
 - **Redaction** that actually removes: glyphs come out of the content
   stream, pixels out of the image, annotations out of the page, and the
   result is a fresh file rather than an appended revision — then read back
@@ -575,13 +578,26 @@ anything, not just files gopdf wrote:
 
 ```go
 for _, s := range r.Signatures() {
-	fmt.Println(s.Signer, s.When, s.CoversWholeFile)
+	err := s.Verify() // checks ByteRange, file digest, and CMS signature
+	fmt.Println(s.Signer, s.When, s.CoversWholeFile, err == nil)
+	// Or also verify the certificate chain offline against explicit roots:
+	// chains, err := s.VerifyWith(x509.VerifyOptions{Roots: rootPool})
+	// If an RFC 3161 timestamp is attached:
+	// err = s.VerifyTimestamp()
+	// tsaChains, err := s.VerifyTimestampWith(x509.VerifyOptions{Roots: rootPool})
 }
 ```
 
-`CoversWholeFile` is the one that matters: a signature whose byte range
-stops short of the end of the file was signed before something else was
-appended.
+`Verify` checks cryptographic integrity over the signed bytes and
+`CoversWholeFile` reports whether anything was appended after signing.
+`VerifyWith` and `VerifyTimestampWith` run strictly offline against an
+explicit, non-nil `x509.NewCertPool()` — `nil` roots and OS-backed
+`x509.SystemCertPool()` pools are refused so certificate validation never
+delegates to platform verifiers that may perform outbound AIA, OCSP or CRL
+network fetches. `VerifyWith` accepts a signing certificate issued for any
+purpose; to refuse certificates that weren't issued for signing documents
+(for example a time-stamping-only certificate), call
+`s.VerifyWithPolicy(opts, gopdf.SignerPolicy{RequireDocumentSigningEKU: true})`.
 
 Full guides, the complete API tour and the design notes are in the
 **[documentation](https://salvionidigitalsolutions.github.io/gopdf/)**.
@@ -714,9 +730,17 @@ Stated plainly, because they matter when choosing a library:
 - `FillForm` flattens; `FillFormInteractive` keeps fields editable.
 - Permission flags on encrypted documents are advisory, as the PDF
   specification defines them — they are not a security boundary.
-- Signatures are `adbe.pkcs7.detached` with SHA-256. Signing produces the
-  blob and the byte range; obtaining a timestamp from a TSA, and deciding
-  whether a certificate is one you trust, are left to the caller.
+- Signatures support `adbe.pkcs7.detached` and PAdES (`ETSI.CAdES.detached`)
+  with RSA, ECDSA or Ed25519, certifying `/DocMDP` permissions, local
+  offline RFC 3161 timestamps (`BuildTimestampToken`, `VerifyTimestamp`,
+  `VerifyTimestampWith`), and `/DSS` validation stores (`AddDSS`, `DSS`).
+  `Verify` checks cryptographic integrity, while `VerifyWith` and
+  `VerifyTimestampWith` validate chains strictly offline against an explicit
+  `x509.NewCertPool()` — `nil` roots and OS-backed system trust stores are
+  refused so nothing reaches out to the network for AIA, OCSP or CRL data.
+- The library performs zero network I/O and sends no data off the device;
+  fetching external timestamps or revocation data from remote servers, if
+  desired, is up to the caller.
 - The archival profile is checked for the things that go wrong in
   practice — a font that is not embedded, an encrypted file, a script,
   a missing intent. It is not a certificate: a full validator also checks
@@ -748,9 +772,8 @@ Stated plainly, because they matter when choosing a library:
 ## Roadmap
 
 Nothing outstanding from the original plan. Candidates, in no order:
-PAdES timestamps, public-key (certificate) security handlers, JPEG 2000
-decoding, linearization, and reflow that carries a paragraph onto the
-next page.
+public-key (certificate) security handlers, JPEG 2000 decoding,
+linearization, and reflow that carries a paragraph onto the next page.
 
 ## License
 
