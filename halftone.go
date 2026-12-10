@@ -42,13 +42,17 @@ func (r *Reader) PageHalftones(page int) (map[string]*Halftone, error) {
 	res, _ := r.resolve(r.pages[page].resources).(Dict)
 	egs, _ := r.resolve(res["ExtGState"]).(Dict)
 	out := make(map[string]*Halftone)
+	// A threshold array is decoded once however many entries name its
+	// stream: the halftones returned share it rather than each holding a
+	// copy of a stream that may decode to tens of megabytes.
+	thresholds := map[*rawStream][]byte{}
 	for name, val := range egs {
 		d, ok := r.resolve(val).(Dict)
 		if !ok {
 			continue
 		}
 		if ht, ok := d["HT"]; ok {
-			if parsed := parseHalftone(r, ht, 0); parsed != nil {
+			if parsed := parseHalftone(r, ht, 0, thresholds); parsed != nil {
 				out[string(name)] = parsed
 			}
 		}
@@ -56,7 +60,7 @@ func (r *Reader) PageHalftones(page int) (map[string]*Halftone, error) {
 	return out, nil
 }
 
-func parseHalftone(r *Reader, v any, depth int) *Halftone {
+func parseHalftone(r *Reader, v any, depth int, thresholds map[*rawStream][]byte) *Halftone {
 	if depth > 4 || r == nil {
 		return nil
 	}
@@ -99,37 +103,54 @@ func parseHalftone(r *Reader, v any, depth int) *Halftone {
 			ht.SpotFunction = "Function"
 		}
 	case 5:
+		// The halftones a type 5 holds may be of any type but 5
+		// (ISO 32000-1 §10.5.5.6). Letting one hold another made every
+		// level multiply the entries of the one above, and a dictionary
+		// that names itself a hundred times was ten billion parses.
+		if depth > 0 {
+			return nil
+		}
 		ht.Colorants = make(map[string]*Halftone)
 		for k, val := range d {
 			if k == "Type" || k == "HalftoneType" || k == "HalftoneName" {
 				continue
 			}
-			if sub := parseHalftone(r, val, depth+1); sub != nil {
+			if sub := parseHalftone(r, val, depth+1, thresholds); sub != nil {
 				ht.Colorants[string(k)] = sub
 			}
 		}
 	case 6:
 		ht.Width, _ = toInt(r.resolve(d["Width"]))
 		ht.Height, _ = toInt(r.resolve(d["Height"]))
-		if stm != nil {
-			ht.Thresholds, _ = r.decodeStream(stm.dict, stm.data)
-		}
+		ht.Thresholds = halftoneThresholds(r, stm, thresholds)
 	case 10:
 		ht.XSquare, _ = toInt(r.resolve(d["Xsquare"]))
 		ht.YSquare, _ = toInt(r.resolve(d["Ysquare"]))
-		if stm != nil {
-			ht.Thresholds, _ = r.decodeStream(stm.dict, stm.data)
-		}
+		ht.Thresholds = halftoneThresholds(r, stm, thresholds)
 	case 16:
 		ht.Width, _ = toInt(r.resolve(d["Width"]))
 		ht.Height, _ = toInt(r.resolve(d["Height"]))
 		ht.Width2, _ = toInt(r.resolve(d["Width2"]))
 		ht.Height2, _ = toInt(r.resolve(d["Height2"]))
-		if stm != nil {
-			ht.Thresholds, _ = r.decodeStream(stm.dict, stm.data)
-		}
+		ht.Thresholds = halftoneThresholds(r, stm, thresholds)
 	default:
 		return nil
 	}
 	return ht
+}
+
+// halftoneThresholds decodes a threshold array's stream, or hands back
+// the bytes already decoded for it.
+func halftoneThresholds(r *Reader, stm *rawStream, seen map[*rawStream][]byte) []byte {
+	if stm == nil {
+		return nil
+	}
+	if data, ok := seen[stm]; ok {
+		return data
+	}
+	data, _ := r.decodeStream(stm.dict, stm.data)
+	if seen != nil {
+		seen[stm] = data
+	}
+	return data
 }

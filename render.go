@@ -172,13 +172,14 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 		base = rotationMatrix(pi.rotate, visSize, dpiScale).mul(base)
 	}
 
-	formInv := 0
+	formInv, patCells := 0, 0
 	rn := &renderer{
 		r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
 		hidden:          hiddenLayers(r),
 		activeForms:     make(map[*rawStream]bool),
 		activePatterns:  make(map[*rawStream]bool),
 		formInvocations: &formInv,
+		patternCells:    &patCells,
 	}
 	rn.run(content, pi.resources, base, newRenderState(), 0)
 	if opts.IncludeAnnotations {
@@ -429,6 +430,17 @@ type renderer struct {
 	activeForms     map[*rawStream]bool
 	activePatterns  map[*rawStream]bool
 	formInvocations *int
+	// patternCells counts the tiling-pattern cells drawn on the page so
+	// far, shared with every sub-renderer like formInvocations.
+	patternCells *int
+	// gsLoaded remembers the functions and halftones graphics-state
+	// dictionaries have loaded, by the object they came from, so a content
+	// stream that sets the same state a thousand times decodes its
+	// transfer function or threshold array once and not a thousand times.
+	gsLoaded map[any]any
+	// htThresholds shares a threshold array between the halftones that
+	// name the same stream.
+	htThresholds map[*rawStream][]byte
 }
 
 // newCanvas makes a surface for a mask group: black where a luminosity
@@ -446,6 +458,11 @@ func newCanvas(w, h int, opaqueBlack bool) *image.NRGBA {
 const (
 	maxRenderDepth     = 12
 	maxFormInvocations = 4096
+	// maxPatternCells bounds the tiling-pattern cells drawn on one page.
+	// A pattern whose cell fills with another pattern multiplies the
+	// cells of the two, so without a total a handful of patterns nested
+	// a few deep asks for more cells than there are atoms.
+	maxPatternCells = 1 << 18
 )
 
 // run interprets one content stream.
@@ -928,6 +945,9 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 	if path.empty() {
 		return
 	}
+	if gs.fillPattern == "" && gs.fillSpace != nil && gs.fillSpace.none {
+		return // a colorant of /None leaves no mark
+	}
 	if gs.fillPattern != "" {
 		if rn.fillWithPattern(path, gs, evenOdd, res, gs.fillPattern, depth) {
 			return
@@ -947,7 +967,7 @@ func (rn *renderer) fill(path *rasterPath, gs *renderState, evenOdd bool, res Di
 
 // stroke paints the current path's outline.
 func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
-	if len(path.subs) == 0 {
+	if len(path.subs) == 0 || (gs.strokeSpace != nil && gs.strokeSpace.none) {
 		return
 	}
 	st := gs.line
@@ -960,6 +980,7 @@ func (rn *renderer) stroke(path *rasterPath, gs *renderState) {
 		}
 		st.dash = scaled
 		st.dashPhase = gs.line.dashPhase * matrixScale(gs.ctm)
+		st.canvasDiag = math.Hypot(float64(rn.w), float64(rn.h))
 	}
 	outline := strokeOutline(path, st)
 	if gs.strokeOverprint && gs.overprintMode == 1 && gs.strokeIsCMYK &&
@@ -1153,7 +1174,16 @@ func (rn *renderer) applyExtGState(gs *renderState, res Dict, name Name) {
 		gs.ucrFunc = rn.loadOptionalFunc(ucr)
 	}
 	if ht, has := d["HT"]; has {
-		gs.halftone = parseHalftone(rn.r, ht, 0)
+		key := rn.gsLoadKey(ht)
+		if v, ok := rn.gsLoaded[key]; ok && key != nil {
+			gs.halftone, _ = v.(*Halftone)
+		} else {
+			if rn.htThresholds == nil {
+				rn.htThresholds = map[*rawStream][]byte{}
+			}
+			gs.halftone = parseHalftone(rn.r, ht, 0, rn.htThresholds)
+			rn.gsRemember(key, gs.halftone)
+		}
 	}
 	if sm, has := d["SMask"]; has {
 		rn.applySoftMask(gs, sm)
@@ -1169,7 +1199,37 @@ func (rn *renderer) loadOptionalFunc(v any) pdfFunction {
 	if n, ok := rn.r.resolve(v).(Name); ok && (n == "Default" || n == "Identity") {
 		return nil
 	}
-	return loadFunction(rn.r, v)
+	key := rn.gsLoadKey(v)
+	if f, ok := rn.gsLoaded[key]; ok && key != nil {
+		fn, _ := f.(pdfFunction)
+		return fn
+	}
+	fn := loadFunction(rn.r, v)
+	rn.gsRemember(key, fn)
+	return fn
+}
+
+// gsLoadKey names the object a graphics-state entry loads from: the
+// reference, or the stream it resolves to. Anything else is written out
+// in the dictionary itself and is not remembered.
+func (rn *renderer) gsLoadKey(v any) any {
+	if ref, ok := v.(Ref); ok {
+		return ref
+	}
+	if stm, ok := v.(*rawStream); ok {
+		return stm
+	}
+	return nil
+}
+
+func (rn *renderer) gsRemember(key, v any) {
+	if key == nil {
+		return
+	}
+	if rn.gsLoaded == nil {
+		rn.gsLoaded = map[any]any{}
+	}
+	rn.gsLoaded[key] = v
 }
 
 func (rn *renderer) applyTransferEntry(gs *renderState, v any) {
@@ -1192,7 +1252,7 @@ func (rn *renderer) applyTransferEntry(gs *renderState, v any) {
 		gs.hasTransfer = anySet
 		return
 	}
-	if f := loadFunction(rn.r, resolved); f != nil {
+	if f := rn.loadOptionalFunc(v); f != nil {
 		gs.transfer = [4]pdfFunction{f, f, f, f}
 		gs.hasTransfer = true
 	}

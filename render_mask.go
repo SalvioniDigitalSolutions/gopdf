@@ -95,6 +95,7 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 		activeForms:     rn.activeForms,
 		activePatterns:  rn.activePatterns,
 		formInvocations: rn.formInvocations,
+		patternCells:    rn.patternCells,
 	}
 	inner := gs.ctm
 	if m := floatArray(rn.r, group.dict["Matrix"]); len(m) == 6 {
@@ -237,6 +238,14 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 	if nx <= 0 || ny <= 0 || nx > maxCells || ny > maxCells || nx > maxCells/ny {
 		return false // too fine to tile pixel by pixel; the caller falls back
 	}
+	if rn.patternCells == nil {
+		n := 0
+		rn.patternCells = &n
+	}
+	if *rn.patternCells > maxPatternCells-nx*ny {
+		return false // the page has drawn all the cells it may; the caller falls back
+	}
+	*rn.patternCells += nx * ny
 
 	clip := combineMasks(gs.clip, rn.pathMask(path, evenOdd))
 	sub := newRenderState()

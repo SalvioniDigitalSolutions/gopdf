@@ -130,6 +130,12 @@ func (d *jpxDecoder) layout(t *jpxTile) error {
 			cod: cod, roi: t.params.roi[ci],
 		}
 		for r := 0; r <= cod.levels; r++ {
+			// A resolution and its sub-bands are allocated whether or not
+			// anything lands in them, so they are paid for like the
+			// precincts and code-blocks below.
+			if d.budget -= 4; d.budget < 0 {
+				return errJPXBudget
+			}
 			sh := uint(cod.levels - r)
 			res := &jpxRes{
 				x0: jpxCeilPow2(tc.x0, sh), y0: jpxCeilPow2(tc.y0, sh),
@@ -386,7 +392,7 @@ func (b *jpxBits) align() {
 // readPackets goes through a tile's packets in the order its
 // progression gives them — or its progressions, where the stream
 // divides the packets into stretches each with an order of its own.
-func (d *jpxDecoder) readPackets(t *jpxTile) {
+func (d *jpxDecoder) readPackets(t *jpxTile) error {
 	br := &jpxBits{data: t.data}
 	t.hdr = br
 	if t.packed {
@@ -407,9 +413,13 @@ func (d *jpxDecoder) readPackets(t *jpxTile) {
 		s.comp1 = min(s.comp1, len(t.comps))
 		s.layers = min(s.layers, t.params.layers)
 		if !d.readStretch(t, br, s) {
-			return
+			break
 		}
 	}
+	if d.overBudget {
+		return errJPXBudget
+	}
+	return nil
 }
 
 // readStretch reads the packets of one stretch, and reports false when
@@ -421,7 +431,11 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 	}
 	step := func() bool {
 		d.packetOps++
-		return d.packetOps <= limit
+		if d.packetOps > limit {
+			d.overBudget = true
+			return false
+		}
+		return true
 	}
 	// A packet is read once: a precinct's layers come in order, and a
 	// stretch takes only the ones no earlier stretch took.
@@ -491,6 +505,9 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		var slots []slot
 		for c := s.comp0; c < s.comp1; c++ {
 			for r := s.res0; r < s.res1 && r < len(t.comps[c].res); r++ {
+				if !step() {
+					return false
+				}
 				for p, pr := range t.comps[c].res[r].precincts {
 					if !step() {
 						return false
