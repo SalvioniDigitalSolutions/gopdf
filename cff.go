@@ -27,14 +27,14 @@ type cffIndex struct {
 
 // parseCFFIndex reads the INDEX starting at off.
 func parseCFFIndex(data []byte, off int) (*cffIndex, error) {
-	if off < 0 || off+2 > len(data) {
+	if off < 0 || off > len(data) || 2 > len(data)-off {
 		return nil, errCFF
 	}
 	count := int(binary.BigEndian.Uint16(data[off:]))
 	if count == 0 {
 		return &cffIndex{end: off + 2}, nil
 	}
-	if off+3 > len(data) {
+	if 3 > len(data)-off {
 		return nil, errCFF
 	}
 	offSize := int(data[off+2])
@@ -42,29 +42,36 @@ func parseCFFIndex(data []byte, off int) (*cffIndex, error) {
 		return nil, errCFF
 	}
 	base := off + 3
-	if base+(count+1)*offSize > len(data) {
+	offBytes := (count + 1) * offSize
+	if offBytes > len(data)-base {
 		return nil, errCFF
 	}
-	readOff := func(i int) int {
-		v := 0
+	readOff := func(i int) (int, bool) {
+		var v uint32
 		for k := 0; k < offSize; k++ {
-			v = v<<8 | int(data[base+i*offSize+k])
+			v = v<<8 | uint32(data[base+i*offSize+k])
 		}
-		return v
+		if v == 0 || uint64(v) > uint64(len(data)) {
+			return 0, false
+		}
+		return int(v), true
 	}
-	dataStart := base + (count+1)*offSize - 1
+	dataStart := base + offBytes - 1
+	avail := len(data) - dataStart
 	idx := &cffIndex{items: make([][]byte, count)}
 	for i := 0; i < count; i++ {
-		lo, hi := readOff(i), readOff(i+1)
-		if lo < 1 || hi < lo || dataStart+hi > len(data) {
+		lo, okLo := readOff(i)
+		hi, okHi := readOff(i + 1)
+		if !okLo || !okHi || lo < 1 || hi < lo || hi > avail {
 			return nil, errCFF
 		}
 		idx.items[i] = data[dataStart+lo : dataStart+hi]
 	}
-	idx.end = dataStart + readOff(count)
-	if idx.end > len(data) {
+	lastOff, okLast := readOff(count)
+	if !okLast || lastOff > avail {
 		return nil, errCFF
 	}
+	idx.end = dataStart + lastOff
 	return idx, nil
 }
 
@@ -236,7 +243,7 @@ func charsetLength(data []byte, off, nGlyphs int) (int, error) {
 	switch format := data[off]; format {
 	case 0:
 		n := 1 + (nGlyphs-1)*2
-		if off+n > len(data) {
+		if n < 1 || n > len(data)-off {
 			return 0, errCFF
 		}
 		return n, nil
@@ -247,7 +254,7 @@ func charsetLength(data []byte, off, nGlyphs int) (int, error) {
 		}
 		covered, n := 1, 1
 		for covered < nGlyphs {
-			if off+n+step > len(data) {
+			if step > len(data)-off-n {
 				return 0, errCFF
 			}
 			var left int
@@ -364,7 +371,7 @@ func subsetCFF(cff []byte, keep map[uint16]bool, nGlyphs int) ([]byte, error) {
 	if e := dictEntry(top, cffOpPrivate); e != nil && len(e.values) == 2 {
 		privateSize = e.values[0]
 		privOff := e.values[1]
-		if privOff < 0 || privateSize < 0 || privOff+privateSize > len(cff) {
+		if privOff < 0 || privateSize < 0 || privOff > len(cff) || privateSize > len(cff)-privOff {
 			return nil, errCFF
 		}
 		privateDict = cff[privOff : privOff+privateSize]

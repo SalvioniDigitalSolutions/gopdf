@@ -308,7 +308,7 @@ func (c *cffOutlines) loadNameCharsetAndEncoding(data []byte, top []cffDictEntry
 }
 
 func (c *cffOutlines) parseCustomEncoding(data []byte, off int, gidNames []string, customStrings [][]byte) {
-	if off < 0 || off+2 > len(data) {
+	if off < 0 || off > len(data) || 2 > len(data)-off {
 		return
 	}
 	format := data[off]
@@ -404,7 +404,7 @@ func readPrivateCached(data []byte, owner []cffDictEntry, subrCache map[int][][]
 		return nil, 0, 0
 	}
 	size, off := e.values[0], e.values[1]
-	if off < 0 || size < 0 || off+size > len(data) {
+	if off < 0 || size < 0 || off > len(data) || size > len(data)-off {
 		return nil, 0, 0
 	}
 	priv, err := parseCFFDict(data[off : off+size])
@@ -418,13 +418,17 @@ func readPrivateCached(data []byte, owner []cffDictEntry, subrCache map[int][][]
 		nominalW = float64(w.values[0])
 	}
 	if s := dictEntry(priv, 19); s != nil && len(s.values) == 1 {
-		subrOff := off + s.values[0]
+		subOff := s.values[0]
+		if subOff < 0 || subOff > len(data)-off {
+			return nil, defaultW, nominalW
+		}
+		subrOff := off + subOff
 		if subrCache != nil {
 			if cached, ok := subrCache[subrOff]; ok {
 				return cached, defaultW, nominalW
 			}
 		}
-		if subrOff >= 0 && subrOff+2 <= len(data) {
+		if 2 <= len(data)-subrOff {
 			cnt := int(be16(data, subrOff))
 			if budget != nil && cnt > *budget {
 				if subrCache != nil {
@@ -454,17 +458,17 @@ func parseFDSelect(data []byte, off, nGlyphs int) []uint8 {
 	out := make([]uint8, nGlyphs)
 	switch data[off] {
 	case 0:
-		if off+1+nGlyphs > len(data) {
+		if nGlyphs > len(data)-(off+1) {
 			return nil
 		}
 		copy(out, data[off+1:off+1+nGlyphs])
 	case 3:
-		if off+5 > len(data) {
+		if 5 > len(data)-off {
 			return nil
 		}
 		nRanges := int(be16(data, off+1))
 		p := off + 3
-		if nRanges <= 0 || nRanges > nGlyphs || p+nRanges*3+2 > len(data) {
+		if nRanges <= 0 || nRanges > nGlyphs || nRanges*3+2 > len(data)-p {
 			return nil
 		}
 		prevNext := 0
@@ -885,8 +889,8 @@ func (r *type2Run) exec(cs []byte, depth int) {
 			if len(r.stack) >= 9 {
 				y0 := r.y
 				r.relCurve([]float64{r.stack[0], r.stack[1], r.stack[2], r.stack[3], r.stack[4], 0})
-				r.relCurve([]float64{r.stack[5], 0, r.stack[6], r.stack[7], r.stack[8], y0 - r.y -
-					r.stack[1] - r.stack[3] - r.stack[7]})
+				dy6 := y0 - r.y - r.stack[7]
+				r.relCurve([]float64{r.stack[5], 0, r.stack[6], r.stack[7], r.stack[8], dy6})
 			}
 			r.stack = r.stack[:0]
 
@@ -897,11 +901,14 @@ func (r *type2Run) exec(cs []byte, depth int) {
 					dx += r.stack[j]
 					dy += r.stack[j+1]
 				}
-				x0, y0 := r.x, r.y
+				var dx6, dy6 float64
+				if math.Abs(dx) > math.Abs(dy) {
+					dx6, dy6 = r.stack[10], -dy
+				} else {
+					dx6, dy6 = -dx, r.stack[10]
+				}
 				r.relCurve(r.stack[0:6])
-				r.relCurve([]float64{r.stack[6], r.stack[7], r.stack[8], r.stack[9],
-					x0 + dx + r.stack[10] - r.x - r.stack[6] - r.stack[8],
-					y0 + dy - r.y - r.stack[7] - r.stack[9]})
+				r.relCurve([]float64{r.stack[6], r.stack[7], r.stack[8], r.stack[9], dx6, dy6})
 			}
 			r.stack = r.stack[:0]
 

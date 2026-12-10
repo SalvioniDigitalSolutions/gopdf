@@ -79,6 +79,11 @@ type Signature struct {
 	hasContentsSpan bool                // true iff /Contents is a direct hex string token in the sig dict
 	contentsStart   int64               // exact file offset of '<' of /Contents
 	contentsEnd     int64               // exact file offset immediately after '>' of /Contents
+	// sigContents is the parsed /Contents string of an unencrypted
+	// document's signature dictionary, cross-checked against the
+	// ByteRange gap (hasSigContents records that it was read).
+	sigContents    []byte
+	hasSigContents bool
 }
 
 // HasSignatures reports whether the document carries any signature.
@@ -107,6 +112,14 @@ func (r *Reader) Signatures() []Signature {
 			continue // an empty signature field, waiting to be signed
 		}
 		s := Signature{Field: w.field.Name, r: r, fromReader: true}
+		if r.crypt == nil {
+			// /Contents is exempt from encryption, so the parsed string is
+			// only the signature bytes when nothing is encrypted.
+			if c, ok := r.resolve(sig["Contents"]).(String); ok {
+				s.sigContents = []byte(c)
+				s.hasSigContents = true
+			}
+		}
 		if sf, ok := r.resolve(sig["SubFilter"]).(Name); ok {
 			s.subFilter = string(sf)
 			s.SubFilter = string(sf)
@@ -253,7 +266,7 @@ func parseUsageRights(r *Reader, ref Dict) *UsageRights {
 // signatureBlob returns a signature's raw CMS bytes from the ByteRange gap
 // only, enforcing maxSigGapBytes and never falling back to /Contents.
 func (r *Reader) signatureBlob(sig Dict, byteRange []int) []byte {
-	if len(byteRange) != 4 || byteRange[0] != 0 {
+	if r.validateByteRangeOnReader(byteRange) != nil {
 		return nil
 	}
 	return r.signatureBlobSpan(int64(byteRange[1]), int64(byteRange[2]))
@@ -493,6 +506,9 @@ func (s Signature) validateByteRange() error {
 		}
 		if int64(s.ByteRange[1]) != s.contentsStart || int64(s.ByteRange[2]) != s.contentsEnd {
 			return errors.New("gopdf: signature ByteRange gap does not match signature dictionary /Contents token")
+		}
+		if s.r.crypt == nil && (!s.hasSigContents || !bytes.Equal(s.blob, s.sigContents)) {
+			return errors.New("gopdf: signature /Contents does not match ByteRange gap")
 		}
 	}
 	return nil
@@ -1135,8 +1151,12 @@ func validateByteRange(data []byte, br []int) error {
 	if len(gap) < 2 || gap[0] != '<' || gap[len(gap)-1] != '>' {
 		return errors.New("gopdf: unsigned gap in ByteRange is not the signature hex string")
 	}
-	if _, ok := decodeHexString(gap[1 : len(gap)-1]); !ok {
+	blob, ok := decodeHexString(gap[1 : len(gap)-1])
+	if !ok {
 		return errors.New("gopdf: unsigned gap in ByteRange contains non-hexadecimal data")
+	}
+	if len(blob) == 0 {
+		return errors.New("gopdf: unsigned gap in ByteRange is an empty signature")
 	}
 	return nil
 }
@@ -1281,17 +1301,18 @@ func parseRSAPSSParams(sigAlg pkix.AlgorithmIdentifier) (crypto.Hash, int, error
 		if !params.MaskGenAlgorithm.Algorithm.Equal(oidMGF1) {
 			return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS maskGenAlgorithm %v", params.MaskGenAlgorithm.Algorithm)
 		}
-		mgfHash := crypto.SHA1
-		if len(params.MaskGenAlgorithm.Parameters.FullBytes) > 0 && !bytes.Equal(params.MaskGenAlgorithm.Parameters.FullBytes, asn1.NullBytes) {
-			var mgfAlg pkix.AlgorithmIdentifier
-			if mgfRest, err := asn1.Unmarshal(params.MaskGenAlgorithm.Parameters.FullBytes, &mgfAlg); err != nil || len(mgfRest) != 0 {
-				return 0, 0, fmt.Errorf("gopdf: malformed RSA-PSS MGF1 parameters: %v", err)
-			}
-			mh, _, err := cmsDigestHash(mgfAlg.Algorithm)
-			if err != nil || mh == 0 {
-				return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS MGF1 hash algorithm %v", mgfAlg.Algorithm)
-			}
-			mgfHash = mh
+		// id-mgf1 always names its hash (RFC 4055 §2.2); a missing one is
+		// malformed rather than an implicit SHA-1.
+		if len(params.MaskGenAlgorithm.Parameters.FullBytes) == 0 || bytes.Equal(params.MaskGenAlgorithm.Parameters.FullBytes, asn1.NullBytes) {
+			return 0, 0, errors.New("gopdf: missing RSA-PSS MGF1 hash parameters")
+		}
+		var mgfAlg pkix.AlgorithmIdentifier
+		if mgfRest, err := asn1.Unmarshal(params.MaskGenAlgorithm.Parameters.FullBytes, &mgfAlg); err != nil || len(mgfRest) != 0 {
+			return 0, 0, fmt.Errorf("gopdf: malformed RSA-PSS MGF1 parameters: %v", err)
+		}
+		mgfHash, _, err := cmsDigestHash(mgfAlg.Algorithm)
+		if err != nil || mgfHash == 0 {
+			return 0, 0, fmt.Errorf("gopdf: unsupported RSA-PSS MGF1 hash algorithm %v", mgfAlg.Algorithm)
 		}
 		if mgfHash != pssHash {
 			return 0, 0, errors.New("gopdf: RSA-PSS MGF1 hash does not match hashAlgorithm")
@@ -1359,18 +1380,7 @@ func verifyRSAPSSZeroSalt(pub *rsa.PublicKey, h crypto.Hash, digest, sig []byte)
 	db := make([]byte, dbLen)
 	copy(db, maskedDB)
 	hh := h.New()
-	var counter [4]byte
-	for out := 0; out < dbLen; {
-		hh.Reset()
-		hh.Write(hVal)
-		hh.Write(counter[:])
-		mask := hh.Sum(nil)
-		for i := 0; i < len(mask) && out < dbLen; i++ {
-			db[out] ^= mask[i]
-			out++
-		}
-		binary.BigEndian.PutUint32(counter[:], binary.BigEndian.Uint32(counter[:])+1)
-	}
+	mgf1XOR(db, hh, hVal)
 	if topBits > 0 {
 		db[0] &= byte(0xff >> topBits)
 	}
@@ -1391,6 +1401,23 @@ func verifyRSAPSSZeroSalt(pub *rsa.PublicKey, h crypto.Hash, digest, sig []byte)
 		return rsa.ErrVerification
 	}
 	return nil
+}
+
+// mgf1XOR XORs out with the MGF1 mask (RFC 8017 §B.2.1) generated from seed
+// using h.
+func mgf1XOR(out []byte, h hash.Hash, seed []byte) {
+	var counter [4]byte
+	for done := 0; done < len(out); {
+		h.Reset()
+		h.Write(seed)
+		h.Write(counter[:])
+		mask := h.Sum(nil)
+		for i := 0; i < len(mask) && done < len(out); i++ {
+			out[done] ^= mask[i]
+			done++
+		}
+		binary.BigEndian.PutUint32(counter[:], binary.BigEndian.Uint32(counter[:])+1)
+	}
 }
 
 func verifyCMSSignature(pub any, sigAlg pkix.AlgorithmIdentifier, digestHash crypto.Hash, digest, msg, sig []byte) error {

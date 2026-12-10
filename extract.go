@@ -716,11 +716,15 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 				}
 			}
 		case "\"":
-			translateLine(0, -leading)
 			if len(operands) >= 3 {
+				wordSpacing = num(0)
+				charSpacing = num(1)
+				translateLine(0, -leading)
 				if s, ok := operands[2].(String); ok {
 					show(s)
 				}
+			} else {
+				translateLine(0, -leading)
 			}
 		case "TJ":
 			if len(operands) >= 1 {
@@ -976,16 +980,12 @@ func (d *fontDecoder) decodeSpans(s String) (string, []int, []int) {
 	// etc.) carry Unicode code units directly when /ToUnicode is absent.
 	if d.cid && d.toUnicode == nil && d.cmap != nil && d.cmap.utf16 {
 		text, spans := decodePredefinedUTF16([]byte(s))
-		codeBytes := make([]int, 0, len(spans))
-		for i := 0; i+1 < len(s); {
-			u1 := uint16(s[i])<<8 | uint16(s[i+1])
-			if utf16.IsSurrogate(rune(u1)) && i+3 < len(s) {
-				codeBytes = append(codeBytes, 4)
-				i += 4
-				continue
-			}
-			codeBytes = append(codeBytes, 2)
-			i += 2
+		// decodePredefinedUTF16 gives one span per 2-byte code unit (a
+		// surrogate pair as two), so codeBytes must be one 2 per span:
+		// redaction indexes both by the same position.
+		codeBytes := make([]int, len(spans))
+		for i := range codeBytes {
+			codeBytes[i] = 2
 		}
 		return text, spans, codeBytes
 	}
@@ -1164,8 +1164,8 @@ func parseToUnicodeCMap(data []byte) map[uint32]string {
 				switch t := dst.(type) {
 				case String:
 					base := utf16BEUnits(t)
-					for c := start; c <= end; c++ {
-						m[c] = string(utf16.Decode(base))
+					for c := uint64(start); c <= uint64(end); c++ {
+						m[uint32(c)] = string(utf16.Decode(base))
 						if len(base) > 0 {
 							base[len(base)-1]++
 						}
@@ -1179,8 +1179,12 @@ func parseToUnicodeCMap(data []byte) map[uint32]string {
 					}
 				case Array:
 					for i, e := range t {
+						code := uint64(start) + uint64(i)
+						if code > uint64(end) {
+							break
+						}
 						if s, ok := e.(String); ok {
-							m[start+uint32(i)] = utf16BEString(s)
+							m[uint32(code)] = utf16BEString(s)
 						}
 						if budget--; budget < 0 {
 							return m

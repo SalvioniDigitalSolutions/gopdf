@@ -1,7 +1,10 @@
 package gopdf
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 )
 
@@ -70,7 +73,7 @@ func (d *Document) allocResources(alloc func() int) *resourceSet {
 	}
 	for i, img := range d.images {
 		rs.imageNums[i] = alloc()
-		if img.smask != nil {
+		if img.hasSoftMask() {
 			rs.smaskNums[i] = alloc()
 		}
 	}
@@ -146,14 +149,25 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		// Images are always streams and stay top-level (never packed into /ObjStm),
 		// so any strings in their dictionaries use normal per-object encryption.
 		ow.skipStrEncrypt = false
-		bpc := 8
-		if img.ccittG4 || img.jbig2 {
-			bpc = 1
+		bpc := img.bitsPerComp
+		if bpc == 0 {
+			bpc = 8
+			if img.ccitt || img.jbig2 {
+				bpc = 1
+			}
 		}
-		extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent %d ",
-			img.width, img.height, img.colorSpace, bpc)
-		if img.smask != nil {
+		var extra string
+		if img.colorSpace == "ImageMask" {
+			extra = fmt.Sprintf("/Type /XObject /Subtype /Image /ImageMask true /Width %d /Height %d /BitsPerComponent %d ",
+				img.width, img.height, bpc)
+		} else {
+			extra = fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent %d ",
+				img.width, img.height, img.colorSpace, bpc)
+		}
+		if img.hasSoftMask() {
 			extra += fmt.Sprintf("/SMask %d 0 R ", rs.smaskNums[i])
+		} else if maskIdx := img.explicitMaskIndex(len(rs.imageNums)); maskIdx >= 0 {
+			extra += fmt.Sprintf("/Mask %d 0 R ", rs.imageNums[maskIdx])
 		}
 		if len(img.alternates) > 0 {
 			var ab strings.Builder
@@ -178,26 +192,47 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 			ob.WriteString(" ")
 			extra += ob.String()
 		}
-		if img.dct {
-			// JPEG data is embedded as-is and must not be
-			// double-compressed (but is still encrypted).
-			extra += "/Filter /DCTDecode "
-			if err := ow.writeStream(extra, img.data, false); err != nil {
+		ccittFilter := func() string {
+			blackIs1 := "false"
+			if img.ccittBlackIs1 {
+				blackIs1 = "true"
+			}
+			return fmt.Sprintf("/Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns %d /Rows %d /BlackIs1 %s /EndOfBlock true >> ",
+				img.width, img.height, blackIs1)
+		}
+		if img.spoolLen > 0 {
+			if d.mediaSpool == nil || d.mediaSpool.file == nil {
+				return errors.New("gopdf: media spool closed before writing spooled image")
+			}
+			switch {
+			case img.dct:
+				extra += "/Filter /DCTDecode "
+			case img.ccitt:
+				extra += ccittFilter()
+			case img.jbig2:
+				extra += "/Filter /JBIG2Decode "
+			case img.jpx:
+				extra += "/Filter /JPXDecode "
+			case img.spoolCompressed:
+				extra += "/Filter /FlateDecode "
+			}
+			if err := writeSpooledStream(ow, extra, d.mediaSpool.file, img.spoolOff, img.spoolLen); err != nil {
 				return err
 			}
-		} else if img.ccittG4 {
-			extra += fmt.Sprintf("/Filter /CCITTFaxDecode /DecodeParms << /K -1 /Columns %d /Rows %d /EndOfBlock true >> ",
-				img.width, img.height)
-			if err := ow.writeStream(extra, img.data, false); err != nil {
-				return err
+		} else if img.dct || img.ccitt || img.jbig2 || img.jpx {
+			// JPEG, CCITT Group 4, JBIG2 and JPEG 2000 streams are pre-encoded
+			// and must not be double-compressed (but are still encrypted when
+			// encryption is enabled).
+			switch {
+			case img.dct:
+				extra += "/Filter /DCTDecode "
+			case img.ccitt:
+				extra += ccittFilter()
+			case img.jbig2:
+				extra += "/Filter /JBIG2Decode "
+			default:
+				extra += "/Filter /JPXDecode "
 			}
-		} else if img.jbig2 {
-			extra += "/Filter /JBIG2Decode "
-			if err := ow.writeStream(extra, img.data, false); err != nil {
-				return err
-			}
-		} else if img.jpx {
-			extra += "/Filter /JPXDecode "
 			if err := ow.writeStream(extra, img.data, false); err != nil {
 				return err
 			}
@@ -206,11 +241,21 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 		}
 		endObj()
 
-		if img.smask != nil {
+		if img.hasSoftMask() {
 			beginObj(rs.smaskNums[i])
 			extra := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 ",
 				img.width, img.height)
-			if err := ow.writeStream(extra, img.smask, d.Compress); err != nil {
+			if img.smaskLen > 0 {
+				if d.mediaSpool == nil || d.mediaSpool.file == nil {
+					return errors.New("gopdf: media spool closed before writing spooled image soft mask")
+				}
+				if img.smaskCompressed {
+					extra += "/Filter /FlateDecode "
+				}
+				if err := writeSpooledStream(ow, extra, d.mediaSpool.file, img.smaskOff, img.smaskLen); err != nil {
+					return err
+				}
+			} else if err := ow.writeStream(extra, img.smask, d.Compress); err != nil {
 				return err
 			}
 			endObj()
@@ -412,6 +457,51 @@ func (rs *resourceSet) write(ow *offsetWriter, ctx *writeCtx,
 	return nil
 }
 
+// explicitMaskIndex returns the 0-based index into d.images of an explicit
+// 1-bit /Mask ImageMask XObject referenced by img (stored in smaskOff as
+// index+1 when !img.hasSoftMask()), or -1 if none.
+func (img *imageData) explicitMaskIndex(nImages int) int {
+	if img == nil || img.hasSoftMask() || img.smaskOff <= 0 {
+		return -1
+	}
+	idx := int(img.smaskOff - 1)
+	if idx < 0 || idx >= nImages {
+		return -1
+	}
+	return idx
+}
+
+// writeSpooledStream emits a pre-encoded stream object read from the media
+// spool file at [off, off+length). For unencrypted documents, bytes are
+// streamed directly through io.Copy with zero per-image full-slice allocation.
+// For encrypted documents, only this single stream's slice is read, encrypted,
+// written, and immediately released for GC.
+func writeSpooledStream(ow *offsetWriter, extra string, f *os.File, off, length int64) error {
+	ow.wroteStream = true
+	sr := io.NewSectionReader(f, off, length)
+	if ow.crypt == nil {
+		ow.printf("<< %s/Length %d >>\nstream\n", extra, length)
+		n, err := io.Copy(ow, sr)
+		if err != nil {
+			return err
+		}
+		if n != length {
+			return io.ErrUnexpectedEOF
+		}
+		ow.str("\nendstream\n")
+		return ow.err
+	}
+	buf := make([]byte, length)
+	if _, err := io.ReadFull(sr, buf); err != nil {
+		return err
+	}
+	enc := ow.encryptBytes(buf, ow.stmMethod())
+	ow.printf("<< %s/Length %d >>\nstream\n", extra, len(enc))
+	ow.Write(enc)
+	ow.str("\nendstream\n")
+	return ow.err
+}
+
 // subProps builds a /Properties dictionary combining the document's active
 // OCG/OCMD layer properties with any marked-content /AF property dicts.
 func (rs *resourceSet) subProps(ctx *writeCtx, mcAFProps []mcAFProp, mcAFRefs []rawRef) Dict {
@@ -571,6 +661,9 @@ func (rs *resourceSet) entries(prefix, category string) string {
 		}
 	case "XObject":
 		for i, num := range rs.imageNums {
+			if rs.d.images[i].colorSpace == "ImageMask" {
+				continue
+			}
 			fmt.Fprintf(&b, " /%sI%d %d 0 R", prefix, i+1, num)
 		}
 		for i, num := range rs.xobjNums {
@@ -634,6 +727,9 @@ func (rs *resourceSet) entryDict(prefix, category string) Dict {
 		}
 	case "XObject":
 		for i, num := range rs.imageNums {
+			if rs.d.images[i].colorSpace == "ImageMask" {
+				continue
+			}
 			add(fmt.Sprintf("I%d", i+1), num)
 		}
 		for i, num := range rs.xobjNums {

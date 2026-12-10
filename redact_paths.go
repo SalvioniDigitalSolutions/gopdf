@@ -26,6 +26,7 @@ type pathRedactor struct {
 	removed []RedactionMark
 	splices []splice
 	partial int
+	onDo    func(name Name, ctm matrix)
 }
 
 // scan walks a content stream and records what to remove.
@@ -191,6 +192,13 @@ func (pr *pathRedactor) scan(data []byte, base matrix) {
 		case "BT":
 			// Text is handled by the run scanner; keep out of its way.
 			reset()
+
+		case "Do":
+			if pr.onDo != nil && len(operands) >= 1 {
+				if name, ok := operands[0].val.(Name); ok {
+					pr.onDo(name, ctm)
+				}
+			}
 		}
 		operands = operands[:0]
 		opStart = -1
@@ -200,21 +208,81 @@ func (pr *pathRedactor) scan(data []byte, base matrix) {
 // planPaths removes vector artwork and inline images inside the redacted
 // areas of one page.
 func (rd *Redactor) planPaths(page int, target *editTarget, areas []rect, box [4]float64) {
+	rd.planPathsWithForms(page, target, nil, areas, box, nil)
+}
+
+// planPathsWithForms removes vector artwork and inline images inside the
+// redacted areas across the page content stream and every Form XObject it
+// invokes, tracking the accumulated CTM into each Form.
+func (rd *Redactor) planPathsWithForms(page int, pageTarget *editTarget, resources any, areas []rect, box [4]float64, formTarget func(ref Ref) *editTarget) {
 	if len(areas) == 0 {
 		return
 	}
-	pr := &pathRedactor{
-		areas:  areas,
-		height: box[3] - box[1],
-		origin: [2]float64{box[0], box[1]},
+	seen := make(map[Ref]bool)
+	var walk func(target *editTarget, res any, base matrix, depth int)
+	walk = func(target *editTarget, res any, base matrix, depth int) {
+		if depth > maxFormDepth || target == nil {
+			return
+		}
+		resDict, _ := rd.r.resolve(res).(Dict)
+		xobjs, _ := rd.r.resolve(resDict["XObject"]).(Dict)
+		pr := &pathRedactor{
+			areas:  areas,
+			height: box[3] - box[1],
+			origin: [2]float64{box[0], box[1]},
+		}
+		if formTarget != nil && xobjs != nil {
+			pr.onDo = func(name Name, ctm matrix) {
+				entry, ok := xobjs[name]
+				if !ok {
+					return
+				}
+				ref, isRef := entry.(Ref)
+				if !isRef || seen[ref] {
+					return
+				}
+				stm, ok := rd.r.resolve(ref).(*rawStream)
+				if !ok || rd.r.resolve(stm.dict["Subtype"]) != Name("Form") {
+					return
+				}
+				ft := formTarget(ref)
+				if ft == nil {
+					return
+				}
+				inner := ctm
+				if mArr, ok := rd.r.resolve(stm.dict["Matrix"]).(Array); ok && len(mArr) == 6 {
+					var m matrix
+					valid := true
+					for i, e := range mArr {
+						f, ok := toFloat(rd.r.resolve(e))
+						if !ok {
+							valid = false
+							break
+						}
+						m[i] = f
+					}
+					if valid {
+						inner = m.mul(ctm)
+					}
+				}
+				formRes := stm.dict["Resources"]
+				if formRes == nil {
+					formRes = res
+				}
+				seen[ref] = true
+				defer delete(seen, ref)
+				walk(ft, formRes, inner, depth+1)
+			}
+		}
+		pr.scan(target.content, base)
+		for _, m := range pr.removed {
+			m.Page = page
+			rd.marks = append(rd.marks, m)
+		}
+		target.splices = append(target.splices, pr.splices...)
+		rd.partialPaths += pr.partial
 	}
-	pr.scan(target.content, identityMatrix)
-	for _, m := range pr.removed {
-		m.Page = page
-		rd.marks = append(rd.marks, m)
-	}
-	target.splices = append(target.splices, pr.splices...)
-	rd.partialPaths += pr.partial
+	walk(pageTarget, resources, identityMatrix, 0)
 }
 
 // PartialArtwork reports how many pieces of vector artwork or shading

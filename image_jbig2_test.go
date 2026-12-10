@@ -10,8 +10,8 @@ import (
 
 // The JBIG2 decoder has no reference data to check against: no file in
 // the corpus uses the format, and no encoder for it is installed. So it
-// is checked by encoding: an MQ encoder is written here, streams are
-// built with it, and the decoder has to recover them.
+// is checked by encoding: streams are built with the MQ encoder in
+// mq_encode.go, and the decoder has to recover them.
 //
 // That is worth more than it sounds. The encoder and the decoder are not
 // mirror images — the encoder propagates a carry through bytes it has
@@ -20,8 +20,6 @@ import (
 // round trip exercises the parts most likely to be wrong. What it cannot
 // catch is a shared misreading of the probability table, which is why
 // the table is also checked against its own invariants.
-
-// mqEncoder lives in mq_encode.go so both JBIG2 and JPEG 2000 writers share it.
 
 // TestMQCoderRoundTrip pushes bit sequences through the encoder and
 // requires the decoder to give them back.

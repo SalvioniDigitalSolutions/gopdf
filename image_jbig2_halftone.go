@@ -85,7 +85,11 @@ func (d *jbig2Decoder) halftoneSegment(s jbig2Segment) error {
 	enableSkip := flags&8 != 0
 	combOp := int(flags>>4) & 7
 	defPixel := flags >> 7
-	gw, gh := int(be32(data, 18)), int(be32(data, 22))
+	rawGW, rawGH := be32(data, 18), be32(data, 22)
+	if rawGW == 0 || rawGH == 0 || rawGW > 1<<26 || rawGH > 1<<26 {
+		return errJBIG2
+	}
+	gw, gh := int(rawGW), int(rawGH)
 	gx, gy := int(int32(be32(data, 26))), int(int32(be32(data, 30)))
 	rx, ry := int(be16(data, 34)), int(be16(data, 36))
 	coded := data[38:]
@@ -160,6 +164,9 @@ func (d *jbig2Decoder) halftoneSegment(s jbig2Segment) error {
 				return jbig2MMRError(err)
 			}
 			plane.pix = pix
+			if used < 0 || used > len(coded) {
+				return errJBIG2
+			}
 			coded = coded[used:]
 		} else if err := decodeGenericRegionSkip(plane, dec, cx, template, at,
 			false, skip); err != nil {

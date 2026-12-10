@@ -783,7 +783,15 @@ func (rn *renderer) shadeRadial(gs *renderState, ramp *shadeRamp,
 // radialParam solves for the circle a point sits on, and reports whether
 // any of the answers is one the shading actually paints.
 func radialParam(a, b, c, r0, dr float64, ext [2]bool) (float64, bool) {
+	if math.IsNaN(a) || math.IsInf(a, 0) || math.IsNaN(b) || math.IsInf(b, 0) ||
+		math.IsNaN(c) || math.IsInf(c, 0) || math.IsNaN(r0) || math.IsInf(r0, 0) ||
+		math.IsNaN(dr) || math.IsInf(dr, 0) {
+		return 0, false
+	}
 	usable := func(s float64) (float64, bool) {
+		if math.IsNaN(s) || math.IsInf(s, 0) {
+			return 0, false
+		}
 		if r0+s*dr < 0 {
 			return 0, false // a circle of negative radius is not drawn
 		}
@@ -810,7 +818,7 @@ func radialParam(a, b, c, r0, dr float64, ext [2]bool) (float64, bool) {
 		return usable(c / (2 * b))
 	}
 	disc := b*b - a*c
-	if disc < 0 {
+	if math.IsNaN(disc) || math.IsInf(disc, 0) || disc < 0 {
 		return 0, false // the point lies on no circle of the family
 	}
 	root := math.Sqrt(disc)

@@ -108,6 +108,9 @@ type acroWidget struct {
 
 	num    int
 	apNums map[string]int
+	// structParent is the widget's /StructParent key in a tagged
+	// document, or 0 for none; assigned at write time.
+	structParent int
 }
 
 // addField registers a new field, rejecting a name already in use.
@@ -311,6 +314,12 @@ func (d *Document) SetCalculationOrder(fieldNames ...string) {
 
 // AddChoiceField adds a drop-down list of the given options.
 func (p *Page) AddChoiceField(name string, x, y, w, h float64, options []string, opts FieldOptions) error {
+	if name == "" {
+		return fmt.Errorf("gopdf: a form field needs a name")
+	}
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("gopdf: form field %q has an empty rectangle", name)
+	}
 	if len(options) == 0 {
 		return fmt.Errorf("gopdf: choice field %q needs at least one option", name)
 	}
@@ -337,6 +346,14 @@ func (p *Page) addTextLike(name string, ftype Name, x, y, w, h float64,
 	opts FieldOptions, flags int, options []string) error {
 
 	font := opts.font()
+	if opts.Font == nil && (p.doc.pdfa != "" || p.doc.pdfua != "") {
+		for _, f := range p.doc.fonts {
+			if f != nil && f.ttf != nil {
+				font = f
+				break
+			}
+		}
+	}
 	fontIdx := p.doc.addFont(font)
 	displayVal := opts.Value
 	if opts.Password {
@@ -408,11 +425,32 @@ func (p *Page) AddCheckbox(name string, x, y, size float64, opts FieldOptions) e
 	if size <= 0 {
 		return fmt.Errorf("gopdf: checkbox %q has an empty rectangle", name)
 	}
-	dingbats := p.doc.addFont(ZapfDingbats)
 	value := "Off"
 	if opts.Selected {
 		value = "Yes"
 	}
+	// PDF/A and PDF/UA forbid unembedded Standard-14 fonts such as ZapfDingbats;
+	// render a crisp self-contained vector checkmark appearance instead.
+	if p.doc.pdfa != "" || p.doc.pdfua != "" {
+		field := &acroField{
+			name: name, ftype: "Btn", flags: fieldFlags(opts),
+			da:      fmt.Sprintf("%s rg", opts.Color.components()),
+			value:   value,
+			tooltip: opts.Tooltip,
+		}
+		off, on := vectorCheckboxAppearances(size, opts)
+		field.widgets = []*acroWidget{{
+			page:    p,
+			rect:    p.pdfRect(x, y, size, size),
+			states:  map[string][]byte{"Off": off, "Yes": on},
+			order:   []string{"Off", "Yes"},
+			onState: "Yes",
+			current: value,
+			apNums:  map[string]int{},
+		}}
+		return p.doc.addField(field)
+	}
+	dingbats := p.doc.addFont(ZapfDingbats)
 	field := &acroField{
 		name: name, ftype: "Btn", flags: fieldFlags(opts),
 		da:      fmt.Sprintf("/F%d 0 Tf %s rg", dingbats+1, opts.Color.components()),
@@ -453,7 +491,7 @@ func (p *Page) AddRadioButton(group, value string, x, y, size float64, opts Fiel
 			name: group, ftype: "Btn",
 			// Radio, and buttons in a set turn each other off.
 			flags:   fieldFlags(opts) | 1<<15 | 1<<14,
-			da:      fmt.Sprintf("0 Tf %s rg", opts.Color.components()),
+			da:      fmt.Sprintf("%s rg", opts.Color.components()),
 			value:   "Off",
 			tooltip: opts.Tooltip,
 			aa:      opts.AdditionalActions,
@@ -470,6 +508,9 @@ func (p *Page) AddRadioButton(group, value string, x, y, size float64, opts Fiel
 		}
 	}
 	if opts.Selected {
+		for _, w := range field.widgets {
+			w.current = "Off"
+		}
 		field.value = value
 		// One button of a group is on at a time: selecting this one turns
 		// off any button selected before it, so /AS agrees with /V.
@@ -507,10 +548,29 @@ func fieldFrame(b *strings.Builder, w, h float64, opts FieldOptions) {
 	}
 }
 
+// splitFieldLines splits a multi-line field value at its line breaks
+// (CR, LF or CRLF).
+func splitFieldLines(s string) []string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.Split(s, "\n")
+}
+
 // encodeDocTextOp encodes s as a PDF text-showing operator (Tj or TJ) for font
 // registered at fontIdx on doc, recording glyph usage for embedded TrueType
 // fonts so their subset and /ToUnicode tables include every rendered glyph.
+// Kerning from the font is applied through a TJ array.
 func encodeDocTextOp(doc *Document, font *Font, fontIdx int, s string) string {
+	return encodeDocText(doc, font, fontIdx, s, true)
+}
+
+// encodeFieldText encodes s like encodeDocTextOp but without kerning, as a
+// single Tj, which is how viewers lay out a variable-text field value.
+func encodeFieldText(doc *Document, fontIdx int, font *Font, s string) string {
+	return encodeDocText(doc, font, fontIdx, s, false)
+}
+
+func encodeDocText(doc *Document, font *Font, fontIdx int, s string, kern bool) string {
 	if font.type3 != nil {
 		return "(" + string(escapeString(font.type3.encode(s))) + ") Tj"
 	}
@@ -525,13 +585,16 @@ func encodeDocTextOp(doc *Document, font *Font, fontIdx int, s string) string {
 	useUTF16Codes := font.customCMap != "" || (font.predefCMap != "" &&
 		font.predefCMap != "Identity-H" && font.predefCMap != "Identity-V")
 	var b strings.Builder
+	b.Grow(len(s)*4 + 8)
 	b.WriteString("[<")
+	kerned := false
 	prev, first := uint16(0), true
 	for _, r := range s {
 		gid := t.cmap[r]
-		if !first {
+		if kern && !first {
 			if k := t.toEm(t.kerning(prev, gid)); k != 0 {
 				fmt.Fprintf(&b, "> %d <", -k)
+				kerned = true
 			}
 		}
 		if useUTF16Codes {
@@ -549,6 +612,10 @@ func encodeDocTextOp(doc *Document, font *Font, fontIdx int, s string) string {
 		}
 		prev, first = gid, false
 	}
+	if !kerned {
+		// No adjustments: a plain hex string shown with Tj.
+		return b.String()[1:] + "> Tj"
+	}
 	b.WriteString(">] TJ")
 	return b.String()
 }
@@ -564,6 +631,19 @@ func textFieldAppearance(doc *Document, w, h, size float64, fontIdx int, font *F
 	if displayVal != "" {
 		// Clip so an over-long value cannot spill outside the field.
 		fmt.Fprintf(&b, "1 1 %s %s re W n\n", fl(maxF(0, w-2)), fl(maxF(0, h-2)))
+		alignX := func(line string) float64 {
+			x := 2.0
+			switch opts.Align {
+			case AlignCenter:
+				x = (w - font.TextWidth(line, size)) / 2
+			case AlignRight:
+				x = w - 2 - font.TextWidth(line, size)
+			}
+			if x < 2 {
+				x = 2
+			}
+			return x
+		}
 		switch {
 		case opts.Comb && opts.MaxLen > 0:
 			cellW := w / float64(opts.MaxLen)
@@ -581,43 +661,30 @@ func textFieldAppearance(doc *Document, w, h, size float64, fontIdx int, font *F
 				}
 				fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
 					fontIdx+1, fl(size), opts.Color.components(), fl(cx), fl(y),
-					encodeDocTextOp(doc, font, fontIdx, ch))
+					encodeFieldText(doc, fontIdx, font, ch))
 			}
 		case opts.Multiline:
+			// Each line break starts a new line and long lines wrap at
+			// word boundaries; a value never goes into one Tj with its
+			// newlines.
 			leading := size * 1.2
-			lines := wrapFormLines(displayVal, w-4, func(s string) float64 { return font.TextWidth(s, size) })
+			measure := func(s string) float64 { return font.TextWidth(s, size) }
 			y := h - 2 - size
-			for _, line := range lines {
-				x := 2.0
-				switch opts.Align {
-				case AlignCenter:
-					x = (w - font.TextWidth(line, size)) / 2
-				case AlignRight:
-					x = w - 2 - font.TextWidth(line, size)
+			for _, para := range splitFieldLines(displayVal) {
+				for _, line := range wrapFormLines(para, w-4, measure) {
+					if line != "" {
+						fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
+							fontIdx+1, fl(size), opts.Color.components(), fl(alignX(line)), fl(y),
+							encodeFieldText(doc, fontIdx, font, line))
+					}
+					y -= leading
 				}
-				if x < 2 {
-					x = 2
-				}
-				fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
-					fontIdx+1, fl(size), opts.Color.components(), fl(x), fl(y),
-					encodeDocTextOp(doc, font, fontIdx, line))
-				y -= leading
 			}
 		default:
-			x := 2.0
-			switch opts.Align {
-			case AlignCenter:
-				x = (w - font.TextWidth(displayVal, size)) / 2
-			case AlignRight:
-				x = w - 2 - font.TextWidth(displayVal, size)
-			}
-			if x < 2 {
-				x = 2
-			}
 			y := (h - size*0.72) / 2
 			fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n%s\nET\n",
-				fontIdx+1, fl(size), opts.Color.components(), fl(x), fl(y),
-				encodeDocTextOp(doc, font, fontIdx, displayVal))
+				fontIdx+1, fl(size), opts.Color.components(), fl(alignX(displayVal)), fl(y),
+				encodeFieldText(doc, fontIdx, font, displayVal))
 		}
 	}
 	b.WriteString("Q\nEMC")
@@ -639,6 +706,29 @@ func checkboxAppearances(size float64, dingbats int, opts FieldOptions) (off, on
 	fmt.Fprintf(&b, "BT\n/F%d %s Tf\n%s rg\n%s %s Td\n(4) Tj\nET\nQ",
 		dingbats+1, fl(mark), opts.Color.components(),
 		fl(size*0.15), fl(size*0.2))
+	on = []byte(b.String())
+	return off, on
+}
+
+func vectorCheckboxAppearances(size float64, opts FieldOptions) (off, on []byte) {
+	var b strings.Builder
+	b.WriteString("q\n")
+	fieldFrame(&b, size, size, opts)
+	b.WriteString("Q")
+	off = []byte(b.String())
+
+	b.Reset()
+	b.WriteString("q\n")
+	fieldFrame(&b, size, size, opts)
+	sw := size * 0.14
+	if sw < 1.0 {
+		sw = 1.0
+	}
+	fmt.Fprintf(&b, "%s RG %s w 1 J 1 j %s %s m %s %s l %s %s l S\nQ",
+		opts.Color.components(), fl(sw),
+		fl(size*0.20), fl(size*0.48),
+		fl(size*0.42), fl(size*0.24),
+		fl(size*0.80), fl(size*0.76))
 	on = []byte(b.String())
 	return off, on
 }

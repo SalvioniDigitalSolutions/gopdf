@@ -90,13 +90,35 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 			canvas.Pix[i], canvas.Pix[i+1], canvas.Pix[i+2], canvas.Pix[i+3] = br, bg, bb, 0xFF
 		}
 	}
+	// The mask shares the page's limits and memos: a form or pattern it
+	// draws counts against the same budgets, recursion through it is
+	// still seen, and a pattern in it is placed in the page's space.
 	sub := &renderer{
 		r: rn.r, w: rn.w, h: rn.h, opts: rn.opts,
-		dst:            canvas,
-		maskDepth:      rn.maskDepth + 1,
-		patternDepth:   rn.patternDepth,
-		activePatterns: rn.activePatterns,
-		patternBudget:  rn.patternBudget,
+		dst:             canvas,
+		baseCTM:         rn.baseCTM,
+		pageRotate:      rn.pageRotate,
+		dpiScale:        rn.dpiScale,
+		maskDepth:       rn.maskDepth + 1,
+		patternDepth:    rn.patternDepth,
+		activePatterns:  rn.activePatterns,
+		activeForms:     rn.activeForms,
+		activeType3:     rn.activeType3,
+		patternBudget:   rn.patternBudget,
+		subRunBudget:    rn.subRunBudget,
+		nestedRunBudget: rn.nestedRunBudget,
+		patternCells:    rn.patternCells,
+		gsLoaded:        rn.gsLoaded,
+		htThresholds:    rn.htThresholds,
+		iccCache:        rn.iccCache,
+		csCache:         rn.csCache,
+		ocHiddenMemo:    rn.ocHiddenMemo,
+		ocVEMemo:        rn.ocVEMemo,
+		oiGray:          rn.oiGray,
+		oiRGB:           rn.oiRGB,
+		oiCMYK:          rn.oiCMYK,
+		hidden:          rn.hidden,
+		text:            textRenderer{fonts: rn.text.fonts, type3: rn.text.type3, info: rn.text.info},
 	}
 	inner := gs.ctm
 	if m := floatArray(rn.r, group.dict["Matrix"]); len(m) == 6 {
@@ -295,6 +317,14 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 		rn.patternDepth--
 		delete(rn.activePatterns, stm)
 	}()
+	// A pattern used inside another pattern's cell multiplies the cells of
+	// the two; however its fill's budget stands, the page draws at most
+	// maxPatternCells such cells.
+	nested := rn.patternDepth > 1
+	if nested && rn.patternCells == nil {
+		n := 0
+		rn.patternCells = &n
+	}
 	for iy := lo[1]; iy <= hi[1]; iy++ {
 		for ix := lo[0]; ix <= hi[0]; ix++ {
 			cell := matrix{1, 0, 0, 1, float64(ix) * xstep, float64(iy) * ystep}.mul(base)
@@ -308,6 +338,12 @@ func (rn *renderer) fillWithPattern(path *rasterPath, gs *renderState,
 			}
 			if !rn.chargePattern(cellCost + reach.Dx()*reach.Dy()) {
 				return true
+			}
+			if nested {
+				if *rn.patternCells >= maxPatternCells {
+					return true // the page has drawn all the nested cells it may
+				}
+				*rn.patternCells++
 			}
 			st := sub
 			st.ctm = cell
@@ -363,12 +399,22 @@ func (rn *renderer) pathMaskIn(path *rasterPath, evenOdd bool, limit image.Recta
 }
 
 // patternRange returns which cells of a pattern can reach a box on the
-// page, in the pattern's own space.
+// page, in the pattern's own space. Returns an empty range (hi < lo) when
+// coordinates are non-finite or overflow safe integer bounds.
 func patternRange(inv matrix, minX, minY, maxX, maxY, xstep, ystep float64) (lo, hi [2]int) {
+	if math.IsNaN(xstep) || math.IsInf(xstep, 0) || xstep == 0 ||
+		math.IsNaN(ystep) || math.IsInf(ystep, 0) || ystep == 0 {
+		return [2]int{1, 1}, [2]int{0, 0}
+	}
+	xstep = math.Abs(xstep)
+	ystep = math.Abs(ystep)
 	first := true
 	var x0, y0, x1, y1 float64
 	for _, c := range [][2]float64{{minX, minY}, {maxX, minY}, {minX, maxY}, {maxX, maxY}} {
 		ux, uy := inv.apply(c[0], c[1])
+		if math.IsNaN(ux) || math.IsInf(ux, 0) || math.IsNaN(uy) || math.IsInf(uy, 0) {
+			return [2]int{1, 1}, [2]int{0, 0}
+		}
 		if first {
 			x0, y0, x1, y1, first = ux, uy, ux, uy, false
 			continue
@@ -376,8 +422,15 @@ func patternRange(inv matrix, minX, minY, maxX, maxY, xstep, ystep float64) (lo,
 		x0, x1 = minF(x0, ux), maxF(x1, ux)
 		y0, y1 = minF(y0, uy), maxF(y1, uy)
 	}
-	return [2]int{int(x0/xstep) - 1, int(y0/ystep) - 1},
-		[2]int{int(x1/xstep) + 1, int(y1/ystep) + 1}
+	fx0, fx1 := math.Floor(x0/xstep)-1, math.Ceil(x1/xstep)+1
+	fy0, fy1 := math.Floor(y0/ystep)-1, math.Ceil(y1/ystep)+1
+	const maxCoord = 1e12
+	for _, f := range []float64{fx0, fx1, fy0, fy1} {
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > maxCoord {
+			return [2]int{1, 1}, [2]int{0, 0}
+		}
+	}
+	return [2]int{int(fx0), int(fy0)}, [2]int{int(fx1), int(fy1)}
 }
 
 // patternCellRange returns which cells of a pattern have a box that can

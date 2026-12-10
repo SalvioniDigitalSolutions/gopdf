@@ -231,7 +231,8 @@ type structTreeAlloc struct {
 	nodes         []*StructTag
 	nsNums        map[string]int // namespace URI -> objNum
 	nsOrder       []string
-	linkParents   map[*Page]map[int]int // page -> linkIdx -> StructParent key
+	linkParents   map[*Page]map[int]int    // page -> linkIdx -> StructParent key
+	linkAlt       map[*Page]map[int]string // page -> linkIdx -> its /Link element's /Alt
 	objrEntries   []struct {
 		key    int
 		objNum int
@@ -248,6 +249,7 @@ func (d *Document) allocStructTree(alloc func() int) *structTreeAlloc {
 		parentTreeNum: alloc(),
 		nsNums:        make(map[string]int),
 		linkParents:   make(map[*Page]map[int]int),
+		linkAlt:       make(map[*Page]map[int]string),
 		parentNextKey: len(d.pages),
 	}
 	for _, uri := range d.namespaces {
@@ -279,6 +281,12 @@ func (d *Document) allocStructTree(alloc func() int) *structTreeAlloc {
 				key := st.parentNextKey
 				st.parentNextKey++
 				st.linkParents[n.page][li] = key
+				if alt := strings.TrimSpace(n.opts.Alt); alt != "" {
+					if st.linkAlt[n.page] == nil {
+						st.linkAlt[n.page] = make(map[int]string)
+					}
+					st.linkAlt[n.page][li] = alt
+				}
 				st.objrEntries = append(st.objrEntries, struct {
 					key    int
 					objNum int
@@ -571,8 +579,11 @@ func pdfuaXMP(level PDFUAConformance) string {
 }
 
 // PDFUAIssue describes a single PDF/UA accessibility conformance violation.
+// Reader.CheckPDFUA and CheckPDFUALevel set Code; CheckPDFUA(r) and
+// CheckPDFUA2 set Rule. Both set Message and Page.
 type PDFUAIssue struct {
 	Code    string
+	Rule    string
 	Message string
 	Page    int // 0-based page index, or -1 for document-level issues
 }
@@ -728,6 +739,11 @@ func (r *Reader) CheckPDFUA() []PDFUAIssue {
 			}
 		}
 	}
+	// Annotations must be tagged (ISO 14289-1 §7.18); the same rules as
+	// CheckPDFUA(r) apply.
+	checkAnnotationTagsPDFUA(r, func(page int, rule, msg string) {
+		issues = append(issues, PDFUAIssue{Code: "UNTAGGED_ANNOTATION", Rule: rule, Message: msg, Page: page})
+	})
 	return issues
 }
 

@@ -273,7 +273,7 @@ render as <code>?</code>. Embed a font for anything else.</p>
 become empty glyphs, unreachable subroutines a bare return, and dropped
 glyphs give up their names — all while every glyph ID stays where it was.
 Embedding one line of STIX General takes the font from 369 KB to 25 KB.
-CID-keyed CFF fonts are embedded whole.</p>
+CID-keyed CFF fonts are subsetted too, keeping only the glyphs and subroutines used.</p>
 </div>
 
 <h2 id="graphics">Graphics</h2>
@@ -531,9 +531,8 @@ f.<span class="f">SetFitWidth</span>(<span class="k">true</span>)      <span cla
 <div class="note warn">
 <p><strong>A flow moves text, not everything.</strong> Images, rules and
 other artwork below a paragraph stay where they are, so leave room or
-check <code>LineDelta</code> before writing. Re-wrapping also needs the
-font to be able to set a space: a document that positions every word
-separately and never draws one is declined rather than run together.</p>
+check <code>LineDelta</code> before writing. Where a subset lacks a space
+glyph, gaps are written as pen moves instead.</p>
 </div>
 
 <h2 id="images-edit">Images in an existing file</h2>
@@ -747,9 +746,11 @@ not. <code>SetVerify(false)</code> turns the check off.</p>
 <p>A scanned letterhead is pixels, and every rule above walks straight
 past it. Plug in an engine and the text rules reach words inside images
 too: the pixels are overwritten, the image re-encoded, and a bar drawn
-with a token set into it. This library ships no engine — a poor one would
-be worse than none — but an adapter for tesseract is in the repository and
-shells out to the binary, so nothing joins your Go dependencies.</p>
+with a token set into it. This library ships no OCR model — a poor one would
+be worse than none — but local adapters for tesseract (<code>ocr/tesseract</code>),
+macOS Vision (<code>ocr/vision</code>), Windows OCR (<code>ocr/winocr</code>),
+local CLI/loopback servers (<code>ocr/localcmd</code>), and multi-engine
+consensus (<code>ocr/consensus</code>) ship in the repository with zero Go dependencies.</p>
 <pre><code>engine, _ := tesseract.<span class="f">New</span>(tesseract.Options{Languages: []<span class="k">string</span>{<span class="s">"eng"</span>}})
 rd.<span class="f">SetOCR</span>(engine)
 rd.<span class="f">Text</span>(<span class="s">"Ada Lovelace"</span>)

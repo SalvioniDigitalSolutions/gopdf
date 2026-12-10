@@ -86,11 +86,13 @@ func splitType1Segments(data []byte, len1, len2 int) (header, eexec []byte, ok b
 			if pos+6 > len(data) {
 				break
 			}
-			segLen := int(uint32(data[pos+2]) | uint32(data[pos+3])<<8 |
-				uint32(data[pos+4])<<16 | uint32(data[pos+5])<<24)
+			rawSegLen := uint32(data[pos+2]) | uint32(data[pos+3])<<8 |
+				uint32(data[pos+4])<<16 | uint32(data[pos+5])<<24
 			pos += 6
-			if segLen < 0 || pos+segLen > len(data) {
-				segLen = len(data) - pos
+			rem := len(data) - pos
+			segLen := rem
+			if uint64(rawSegLen) < uint64(rem) {
+				segLen = int(rawSegLen)
 			}
 			chunk := data[pos : pos+segLen]
 			pos += segLen
@@ -433,7 +435,7 @@ func parseType1Private(plain []byte, out *type1Outlines) error {
 				if sc.pos < len(sc.data) && isT1WS(sc.data[sc.pos]) {
 					sc.pos++
 				}
-				if nbytes > len(sc.data)-sc.pos {
+				if sc.pos > len(sc.data) || nbytes > len(sc.data)-sc.pos {
 					break
 				}
 				raw := sc.data[sc.pos : sc.pos+nbytes]
@@ -471,7 +473,7 @@ func parseType1Private(plain []byte, out *type1Outlines) error {
 				if sc.pos < len(sc.data) && isT1WS(sc.data[sc.pos]) {
 					sc.pos++
 				}
-				if nbytes > len(sc.data)-sc.pos {
+				if sc.pos > len(sc.data) || nbytes > len(sc.data)-sc.pos {
 					break
 				}
 				raw := sc.data[sc.pos : sc.pos+nbytes]

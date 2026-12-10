@@ -341,8 +341,8 @@ func TestPDFAAllLevelsAndPDFX6(t *testing.T) {
 		{PDFA3u, false, "3", "U", "", "1."},
 		{PDFA3a, true, "3", "A", "", "1."},
 		{PDFA4, false, "4", "", "2020", "2.0"},
-		{PDFA4f, false, "4", "f", "2020", "2.0"},
-		{PDFA4e, false, "4", "e", "2020", "2.0"},
+		{PDFA4f, false, "4", "F", "2020", "2.0"}, // ISO 19005-4 §6.7.3: "E" or "F"
+		{PDFA4e, false, "4", "E", "2020", "2.0"},
 	} {
 		doc := New()
 		doc.SetPDFA(tc.level)

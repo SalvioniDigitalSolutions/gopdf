@@ -383,14 +383,18 @@ type iccLUT struct {
 	grid       []int       // grid points per input channel
 	clut8      []uint8     // compact 8-bit N-D CLUT samples (0..255)
 	clut16     []uint16    // compact 16-bit N-D CLUT samples (0..65535)
+	clut       []float64   // N-D CLUT samples already in [0, 1], for a table built in code; parsed tables use clut8/clut16
 	clutStride []int       // stride per input dimension (in output-channel groups)
 }
 
 func (l *iccLUT) clutLen() int {
-	if len(l.clut8) > 0 {
+	switch {
+	case len(l.clut8) > 0:
 		return len(l.clut8)
+	case len(l.clut16) > 0:
+		return len(l.clut16)
 	}
-	return len(l.clut16)
+	return len(l.clut)
 }
 
 type iccColorProfile struct {
@@ -762,7 +766,7 @@ func parseICCLUT(b []byte, inputIsXYZ bool, maxSamples int) (*iccLUT, error) {
 	case "mft2":
 		return parseICCMFT(b, false, inputIsXYZ, maxSamples)
 	case "mAB ":
-		return parseICCMAB(b, maxSamples)
+		return parseICCMABLimit(b, maxSamples)
 	}
 	return nil, errInvalidICC
 }
@@ -826,8 +830,8 @@ func parseICCMFT(b []byte, is8 bool, inputIsXYZ bool, maxSamples int) (*iccLUT, 
 		sampleBytes = 1
 		div = 255.0
 	}
-	need := pos + (inCh*inEnt+clutSamples+outCh*outEnt)*sampleBytes
-	if need > len(b) {
+	need := int64(pos) + int64(inCh*inEnt+clutSamples+outCh*outEnt)*int64(sampleBytes)
+	if need > int64(len(b)) {
 		return nil, errInvalidICC
 	}
 
@@ -876,7 +880,14 @@ func parseICCMFT(b []byte, is8 bool, inputIsXYZ bool, maxSamples int) (*iccLUT, 
 	return lut, nil
 }
 
-func parseICCMAB(b []byte, maxSamples int) (*iccLUT, error) {
+// parseICCMAB parses an mAB tag under the per-tag CLUT sample cap alone.
+func parseICCMAB(b []byte) (*iccLUT, error) {
+	return parseICCMABLimit(b, maxICCCLUTSamples)
+}
+
+// parseICCMABLimit parses an mAB tag whose CLUT may hold at most
+// maxSamples samples (the profile's remaining budget).
+func parseICCMABLimit(b []byte, maxSamples int) (*iccLUT, error) {
 	if len(b) < 32 {
 		return nil, errInvalidICC
 	}
@@ -885,11 +896,11 @@ func parseICCMAB(b []byte, maxSamples int) (*iccLUT, error) {
 	if inCh < 1 || inCh > 4 || outCh != 3 {
 		return nil, errInvalidICC
 	}
-	bOff := int(binary.BigEndian.Uint32(b[12:16]))
-	matOff := int(binary.BigEndian.Uint32(b[16:20]))
-	mOff := int(binary.BigEndian.Uint32(b[20:24]))
-	clutOff := int(binary.BigEndian.Uint32(b[24:28]))
-	aOff := int(binary.BigEndian.Uint32(b[28:32]))
+	bOffU := binary.BigEndian.Uint32(b[12:16])
+	matOffU := binary.BigEndian.Uint32(b[16:20])
+	mOffU := binary.BigEndian.Uint32(b[20:24])
+	clutOffU := binary.BigEndian.Uint32(b[24:28])
+	aOffU := binary.BigEndian.Uint32(b[28:32])
 
 	lut := &iccLUT{
 		inCh:  inCh,
@@ -897,17 +908,17 @@ func parseICCMAB(b []byte, maxSamples int) (*iccLUT, error) {
 		isMAB: true,
 	}
 
-	readCurves := func(off, count int) ([]*iccCurve, error) {
-		if off == 0 {
+	readCurves := func(offU uint32, count int) ([]*iccCurve, error) {
+		if offU == 0 {
 			return nil, nil
 		}
-		if off < 32 || off >= len(b) {
+		if offU < 32 || uint64(offU) >= uint64(len(b)) {
 			return nil, errInvalidICC
 		}
 		curves := make([]*iccCurve, count)
-		pos := off
+		pos := int(offU)
 		for i := 0; i < count; i++ {
-			if pos+12 > len(b) {
+			if pos < 0 || pos > len(b) || 12 > len(b)-pos {
 				return nil, errInvalidICC
 			}
 			c, err := parseICCCurve(b[pos:])
@@ -920,24 +931,36 @@ func parseICCMAB(b []byte, maxSamples int) (*iccLUT, error) {
 				return nil, err
 			}
 			// Curves in mAB are 4-byte aligned.
-			pos += (step + 3) &^ 3
+			aligned := (step + 3) &^ 3
+			if aligned < 0 || aligned > len(b)-pos {
+				if i+1 < count {
+					return nil, errInvalidICC
+				}
+				pos = len(b)
+			} else {
+				pos += aligned
+			}
 		}
 		return curves, nil
 	}
 
 	var err error
-	if lut.aCurves, err = readCurves(aOff, inCh); err != nil {
+	if lut.aCurves, err = readCurves(aOffU, inCh); err != nil {
 		return nil, err
 	}
-	if lut.mCurves, err = readCurves(mOff, outCh); err != nil {
+	if lut.mCurves, err = readCurves(mOffU, outCh); err != nil {
 		return nil, err
 	}
-	if lut.bCurves, err = readCurves(bOff, outCh); err != nil {
+	if lut.bCurves, err = readCurves(bOffU, outCh); err != nil {
 		return nil, err
 	}
 
-	if matOff != 0 {
-		if matOff < 32 || matOff+48 > len(b) {
+	if matOffU != 0 {
+		if matOffU < 32 || uint64(matOffU) > uint64(len(b)) {
+			return nil, errInvalidICC
+		}
+		matOff := int(matOffU)
+		if 48 > len(b)-matOff {
 			return nil, errInvalidICC
 		}
 		lut.hasMatrix = true
@@ -949,8 +972,12 @@ func parseICCMAB(b []byte, maxSamples int) (*iccLUT, error) {
 		}
 	}
 
-	if clutOff != 0 {
-		if clutOff < 32 || clutOff+20 > len(b) {
+	if clutOffU != 0 {
+		if clutOffU < 32 || uint64(clutOffU) > uint64(len(b)) {
+			return nil, errInvalidICC
+		}
+		clutOff := int(clutOffU)
+		if 20 > len(b)-clutOff {
 			return nil, errInvalidICC
 		}
 		lut.grid = make([]int, inCh)
@@ -972,7 +999,7 @@ func parseICCMAB(b []byte, maxSamples int) (*iccLUT, error) {
 			return nil, errInvalidICC
 		}
 		dataStart := clutOff + 20
-		if dataStart+clutSamples*int(prec) > len(b) {
+		if clutSamples*int(prec) > len(b)-dataStart {
 			return nil, errInvalidICC
 		}
 		if prec == 1 {
@@ -997,6 +1024,9 @@ func iccCurveByteLen(b []byte) (int, error) {
 	switch string(b[0:4]) {
 	case "curv":
 		count := binary.BigEndian.Uint32(b[8:12])
+		if count > 65536 {
+			return 0, errInvalidICC
+		}
 		return 12 + int(count)*2, nil
 	case "para":
 		fn := int(binary.BigEndian.Uint16(b[8:10]))
@@ -1075,7 +1105,8 @@ func (l *iccLUT) eval(in []float64) [3]float64 {
 	return out
 }
 
-// interpCLUT performs N-dimensional (1D..4D) multilinear interpolation over l.clut8/l.clut16.
+// interpCLUT performs N-dimensional (1D..4D) multilinear interpolation over
+// l.clut8, l.clut16 or l.clut, whichever holds the table.
 func (l *iccLUT) interpCLUT(coords []float64) [3]float64 {
 	var lo, hi [4]int
 	var frac [4]float64
@@ -1105,38 +1136,21 @@ func (l *iccLUT) interpCLUT(coords []float64) [3]float64 {
 		}
 	}
 
+	switch {
+	case len(l.clut8) > 0:
+		return interpCLUTSamples(l, l.clut8, &lo, &hi, &frac, 1.0/255.0)
+	case len(l.clut16) > 0:
+		return interpCLUTSamples(l, l.clut16, &lo, &hi, &frac, 1.0/65535.0)
+	}
+	return interpCLUTSamples(l, l.clut, &lo, &hi, &frac, 1)
+}
+
+// interpCLUTSamples weights the 2^inCh corners of the grid cell found by
+// interpCLUT, reading samples of whichever width the table holds and
+// scaling the sum to [0, 1]. Corners outside the table are skipped.
+func interpCLUTSamples[T uint8 | uint16 | float64](l *iccLUT, samples []T, lo, hi *[4]int, frac *[4]float64, scale float64) [3]float64 {
 	var out [3]float64
 	corners := 1 << uint(l.inCh)
-	if len(l.clut8) > 0 {
-		for mask := 0; mask < corners; mask++ {
-			w := 1.0
-			idx := 0
-			for d := 0; d < l.inCh; d++ {
-				if mask&(1<<uint(d)) != 0 {
-					w *= frac[d]
-					idx += hi[d] * l.clutStride[d]
-				} else {
-					w *= 1.0 - frac[d]
-					idx += lo[d] * l.clutStride[d]
-				}
-			}
-			if w == 0 || math.IsNaN(w) {
-				continue
-			}
-			base := idx * l.outCh
-			if base < 0 || base+2 >= len(l.clut8) {
-				continue
-			}
-			out[0] += w * float64(l.clut8[base+0])
-			out[1] += w * float64(l.clut8[base+1])
-			out[2] += w * float64(l.clut8[base+2])
-		}
-		const inv255 = 1.0 / 255.0
-		out[0] *= inv255
-		out[1] *= inv255
-		out[2] *= inv255
-		return out
-	}
 	for mask := 0; mask < corners; mask++ {
 		w := 1.0
 		idx := 0
@@ -1153,16 +1167,15 @@ func (l *iccLUT) interpCLUT(coords []float64) [3]float64 {
 			continue
 		}
 		base := idx * l.outCh
-		if base < 0 || base+2 >= len(l.clut16) {
+		if base < 0 || base+2 >= len(samples) {
 			continue
 		}
-		out[0] += w * float64(l.clut16[base+0])
-		out[1] += w * float64(l.clut16[base+1])
-		out[2] += w * float64(l.clut16[base+2])
+		out[0] += w * float64(samples[base+0])
+		out[1] += w * float64(samples[base+1])
+		out[2] += w * float64(samples[base+2])
 	}
-	const inv65535 = 1.0 / 65535.0
-	out[0] *= inv65535
-	out[1] *= inv65535
-	out[2] *= inv65535
+	out[0] *= scale
+	out[1] *= scale
+	out[2] *= scale
 	return out
 }

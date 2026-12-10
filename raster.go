@@ -123,6 +123,9 @@ func cubicIsFlat(p0, p1, p2, p3 point, tol float64) bool {
 	d1 := math.Abs((p1.x-p3.x)*dy - (p1.y-p3.y)*dx)
 	d2 := math.Abs((p2.x-p3.x)*dy - (p2.y-p3.y)*dx)
 	dd := d1 + d2
+	if math.IsNaN(dd) || math.IsInf(dd, 0) || math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) {
+		return true
+	}
 	return dd*dd <= tol*(dx*dx+dy*dy)
 }
 
@@ -131,6 +134,9 @@ func (p *rasterPath) bounds() (minX, minY, maxX, maxY float64, ok bool) {
 	first := true
 	for _, s := range p.subs {
 		for _, pt := range s.pts {
+			if math.IsNaN(pt.x) || math.IsInf(pt.x, 0) || math.IsNaN(pt.y) || math.IsInf(pt.y, 0) {
+				continue
+			}
 			if first {
 				minX, minY, maxX, maxY, first = pt.x, pt.y, pt.x, pt.y, false
 				continue
@@ -154,6 +160,10 @@ type edge struct {
 func buildEdges(p *rasterPath) []edge {
 	var out []edge
 	add := func(a, b point) {
+		if math.IsNaN(a.x) || math.IsInf(a.x, 0) || math.IsNaN(a.y) || math.IsInf(a.y, 0) ||
+			math.IsNaN(b.x) || math.IsInf(b.x, 0) || math.IsNaN(b.y) || math.IsInf(b.y, 0) {
+			return
+		}
 		if a.y == b.y {
 			return // horizontal edges never cross a scanline
 		}
@@ -162,6 +172,9 @@ func buildEdges(p *rasterPath) []edge {
 			e = edge{x0: b.x, y0: b.y, x1: a.x, y1: a.y, dir: -1}
 		}
 		e.dxdy = (e.x1 - e.x0) / (e.y1 - e.y0)
+		if math.IsNaN(e.dxdy) || math.IsInf(e.dxdy, 0) {
+			return
+		}
 		out = append(out, e)
 	}
 	for _, s := range p.subs {
@@ -234,9 +247,14 @@ func fillPathIn(p *rasterPath, w, h int, limit image.Rectangle, evenOdd bool, fn
 // Outside it a path covers nothing.
 func fillBox(p *rasterPath, w, h int) image.Rectangle {
 	minX, minY, maxX, maxY, ok := p.bounds()
-	if !ok {
+	if !ok || w <= 0 || h <= 0 {
 		return image.Rectangle{}
 	}
+	if maxY < 0 || minY >= float64(h) || maxX < 0 || minX >= float64(w) {
+		return image.Rectangle{}
+	}
+	// Clamp in floating point before converting: a coordinate far off the
+	// page (1e300), or NaN, has no int value, and converting it is undefined.
 	y0 := clampFloor(minY, 0, h)
 	y1 := clampCeilPlusOne(maxY, 0, h)
 	x0 := clampFloor(minX, 0, w)
@@ -446,9 +464,11 @@ func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
 	return addSpanIn(cov, 0, w, xa, xb, weight)
 }
 
-// addSpanIn is addSpan over the columns [lo, hi) only.
+// addSpanIn is addSpan over the columns [lo, hi) only. A span with a NaN
+// or infinite end covers nothing.
 func addSpanIn(cov []float64, lo, hi int, xa, xb, weight float64) bool {
-	if math.IsNaN(xa) || math.IsNaN(xb) || xb <= xa {
+	if hi <= lo || lo < 0 || hi > len(cov) ||
+		math.IsNaN(xa) || math.IsInf(xa, 0) || math.IsNaN(xb) || math.IsInf(xb, 0) || xb <= xa {
 		return false
 	}
 	if xa < float64(lo) {
@@ -461,6 +481,9 @@ func addSpanIn(cov []float64, lo, hi int, xa, xb, weight float64) bool {
 		return false
 	}
 	ia, ib := int(xa), int(xb)
+	if ia < lo || ia >= hi || ib < ia {
+		return false
+	}
 	if ia == ib {
 		cov[ia] += (xb - xa) * weight
 		return true

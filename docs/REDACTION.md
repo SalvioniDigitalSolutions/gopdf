@@ -288,11 +288,12 @@ A scanned letterhead is pixels. Nothing in the content stream says the
 name, so every rule above walks straight past it. Plug in an engine and
 `Text`, `Pattern` and `Substitute` also reach words inside images.
 
-The library ships no engine — recognising text well is a large problem
-with mature solutions, and a poor one here would be worse than none. The
-adapter for [tesseract](https://github.com/tesseract-ocr/tesseract) is in
-this repo and shells out to the binary, so nothing is added to your Go
-dependencies.
+The library ships no OCR model — recognising text well is a large problem
+with mature solutions, and a poor one here would be worse than none. Local
+adapters for [tesseract](https://github.com/tesseract-ocr/tesseract)
+(`ocr/tesseract`), macOS Vision (`ocr/vision`), Windows OCR (`ocr/winocr`),
+arbitrary local CLI/loopback servers (`ocr/localcmd`), and multi-engine
+consensus (`ocr/consensus`) ship in this repo with zero Go dependencies.
 
 ```bash
 brew install tesseract        # or: apt install tesseract-ocr

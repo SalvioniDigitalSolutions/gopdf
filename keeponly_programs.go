@@ -183,9 +183,9 @@ func rebuildCMap(data []byte, toUnicode bool, registry, ordering String, supplem
 	str(ordering)
 	fmt.Fprintf(&b, " /Supplement %v >> def\n", supplement)
 	if toUnicode {
-		b.WriteString("/CMapName /Celatum-UCS def\n/CMapType 2 def\n")
+		b.WriteString("/CMapName /gopdf-UCS def\n/CMapType 2 def\n")
 	} else {
-		b.WriteString("/CMapName /Celatum-Encoding def\n/CMapType 1 def\n")
+		b.WriteString("/CMapName /gopdf-Encoding def\n/CMapType 1 def\n")
 	}
 	if wmode >= 0 {
 		fmt.Fprintf(&b, "/WMode %d def\n", wmode)

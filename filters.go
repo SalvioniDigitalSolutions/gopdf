@@ -135,6 +135,12 @@ func flateDecode(data []byte) ([]byte, error) {
 // lzwDecode implements the PDF LZW variant: MSB-first codes with an
 // optional "early change" of the code width (the default in PDF).
 func lzwDecode(data []byte, early int) ([]byte, error) {
+	return lzwDecodeLimit(data, early, maxDecodedStream, false)
+}
+
+// lzwDecodeLimit is lzwDecode with an explicit output limit: past limit it
+// returns errStreamTooLarge, or, when truncate is set, the first limit bytes.
+func lzwDecodeLimit(data []byte, early, limit int, truncate bool) ([]byte, error) {
 	const (
 		clearCode = 256
 		eodCode   = 257
@@ -181,7 +187,10 @@ func lzwDecode(data []byte, early int) ([]byte, error) {
 			return nil, errors.New("gopdf: corrupt LZW stream")
 		}
 		out = append(out, entry...)
-		if len(out) > maxDecodedStream {
+		if len(out) > limit {
+			if truncate {
+				return out[:limit], nil
+			}
 			return nil, errStreamTooLarge
 		}
 		if prev != nil && len(table) < 4096 {
@@ -270,11 +279,19 @@ func applyPredictor(data []byte, parm Dict, r *Reader) ([]byte, error) {
 		return data, nil
 	}
 	colors := 1
-	if v, ok := toInt(r.resolve(parm["Colors"])); ok && v > 0 {
+	if _, has := parm["Colors"]; has {
+		v, ok := toInt(r.resolve(parm["Colors"]))
+		if !ok || v < 1 || v > 64 {
+			return nil, errSyntax
+		}
 		colors = v
 	}
 	bpc := 8
-	if v, ok := toInt(r.resolve(parm["BitsPerComponent"])); ok {
+	if _, has := parm["BitsPerComponent"]; has {
+		v, ok := toInt(r.resolve(parm["BitsPerComponent"]))
+		if !ok {
+			return nil, errSyntax
+		}
 		switch v {
 		case 1, 2, 4, 8, 16:
 			bpc = v
@@ -283,24 +300,23 @@ func applyPredictor(data []byte, parm Dict, r *Reader) ([]byte, error) {
 		}
 	}
 	columns := 1
-	if v, ok := toInt(r.resolve(parm["Columns"])); ok && v > 0 {
+	if _, has := parm["Columns"]; has {
+		v, ok := toInt(r.resolve(parm["Columns"]))
+		if !ok || v < 1 {
+			return nil, errSyntax
+		}
 		columns = v
 	}
+	// Colors is at most 64 and BitsPerComponent 16, so a pixel's bits fit;
+	// the row is checked by division so that no product can overflow.
 	const maxRowBits = int64(maxDecodedStream) * 8
-	if int64(colors) > maxRowBits/int64(bpc) {
-		return nil, errSyntax
-	}
 	pixelBits := int64(colors) * int64(bpc)
 	bpp := int((pixelBits + 7) / 8)
-	if bpp <= 0 || bpp > maxDecodedStream {
-		return nil, errSyntax
-	}
 	if int64(columns) > maxRowBits/pixelBits {
 		return nil, errSyntax
 	}
-	rowBits := pixelBits * int64(columns)
-	rowLen := int((rowBits + 7) / 8)
-	if rowLen <= 0 || rowLen > maxDecodedStream {
+	rowLen := int((pixelBits*int64(columns) + 7) / 8)
+	if bpp < 1 || rowLen < bpp || rowLen > maxDecodedStream {
 		return nil, errSyntax
 	}
 

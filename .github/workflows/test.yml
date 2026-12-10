@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -26,31 +31,34 @@ jobs:
             go: stable
           - os: macos-latest
             go: stable
+          - os: windows-latest
+            go: stable
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.os }} / go ${{ matrix.go }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: ${{ matrix.go }}
           check-latest: true
 
-      # Several tests measure this package against an independent
-      # implementation (Poppler, qpdf, OpenJPEG), and several others need a
-      # real font file to embed. Each is skipped when absent rather than
-      # failing, so installing them is the difference between the suite
-      # running and quietly stepping over its most interesting parts.
+      # Several tests measure this package against independent
+      # implementations (Poppler, qpdf, OpenJPEG, Tesseract), and several
+      # others need a real font file to embed. Each is skipped when absent
+      # rather than failing, so installing them is the difference between the
+      # suite running and quietly stepping over its most interesting parts.
       - name: Install Poppler, qpdf, OpenJPEG, Tesseract and fonts
         if: matrix.os == 'ubuntu-24.04'
         # A package mirror that stops answering hangs the job until the
         # whole workflow times out, which has happened. Bound it, and try
         # again rather than losing the run to one bad mirror.
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: |
           for attempt in 1 2 3; do
             if sudo apt-get update && sudo apt-get install -y \
-                --no-install-recommends 'poppler-utils=24.02.*' qpdf libopenjp2-tools fonts-dejavu-core fonts-urw-base35 tesseract-ocr tesseract-ocr-eng; then
+                --no-install-recommends 'poppler-utils=24.02.*' qpdf libopenjp2-tools fonts-dejavu-core fonts-urw-base35 \
+                tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd; then
               pdftoppm -v
               qpdf --version
               tesseract --version
@@ -64,15 +72,25 @@ jobs:
 
       - name: Install Poppler, qpdf, OpenJPEG and Tesseract
         if: matrix.os == 'macos-latest'
-        timeout-minutes: 10
+        timeout-minutes: 12
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          brew install poppler qpdf openjpeg tesseract
-          pdftoppm -v
-          qpdf --version
-          tesseract --version
-          command -v opj_decompress
+          for attempt in 1 2 3; do
+            if brew install poppler qpdf openjpeg tesseract; then
+              pdftoppm -v
+              qpdf --version
+              tesseract --version
+              command -v opj_decompress
+              exit 0
+            fi
+            echo "brew attempt $attempt failed; retrying"
+            sleep 10
+          done
+          exit 1
 
       - name: gofmt
+        if: runner.os != 'Windows'
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -82,7 +100,9 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: build
+      - name: build (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: '0'
         run: go build ./...
 
       - name: test
@@ -90,5 +110,6 @@ jobs:
         run: go test ./... -timeout 20m
 
       - name: test -race
+        if: runner.os != 'Windows'
         timeout-minutes: 35
         run: go test -race ./... -timeout 30m

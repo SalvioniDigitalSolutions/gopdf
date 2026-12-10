@@ -130,6 +130,28 @@ type Page struct {
 	// PDF q/Q semantics.
 	state gstate
 	stack []gstate
+
+	// nextMCID tracks marked-content IDs emitted on this page when tagging.
+	nextMCID int
+
+	// tagKids replaces the /K of the structure leaf that owns a marked-content
+	// ID with an ordered list of content: further marked-content IDs and
+	// inline /Link elements. The scan converter fills it when a paragraph's
+	// detected links get marked content of their own.
+	tagKids map[int][]structKid
+	// tagRects records the box (top-left origin: x0, y0, x1, y1) of the
+	// content behind a structure leaf's marked-content ID, so the writer can
+	// nest an annotation in the element whose text it covers.
+	tagRects map[int][4]float64
+}
+
+// structKid is one entry of a structure leaf's content (see Page.tagKids):
+// a marked-content reference on the leaf's page when link < 0, or a /Link
+// element for p.links[link] whose content is the marked-content sequence
+// mcid (none when mcid < 0) plus an object reference to the annotation.
+type structKid struct {
+	mcid int
+	link int
 }
 
 // gstate tracks the graphics-state parameters this API can set. Unset
@@ -158,6 +180,10 @@ type link struct {
 	target     *Page
 	targetY    float64
 	action     *Action
+	// contents is the annotation's /Contents, its alternate description
+	// (ISO 14289-1 §7.18.5); a tagged document falls back to the URL or
+	// the target page.
+	contents string
 }
 
 // SetRotate sets the page's display rotation in degrees clockwise; only

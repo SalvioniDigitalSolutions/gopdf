@@ -49,10 +49,17 @@ type calcStep struct {
 const (
 	calcStackMax        = 1024
 	calcMaxProgramBytes = 64 << 10 // 64 KiB max calculator source text
-	calcMaxTokens       = 4096     // max tokens per Type 4 program
-	calcMaxSteps        = 4096     // max compiled steps per Type 4 program
-	calcMaxWorkPerEval  = 8192     // max interpreter work units per evalN call
-	calcMaxTotalWork    = 64 << 20 // cumulative budget for work beyond calcFreeWorkPerEval
+	// calcMaxTokens bounds a program's length. A program is run for every
+	// colour asked of it — every pixel of an image in a space it tints,
+	// hundreds of thousands of points of a function shading — so its
+	// length multiplies everything; and its text, being repetitive,
+	// compresses to nothing, so a stream of a few bytes could hold a
+	// program of millions of operators. The ones producers write run to
+	// dozens.
+	calcMaxTokens      = 4096     // max tokens per Type 4 program
+	calcMaxSteps       = 4096     // max compiled steps per Type 4 program
+	calcMaxWorkPerEval = 8192     // max interpreter work units per evalN call
+	calcMaxTotalWork   = 64 << 20 // cumulative budget for work beyond calcFreeWorkPerEval
 	// calcFreeWorkPerEval is how much work an evaluation may do without
 	// spending the cumulative budget. A function is evaluated once per
 	// pixel or sample, so an ordinary program run over a large image adds
@@ -478,7 +485,11 @@ func (m *calcMachine) apply(op string) bool {
 			if b == 0 {
 				return false
 			}
-			return m.push(float64(a/b), calcInt)
+			q := a / b
+			if q < math.MinInt32 || q > math.MaxInt32 {
+				return false
+			}
+			return m.push(float64(q), calcInt)
 		case "mod":
 			if b == 0 {
 				return false
@@ -505,9 +516,19 @@ func (m *calcMachine) apply(op string) bool {
 		}
 		switch op {
 		case "abs":
-			return m.push(math.Abs(a.v), a.kind)
+			v := math.Abs(a.v)
+			kind := a.kind
+			if kind == calcInt && (v < math.MinInt32 || v > math.MaxInt32) {
+				kind = calcReal
+			}
+			return m.push(v, kind)
 		case "neg":
-			return m.push(-a.v, a.kind)
+			v := -a.v
+			kind := a.kind
+			if kind == calcInt && (v < math.MinInt32 || v > math.MaxInt32) {
+				kind = calcReal
+			}
+			return m.push(v, kind)
 		case "ceiling":
 			return m.push(math.Ceil(a.v), a.kind)
 		case "floor":
@@ -625,17 +646,18 @@ func (m *calcMachine) apply(op string) bool {
 		return true
 	case "copy":
 		n, ok := m.integer()
-		if !ok || n < 0 || int(n) > len(m.stack) || len(m.stack)+int(n) > calcStackMax {
+		if !ok || n < 0 || n > int64(len(m.stack)) || int64(len(m.stack))+n > calcStackMax {
 			return false
 		}
-		if !m.charge(int(n)) {
+		ni := int(n)
+		if !m.charge(ni) {
 			return false
 		}
-		m.stack = append(m.stack, m.stack[len(m.stack)-int(n):]...)
+		m.stack = append(m.stack, m.stack[len(m.stack)-ni:]...)
 		return true
 	case "index":
 		n, ok := m.integer()
-		if !ok || n < 0 || int(n) >= len(m.stack) || len(m.stack) >= calcStackMax {
+		if !ok || n < 0 || n >= int64(len(m.stack)) || len(m.stack) >= calcStackMax {
 			return false
 		}
 		m.stack = append(m.stack, m.stack[len(m.stack)-1-int(n)])
@@ -643,7 +665,7 @@ func (m *calcMachine) apply(op string) bool {
 	case "roll":
 		j, ok1 := m.integer()
 		n, ok2 := m.integer()
-		if !ok1 || !ok2 || n < 0 || int(n) > len(m.stack) {
+		if !ok1 || !ok2 || n < 0 || n > int64(len(m.stack)) {
 			return false
 		}
 		if n == 0 {

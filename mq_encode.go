@@ -1,17 +1,28 @@
 package gopdf
 
-// MQ arithmetic encoder shared by JBIG2 (ITU-T T.88 Annex E) and JPEG 2000
-// (ISO/IEC 15444-1 Annex C).
+// The MQ arithmetic encoder of ITU-T T.88 Annex E, which is also the
+// coder of ISO/IEC 15444-1 Annex C, and the counterpart of the decoder in
+// image_jbig2.go. The JBIG2 and JPEG 2000 writers and the scan
+// converter's JBIG2 masks code with it, and the JBIG2 tests build their
+// streams with it.
+//
+// The encoder and the decoder are not mirror images: the encoder
+// propagates a carry through bytes it has already emitted and stuffs a
+// bit after 0xFF, the decoder reads that stuffing back and runs off the
+// end of its own data on 0xFF. The round trips in image_jbig2_test.go
+// exercise exactly those parts.
+
+// mqEncoder is the arithmetic encoder. It shares mqContext and the
+// probability table mqStates with the decoder.
 type mqEncoder struct {
-	a, c  uint32
-	ct    int
-	bp    int
-	out   []byte
-	first bool
+	a, c uint32
+	ct   int
+	bp   int
+	out  []byte
 }
 
 func newMQEncoder() *mqEncoder {
-	return &mqEncoder{a: 0x8000, ct: 12, bp: -1, first: true}
+	return &mqEncoder{a: 0x8000, ct: 12, bp: -1}
 }
 
 func (e *mqEncoder) byteOut() {
@@ -61,6 +72,7 @@ func (e *mqEncoder) renorm() {
 	}
 }
 
+// encode codes one bit in context cx.
 func (e *mqEncoder) encode(cx *mqContext, bit int) {
 	st := &mqStates[cx.index]
 	qe := st.qe
@@ -92,7 +104,10 @@ func (e *mqEncoder) encode(cx *mqContext, bit int) {
 	e.renorm()
 }
 
-// flush empties the encoder with JBIG2 termination (0xFF 0xAC trailer, ITU-T T.88 Annex E.3.7).
+// flush empties the encoder, which needs the remaining bits pushed out
+// and the last byte settled, and ends the data with an 0xFF 0xAC pair,
+// a marker a decoder reads as the end of the coded data (JBIG2
+// termination, ITU-T T.88 Annex E.3.7).
 func (e *mqEncoder) flush() []byte {
 	// SETBITS.
 	temp := e.c + e.a

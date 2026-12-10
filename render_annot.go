@@ -217,7 +217,9 @@ func boxPath(bb []float64, m matrix) *rasterPath {
 }
 
 // drawSynthesizedAnnotation paints a clean fallback appearance for an
-// annotation dictionary that omits /AP /N (ISO 32000-1 §12.5.5).
+// annotation dictionary that omits /AP /N (ISO 32000-1 §12.5.5). Markup,
+// geometric, ink, redaction, stamp and free-text annotations are drawn by
+// drawFallbackAnnotation; notes, carets, watermarks and form widgets here.
 func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matrix) {
 	sub, _ := rn.r.resolve(a["Subtype"]).(Name)
 	if sub == "" {
@@ -228,16 +230,16 @@ func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matri
 			return
 		}
 	}
+	switch sub {
+	case "Highlight", "Underline", "StrikeOut", "Squiggly", "Square", "Circle", "Line",
+		"Polygon", "PolyLine", "Ink", "Redact", "Stamp", "FreeText":
+		rn.drawFallbackAnnotation(a, rect, base)
+		return
+	}
 	rgb := [3]float64{1, 0.92, 0.24} // sensible default yellow
 	switch sub {
-	case "Underline", "StrikeOut", "Squiggly", "Square", "Circle", "Line", "Polygon", "PolyLine", "Stamp", "Redact":
-		rgb = [3]float64{0.86, 0.2, 0.2}
-	case "Ink":
-		rgb = [3]float64{0.08, 0.24, 0.7}
 	case "Caret":
 		rgb = [3]float64{0, 0.47, 0.84}
-	case "FreeText":
-		rgb = [3]float64{1, 0.98, 0.86}
 	case "Watermark":
 		rgb = [3]float64{0.6, 0.6, 0.6}
 	}
@@ -277,257 +279,15 @@ func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matri
 		rn.paint(out, false, col, al, nil, blendNormal)
 	}
 
-	// Helper extracting quad rectangles from /QuadPoints, falling back to /Rect.
-	quads := func() [][4]float64 {
-		qp := floatArray(rn.r, a["QuadPoints"])
-		if len(qp) >= 8 {
-			var out [][4]float64
-			for i := 0; i+7 < len(qp); i += 8 {
-				minX, maxX := qp[i], qp[i]
-				minY, maxY := qp[i+1], qp[i+1]
-				for k := 2; k < 8; k += 2 {
-					if qp[i+k] < minX {
-						minX = qp[i+k]
-					}
-					if qp[i+k] > maxX {
-						maxX = qp[i+k]
-					}
-					if qp[i+k+1] < minY {
-						minY = qp[i+k+1]
-					}
-					if qp[i+k+1] > maxY {
-						maxY = qp[i+k+1]
-					}
-				}
-				out = append(out, [4]float64{minX, minY, maxX, maxY})
-			}
-			return out
-		}
-		return [][4]float64{{rect[0], rect[1], rect[2], rect[3]}}
-	}
-
 	switch sub {
-	case "Highlight":
-		al := alpha
-		if _, hasCA := a["CA"]; !hasCA {
-			al = 0.4
-		}
-		for _, q := range quads() {
-			rn.paint(boxPath(q[:], base), false, rgb, al, nil, blendMultiply)
-		}
-	case "Underline":
-		for _, q := range quads() {
-			var p rasterPath
-			x0, y0 := base.apply(q[0], q[1]+0.5)
-			x1, y1 := base.apply(q[2], q[1]+0.5)
-			p.moveTo(point{x0, y0})
-			p.lineTo(point{x1, y1})
-			strokePath(&p, rgb, alpha)
-		}
-	case "StrikeOut":
-		for _, q := range quads() {
-			var p rasterPath
-			ym := (q[1] + q[3]) / 2
-			x0, y0 := base.apply(q[0], ym)
-			x1, y1 := base.apply(q[2], ym)
-			p.moveTo(point{x0, y0})
-			p.lineTo(point{x1, y1})
-			strokePath(&p, rgb, alpha)
-		}
-	case "Squiggly":
-		const (
-			maxQuadSquigglySteps  = 4096
-			maxAnnotSquigglySteps = 8192
-		)
-		totalSteps := 0
-		for _, q := range quads() {
-			if totalSteps >= maxAnnotSquigglySteps {
-				break
-			}
-			if !isFinite(q[0]) || !isFinite(q[1]) || !isFinite(q[2]) || !isFinite(q[3]) || q[0] > q[2] {
-				continue
-			}
-			step := 3.0
-			amp := 1.5
-			padX := strokeW + math.Abs(base[2])*amp + 4
-			padY := strokeW + math.Abs(base[3])*amp + 4
-			lo, hi, vis := clipIntervalLinear(q[0], q[2], base[0], base[2]*q[1]+base[4], -padX, float64(rn.w)+padX)
-			if vis {
-				lo, hi, vis = clipIntervalLinear(lo, hi, base[1], base[3]*q[1]+base[5], -padY, float64(rn.h)+padY)
-			}
-			if !vis {
-				continue
-			}
-			// Preserve zig-zag phase relative to q[0] when clipping the start.
-			uxStart := lo
-			up := false
-			if k := math.Floor((lo - q[0]) / step); isFinite(k) && k > 0 && k < 1e15 {
-				uxStart = q[0] + k*step
-				if uxStart < q[0] {
-					uxStart = q[0]
-				}
-				up = int64(k)&1 != 0
-			}
-			rem := maxAnnotSquigglySteps - totalSteps
-			if rem > maxQuadSquigglySteps {
-				rem = maxQuadSquigglySteps
-			}
-			if span := hi - uxStart; isFinite(span) && span > 0 && span/step > float64(rem) {
-				step = span / float64(rem)
-			}
-			var p rasterPath
-			first := true
-			steps := 0
-			for ux := uxStart; ux <= hi && steps < rem; {
-				uy := q[1]
-				if up {
-					uy += amp
-				}
-				up = !up
-				dx, dy := base.apply(ux, uy)
-				if !isFinite(dx) || !isFinite(dy) {
-					break
-				}
-				if first {
-					p.moveTo(point{dx, dy})
-					first = false
-				} else {
-					p.lineTo(point{dx, dy})
-				}
-				steps++
-				totalSteps++
-				next := ux + step
-				if next <= ux || !isFinite(next) {
-					break
-				}
-				ux = next
-			}
-			strokePath(&p, rgb, alpha)
-		}
-	case "Square", "FreeText", "Stamp", "Redact", "Watermark":
+	case "Watermark":
 		outline := rn.annotBorderPath(a, boxPath(rect, base), rect, base, false)
+		fillRGB, fillAl := rgb, alpha*0.35
 		if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
-			fillAl := alpha
-			if sub == "Redact" {
-				fillAl = alpha * 0.25
-			}
-			rn.paint(outline, false, componentsToRGB(ic, rgb), fillAl, nil, blendNormal)
-		} else if sub == "FreeText" || sub == "Watermark" {
-			fillAl := alpha
-			if sub == "Watermark" {
-				fillAl = alpha * 0.35
-			}
-			rn.paint(outline, false, rgb, fillAl, nil, blendNormal)
+			fillRGB, fillAl = componentsToRGB(ic, rgb), alpha
 		}
+		rn.paint(outline, false, fillRGB, fillAl, nil, blendNormal)
 		strokePath(outline, rgb, alpha)
-		// ISO 32000-1 §12.5.6.6: FreeText callout line /CL and optional /LE tip.
-		if sub == "FreeText" {
-			if cl := floatArray(rn.r, a["CL"]); len(cl) >= 4 {
-				var cp rasterPath
-				for i := 0; i+1 < len(cl); i += 2 {
-					dx, dy := base.apply(cl[i], cl[i+1])
-					if i == 0 {
-						cp.moveTo(point{dx, dy})
-					} else {
-						cp.lineTo(point{dx, dy})
-					}
-				}
-				strokePath(&cp, rgb, alpha)
-				if le, ok := rn.r.resolve(a["LE"]).(Name); ok && le != "" && le != "None" {
-					x0, y0 := base.apply(cl[0], cl[1])
-					x1, y1 := base.apply(cl[2], cl[3])
-					rn.drawLineEnding(le, x0, y0, x1, y1, strokeW, rgb, nil, alpha)
-				}
-			}
-		}
-	case "Circle":
-		cx, cy := (rect[0]+rect[2])/2, (rect[1]+rect[3])/2
-		rx, ry := (rect[2]-rect[0])/2, (rect[3]-rect[1])/2
-		const k = 0.5522847498
-		var p rasterPath
-		pt := func(ux, uy float64) point {
-			x, y := base.apply(ux, uy)
-			return point{x, y}
-		}
-		p.moveTo(pt(cx+rx, cy))
-		p.curveTo(pt(cx+rx, cy+ry*k), pt(cx+rx*k, cy+ry), pt(cx, cy+ry))
-		p.curveTo(pt(cx-rx*k, cy+ry), pt(cx-rx, cy+ry*k), pt(cx-rx, cy))
-		p.curveTo(pt(cx-rx, cy-ry*k), pt(cx-rx*k, cy-ry), pt(cx, cy-ry))
-		p.curveTo(pt(cx+rx*k, cy-ry), pt(cx+rx, cy-ry*k), pt(cx+rx, cy))
-		p.close()
-		outline := rn.annotBorderPath(a, &p, rect, base, true)
-		if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
-			rn.paint(outline, false, componentsToRGB(ic, rgb), alpha, nil, blendNormal)
-		}
-		strokePath(outline, rgb, alpha)
-	case "Line":
-		if l := floatArray(rn.r, a["L"]); len(l) >= 4 {
-			var p rasterPath
-			x0, y0 := base.apply(l[0], l[1])
-			x1, y1 := base.apply(l[2], l[3])
-			p.moveTo(point{x0, y0})
-			p.lineTo(point{x1, y1})
-			strokePath(&p, rgb, alpha)
-			rn.drawAnnotLineEndings(a, x0, y0, x1, y1, strokeW, rgb, alpha)
-		}
-	case "Polygon", "PolyLine":
-		if v := floatArray(rn.r, a["Vertices"]); len(v) >= 4 {
-			var p rasterPath
-			for i := 0; i+1 < len(v); i += 2 {
-				dx, dy := base.apply(v[i], v[i+1])
-				if i == 0 {
-					p.moveTo(point{dx, dy})
-				} else {
-					p.lineTo(point{dx, dy})
-				}
-			}
-			if sub == "Polygon" {
-				p.close()
-				outline := rn.annotBorderPath(a, &p, rect, base, false)
-				if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
-					rn.paint(outline, false, componentsToRGB(ic, rgb), alpha, nil, blendNormal)
-				}
-				strokePath(outline, rgb, alpha)
-			} else {
-				strokePath(&p, rgb, alpha)
-				n := len(v) / 2
-				x0, y0 := base.apply(v[0], v[1])
-				x1, y1 := base.apply(v[2], v[3])
-				xe, ye := base.apply(v[2*(n-1)], v[2*(n-1)+1])
-				xp, yp := base.apply(v[2*(n-2)], v[2*(n-2)+1])
-				le := rn.annotLineEndingPair(a)
-				var icCol *[3]float64
-				if ic := floatArray(rn.r, a["IC"]); len(ic) > 0 {
-					c := componentsToRGB(ic, rgb)
-					icCol = &c
-				}
-				if le[0] != "" && le[0] != "None" {
-					rn.drawLineEnding(le[0], x0, y0, x1, y1, strokeW, rgb, icCol, alpha)
-				}
-				if le[1] != "" && le[1] != "None" {
-					rn.drawLineEnding(le[1], xe, ye, xp, yp, strokeW, rgb, icCol, alpha)
-				}
-			}
-		}
-	case "Ink":
-		if il, ok := rn.r.resolve(a["InkList"]).(Array); ok {
-			for _, st := range il {
-				coords := floatArray(rn.r, st)
-				if len(coords) < 4 {
-					continue
-				}
-				var p rasterPath
-				for i := 0; i+1 < len(coords); i += 2 {
-					dx, dy := base.apply(coords[i], coords[i+1])
-					if i == 0 {
-						p.moveTo(point{dx, dy})
-					} else {
-						p.lineTo(point{dx, dy})
-					}
-				}
-				strokePath(&p, rgb, alpha)
-			}
-		}
 	case "Text":
 		// Classic sticky-note icon: filled rectangle with dark border + 3 lines.
 		rn.paint(boxPath(rect, base), false, rgb, alpha, nil, blendNormal)
@@ -555,7 +315,6 @@ func (rn *renderer) drawSynthesizedAnnotation(a Dict, rect []float64, base matri
 		rn.drawSynthesizedWidget(a, rect, base, strokePath, alpha)
 	}
 }
-
 func (rn *renderer) drawSynthesizedWidget(a Dict, rect []float64, base matrix,
 	strokePath func(*rasterPath, [3]float64, float64), alpha float64) {
 	// Resolve inherited field entries (/FT, /Ff, /V) from /Parent if needed.
@@ -926,4 +685,620 @@ func (rn *renderer) drawLineEnding(style Name, tx, ty, fx, fy, strokeW float64, 
 		}
 		paintStroke(&p)
 	}
+}
+
+// --- synthesized fallback appearances (ISO 32000-1 §12.5.6) ---
+
+// drawFallbackAnnotation synthesizes a clean visual appearance for markup,
+// geometric, ink, redaction, stamp, and free-text annotations that lack an
+// /AP /N appearance stream.
+func (rn *renderer) drawFallbackAnnotation(a Dict, rect []float64, base matrix) {
+	sub, ok := rn.r.resolve(a["Subtype"]).(Name)
+	if !ok {
+		return
+	}
+	dev := func(x, y float64) point {
+		px, py := base.apply(x, y)
+		return point{px, py}
+	}
+
+	// devWidth is a border width in device space, for the pieces drawn
+	// there directly: line endings and callouts.
+	devWidth := func(bw float64) float64 {
+		w := bw * matrixScale(base)
+		if !isFinite(w) {
+			return 1
+		}
+		return math.Min(math.Max(w, 0.75), float64(rn.w+rn.h)*2+1024)
+	}
+
+	col, hasC, cTransp := annotColor(rn.r, a["C"])
+	ic, hasIC, icTransp := annotColor(rn.r, a["IC"])
+	hasFill := hasIC && !icTransp
+
+	switch sub {
+	case "Highlight":
+		if cTransp {
+			return
+		}
+		if !hasC {
+			col = [3]float64{1.0, 0.92, 0.24}
+		}
+		alpha := annotOpacity(rn.r, a, 0.4)
+		if alpha <= 0 {
+			return
+		}
+		for _, q := range annotQuads(rn.r, a, rect) {
+			var p rasterPath
+			p.moveTo(dev(q.tl[0], q.tl[1]))
+			p.lineTo(dev(q.tr[0], q.tr[1]))
+			p.lineTo(dev(q.br[0], q.br[1]))
+			p.lineTo(dev(q.bl[0], q.bl[1]))
+			p.close()
+			rn.paint(&p, false, col, alpha, nil, blendMultiply)
+		}
+
+	case "Underline", "StrikeOut", "Squiggly":
+		if cTransp {
+			return
+		}
+		if !hasC {
+			if sub == "Underline" {
+				col = [3]float64{0.0, 0.4, 0.8}
+			} else {
+				col = [3]float64{0.86, 0.2, 0.2}
+			}
+		}
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		// A long run of quads is bounded as a whole, not only quad by quad.
+		const maxAnnotSquigglySteps = 8192
+		squiggleSteps := 0
+		for _, q := range annotQuads(rn.r, a, rect) {
+			qh := math.Hypot(q.tl[0]-q.bl[0], q.tl[1]-q.bl[1])
+			if qh <= 0 {
+				qh = rect[3] - rect[1]
+			}
+			gs := newRenderState()
+			gs.ctm = base
+			gs.stroke = col
+			gs.strokeAlpha = alpha
+			switch sub {
+			case "Underline":
+				gs.line.width = math.Max(0.8, qh*0.07)
+				p0 := lerp2(q.bl, q.tl, 0.08)
+				p1 := lerp2(q.br, q.tr, 0.08)
+				var p rasterPath
+				p.moveTo(dev(p0[0], p0[1]))
+				p.lineTo(dev(p1[0], p1[1]))
+				rn.stroke(&p, &gs, nil)
+			case "StrikeOut":
+				gs.line.width = math.Max(0.8, qh*0.07)
+				p0 := lerp2(q.bl, q.tl, 0.48)
+				p1 := lerp2(q.br, q.tr, 0.48)
+				var p rasterPath
+				p.moveTo(dev(p0[0], p0[1]))
+				p.lineTo(dev(p1[0], p1[1]))
+				rn.stroke(&p, &gs, nil)
+			case "Squiggly":
+				if math.IsNaN(qh) || math.IsInf(qh, 0) {
+					continue
+				}
+				gs.line.width = math.Max(0.7, qh*0.06)
+				gs.line.join = 1
+				p0 := lerp2(q.bl, q.tl, 0.06)
+				p1 := lerp2(q.br, q.tr, 0.06)
+				dx, dy := p1[0]-p0[0], p1[1]-p0[1]
+				segLen := math.Hypot(dx, dy)
+				if math.IsNaN(segLen) || math.IsInf(segLen, 0) || segLen < 1e-3 {
+					continue
+				}
+				ux, uy := (q.tl[0]-q.bl[0])/math.Max(qh, 1e-6), (q.tl[1]-q.bl[1])/math.Max(qh, 1e-6)
+				if math.IsNaN(ux) || math.IsInf(ux, 0) || math.IsNaN(uy) || math.IsInf(uy, 0) {
+					continue
+				}
+				amp := math.Max(0.8, math.Min(2.4, qh*0.12))
+				step := math.Max(1.5, amp*1.4)
+				const maxSteps = 4096
+				rawSteps := math.Ceil(segLen / step)
+				var steps int
+				if math.IsNaN(rawSteps) || math.IsInf(rawSteps, 0) || rawSteps > maxSteps {
+					steps = maxSteps
+				} else {
+					steps = int(rawSteps)
+				}
+				if steps < 2 {
+					steps = 2
+				}
+				if squiggleSteps+steps > maxAnnotSquigglySteps {
+					return
+				}
+				squiggleSteps += steps
+				var p rasterPath
+				for i := 0; i <= steps; i++ {
+					t := float64(i) / float64(steps)
+					bx := p0[0] + dx*t
+					by := p0[1] + dy*t
+					if i%2 == 1 {
+						bx += ux * amp
+						by += uy * amp
+					}
+					pt := dev(bx, by)
+					if i == 0 {
+						p.moveTo(pt)
+					} else {
+						p.lineTo(pt)
+					}
+				}
+				rn.stroke(&p, &gs, nil)
+			}
+		}
+
+	case "Square", "Circle":
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		bw, dash, _ := annotBorderStyle(rn.r, a, 1.0)
+		drawStroke := !cTransp && bw > 0
+		if !hasC {
+			col = [3]float64{0, 0, 0}
+		}
+		inset := 0.0
+		if drawStroke {
+			inset = bw / 2
+		}
+		box := annotInsetRect(rn.r, a, rect, inset)
+		if box[2] <= box[0] || box[3] <= box[1] {
+			return
+		}
+		var path *rasterPath
+		if sub == "Circle" {
+			path = ellipsePath(box, base)
+		} else {
+			path = boxPath(box[:], base)
+		}
+		path = rn.annotBorderPath(a, path, box[:], base, sub == "Circle")
+		if hasFill {
+			rn.paint(path, false, ic, alpha, nil, blendNormal)
+		}
+		if drawStroke {
+			gs := newRenderState()
+			gs.ctm = base
+			gs.stroke = col
+			gs.strokeAlpha = alpha
+			gs.line.width = bw
+			gs.line.dash = dash
+			rn.stroke(path, &gs, nil)
+		}
+
+	case "Line":
+		pts := floatArray(rn.r, a["L"])
+		if len(pts) < 4 {
+			return
+		}
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		bw, dash, _ := annotBorderStyle(rn.r, a, 1.0)
+		if cTransp || bw <= 0 {
+			return
+		}
+		if !hasC {
+			col = [3]float64{0, 0, 0}
+		}
+		gs := newRenderState()
+		gs.ctm = base
+		gs.stroke = col
+		gs.strokeAlpha = alpha
+		gs.line.width = bw
+		gs.line.dash = dash
+		p0, p1 := dev(pts[0], pts[1]), dev(pts[2], pts[3])
+		var p rasterPath
+		p.moveTo(p0)
+		p.lineTo(p1)
+		rn.stroke(&p, &gs, nil)
+		rn.drawAnnotLineEndings(a, p0.x, p0.y, p1.x, p1.y, devWidth(bw), col, alpha)
+
+	case "Polygon", "PolyLine":
+		verts := floatArray(rn.r, a["Vertices"])
+		if len(verts) < 4 {
+			return
+		}
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		bw, dash, _ := annotBorderStyle(rn.r, a, 1.0)
+		if !hasC {
+			col = [3]float64{0, 0, 0}
+		}
+		var p rasterPath
+		for i := 0; i+1 < len(verts); i += 2 {
+			pt := dev(verts[i], verts[i+1])
+			if i == 0 {
+				p.moveTo(pt)
+			} else {
+				p.lineTo(pt)
+			}
+		}
+		outline := &p
+		if sub == "Polygon" {
+			p.close()
+			outline = rn.annotBorderPath(a, &p, rect, base, false)
+			if hasFill {
+				rn.paint(outline, false, ic, alpha, nil, blendNormal)
+			}
+		}
+		if !cTransp && bw > 0 {
+			gs := newRenderState()
+			gs.ctm = base
+			gs.stroke = col
+			gs.strokeAlpha = alpha
+			gs.line.width = bw
+			gs.line.dash = dash
+			gs.line.join = 1
+			rn.stroke(outline, &gs, nil)
+			if sub == "PolyLine" {
+				// ISO 32000-1 §12.5.6.9: /LE applies to the first and last
+				// segments of a polyline.
+				n := len(verts) / 2
+				first, second := dev(verts[0], verts[1]), dev(verts[2], verts[3])
+				last, prev := dev(verts[2*(n-1)], verts[2*(n-1)+1]), dev(verts[2*(n-2)], verts[2*(n-2)+1])
+				le := rn.annotLineEndingPair(a)
+				var icCol *[3]float64
+				if hasFill {
+					icCol = &ic
+				}
+				if le[0] != "" && le[0] != "None" {
+					rn.drawLineEnding(le[0], first.x, first.y, second.x, second.y, devWidth(bw), col, icCol, alpha)
+				}
+				if le[1] != "" && le[1] != "None" {
+					rn.drawLineEnding(le[1], last.x, last.y, prev.x, prev.y, devWidth(bw), col, icCol, alpha)
+				}
+			}
+		}
+
+	case "Ink":
+		inkList, ok := rn.r.resolve(a["InkList"]).(Array)
+		if !ok || len(inkList) == 0 {
+			return
+		}
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		bw, dash, _ := annotBorderStyle(rn.r, a, 1.0)
+		if cTransp || bw <= 0 {
+			return
+		}
+		if !hasC {
+			col = [3]float64{0, 0, 0}
+		}
+		var p rasterPath
+		for _, entry := range inkList {
+			coords := floatArray(rn.r, entry)
+			if len(coords) < 2 {
+				continue
+			}
+			for i := 0; i+1 < len(coords); i += 2 {
+				pt := dev(coords[i], coords[i+1])
+				if i == 0 {
+					p.moveTo(pt)
+				} else {
+					p.lineTo(pt)
+				}
+			}
+		}
+		if len(p.subs) == 0 {
+			return
+		}
+		gs := newRenderState()
+		gs.ctm = base
+		gs.stroke = col
+		gs.strokeAlpha = alpha
+		gs.line.width = bw
+		gs.line.dash = dash
+		gs.line.cap = 1
+		gs.line.join = 1
+		rn.stroke(&p, &gs, nil)
+
+	case "Redact":
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		bw, dash, _ := annotBorderStyle(rn.r, a, 1.0)
+		// ISO 32000-1 §12.5.6.23: Redact uses /IC for fill and /C for border.
+		// If neither is declared, draw the conventional red outline.
+		drawStroke := hasC && !cTransp && bw > 0
+		if !hasFill && !hasC && !icTransp && !cTransp && bw > 0 {
+			col = [3]float64{0.85, 0.1, 0.1}
+			drawStroke = true
+		}
+		quadBased := len(floatArray(rn.r, a["QuadPoints"])) >= 8
+		for _, q := range annotQuads(rn.r, a, rect) {
+			var p rasterPath
+			p.moveTo(dev(q.tl[0], q.tl[1]))
+			p.lineTo(dev(q.tr[0], q.tr[1]))
+			p.lineTo(dev(q.br[0], q.br[1]))
+			p.lineTo(dev(q.bl[0], q.bl[1]))
+			p.close()
+			outline := &p
+			if !quadBased {
+				// A redaction drawn over its /Rect takes the rectangle's
+				// border effect (§12.5.4).
+				outline = rn.annotBorderPath(a, &p, rect, base, false)
+			}
+			if hasFill {
+				rn.paint(outline, false, ic, alpha, nil, blendNormal)
+			}
+			if drawStroke {
+				gs := newRenderState()
+				gs.ctm = base
+				gs.stroke = col
+				gs.strokeAlpha = alpha
+				gs.line.width = bw
+				gs.line.dash = dash
+				rn.stroke(outline, &gs, nil)
+			}
+		}
+
+	case "Stamp", "FreeText":
+		alpha := annotOpacity(rn.r, a, 1.0)
+		if alpha <= 0 {
+			return
+		}
+		w, h := rect[2]-rect[0], rect[3]-rect[1]
+		if w <= 0 || h <= 0 {
+			return
+		}
+		defWidth := 1.0
+		if sub == "Stamp" {
+			defWidth = math.Max(1.5, math.Min(3.0, math.Min(w, h)*0.06))
+		}
+		bw, dash, _ := annotBorderStyle(rn.r, a, defWidth)
+
+		var tintCol, borderCol [3]float64
+		tintAlpha := 0.0
+		drawBorder := bw > 0
+		if hasC && !cTransp {
+			tintCol = col
+			borderCol = col
+			if sub == "Stamp" {
+				tintAlpha = alpha * 0.16
+			} else {
+				tintAlpha = alpha * 0.22
+				// Ensure a very bright FreeText /C background still has a visible border.
+				if lum(borderCol) > 0.85 {
+					borderCol = [3]float64{borderCol[0] * 0.45, borderCol[1] * 0.45, borderCol[2] * 0.45}
+				}
+			}
+		} else if cTransp {
+			if sub == "Stamp" {
+				return
+			}
+			borderCol = [3]float64{0.25, 0.25, 0.25}
+		} else {
+			if sub == "Stamp" {
+				tintCol = [3]float64{0.78, 0.14, 0.14}
+				borderCol = tintCol
+				tintAlpha = alpha * 0.16
+			} else {
+				tintCol = [3]float64{0.96, 0.96, 0.88}
+				borderCol = [3]float64{0.3, 0.3, 0.3}
+				tintAlpha = alpha * 0.35
+			}
+		}
+
+		inset := 0.0
+		if drawBorder {
+			inset = bw / 2
+		}
+		box := annotInsetRect(rn.r, a, rect, inset)
+		if box[2] <= box[0] || box[3] <= box[1] {
+			return
+		}
+		path := rn.annotBorderPath(a, boxPath(box[:], base), box[:], base, false)
+		if tintAlpha > 0 {
+			rn.paint(path, false, tintCol, tintAlpha, nil, blendNormal)
+		}
+		if drawBorder {
+			gs := newRenderState()
+			gs.ctm = base
+			gs.stroke = borderCol
+			gs.strokeAlpha = alpha
+			gs.line.width = bw
+			gs.line.dash = dash
+			rn.stroke(path, &gs, nil)
+		}
+		// ISO 32000-1 §12.5.6.6: a free-text callout line /CL, with an
+		// optional /LE at the point it starts from.
+		if cl := floatArray(rn.r, a["CL"]); sub == "FreeText" && len(cl) >= 4 {
+			var cp rasterPath
+			for i := 0; i+1 < len(cl); i += 2 {
+				if i == 0 {
+					cp.moveTo(dev(cl[i], cl[i+1]))
+				} else {
+					cp.lineTo(dev(cl[i], cl[i+1]))
+				}
+			}
+			gs := newRenderState()
+			gs.ctm = base
+			gs.stroke = borderCol
+			gs.strokeAlpha = alpha
+			gs.line.width = math.Max(bw, 1)
+			gs.line.cap, gs.line.join = 1, 1
+			rn.stroke(&cp, &gs, nil)
+			if le, ok := rn.r.resolve(a["LE"]).(Name); ok && le != "" && le != "None" {
+				p0, p1 := dev(cl[0], cl[1]), dev(cl[2], cl[3])
+				rn.drawLineEnding(le, p0.x, p0.y, p1.x, p1.y, devWidth(math.Max(bw, 1)), borderCol, nil, alpha)
+			}
+		}
+	}
+}
+
+// annotColor parses an annotation /C or /IC colour array (0, 1, 3, or 4
+// numbers in [0, 1]). An empty array means explicitly transparent.
+func annotColor(r *Reader, v any) (rgb [3]float64, present, transparent bool) {
+	if v == nil {
+		return [3]float64{}, false, false
+	}
+	arr, ok := r.resolve(v).(Array)
+	if !ok {
+		return [3]float64{}, false, false
+	}
+	if len(arr) == 0 {
+		return [3]float64{}, true, true
+	}
+	vals := make([]float64, 0, len(arr))
+	for _, e := range arr {
+		f, ok := toFloat(r.resolve(e))
+		if !ok {
+			return [3]float64{}, false, false
+		}
+		vals = append(vals, clamp01(f))
+	}
+	switch len(vals) {
+	case 1:
+		return grayRGB(vals[0]), true, false
+	case 3:
+		return [3]float64{vals[0], vals[1], vals[2]}, true, false
+	case 4:
+		return cmykRGB(vals[0], vals[1], vals[2], vals[3]), true, false
+	}
+	return [3]float64{}, false, false
+}
+
+func annotOpacity(r *Reader, a Dict, def float64) float64 {
+	if v, ok := toFloat(r.resolve(a["CA"])); ok {
+		return clamp01(v)
+	}
+	return def
+}
+
+// annotBorderStyle reads border width and optional dash array from /BS or /Border.
+func annotBorderStyle(r *Reader, a Dict, defWidth float64) (width float64, dash []float64, hasExplicit bool) {
+	width = defWidth
+	if bs, ok := r.resolve(a["BS"]).(Dict); ok {
+		hasExplicit = true
+		if w, ok := toFloat(r.resolve(bs["W"])); ok {
+			width = w
+		}
+		if s, ok := r.resolve(bs["S"]).(Name); ok && s == "D" {
+			dash = floatArray(r, bs["D"])
+			if len(dash) == 0 {
+				dash = []float64{3}
+			}
+		}
+		return width, dash, hasExplicit
+	}
+	if border, ok := r.resolve(a["Border"]).(Array); ok && len(border) >= 3 {
+		hasExplicit = true
+		if w, ok := toFloat(r.resolve(border[2])); ok {
+			width = w
+		}
+		if len(border) >= 4 {
+			dash = floatArray(r, border[3])
+		}
+	}
+	return width, dash, hasExplicit
+}
+
+// annotInsetRect applies optional /RD (Rect Differences) and half-stroke inset.
+func annotInsetRect(r *Reader, a Dict, rect []float64, halfStroke float64) [4]float64 {
+	out := [4]float64{rect[0], rect[1], rect[2], rect[3]}
+	if rd := floatArray(r, a["RD"]); len(rd) == 4 {
+		out[0] += rd[0]
+		out[1] += rd[1]
+		out[2] -= rd[2]
+		out[3] -= rd[3]
+	}
+	if halfStroke > 0 {
+		maxX := (out[2] - out[0]) * 0.45
+		maxY := (out[3] - out[1]) * 0.45
+		ix := math.Min(halfStroke, maxX)
+		iy := math.Min(halfStroke, maxY)
+		out[0] += ix
+		out[1] += iy
+		out[2] -= ix
+		out[3] -= iy
+	}
+	return out
+}
+
+type annotQuad struct {
+	tl, tr, bl, br [2]float64
+}
+
+// annotQuads extracts normalized quadrilaterals from /QuadPoints (handling both
+// Adobe Z-order [TL, TR, BL, BR] and ISO CCW order [BL, BR, TR, TL]), falling
+// back to the annotation's /Rect when /QuadPoints is absent or malformed.
+func annotQuads(r *Reader, a Dict, rect []float64) []annotQuad {
+	qp := floatArray(r, a["QuadPoints"])
+	if len(qp) >= 8 {
+		n := len(qp) / 8
+		out := make([]annotQuad, 0, n)
+		for i := 0; i < n; i++ {
+			o := i * 8
+			p0 := [2]float64{qp[o], qp[o+1]}
+			p1 := [2]float64{qp[o+2], qp[o+3]}
+			p2 := [2]float64{qp[o+4], qp[o+5]}
+			p3 := [2]float64{qp[o+6], qp[o+7]}
+			// Dot product of (p1-p0) and (p3-p2) distinguishes Z-order (>0) from CCW (<0).
+			dot := (p1[0]-p0[0])*(p3[0]-p2[0]) + (p1[1]-p0[1])*(p3[1]-p2[1])
+			var q annotQuad
+			if dot >= 0 {
+				// Z-order: (p0,p1) and (p2,p3) run in the same direction.
+				if (p0[1] + p1[1]) >= (p2[1] + p3[1]) {
+					q = annotQuad{tl: p0, tr: p1, bl: p2, br: p3}
+				} else {
+					q = annotQuad{tl: p2, tr: p3, bl: p0, br: p1}
+				}
+			} else {
+				// Cyclic CCW/CW perimeter order: p0->p1->p2->p3.
+				if (p0[1] + p1[1]) >= (p2[1] + p3[1]) {
+					q = annotQuad{tl: p0, tr: p1, br: p2, bl: p3}
+				} else {
+					q = annotQuad{bl: p0, br: p1, tr: p2, tl: p3}
+				}
+			}
+			out = append(out, q)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []annotQuad{{
+		tl: [2]float64{rect[0], rect[3]},
+		tr: [2]float64{rect[2], rect[3]},
+		bl: [2]float64{rect[0], rect[1]},
+		br: [2]float64{rect[2], rect[1]},
+	}}
+}
+
+func lerp2(a, b [2]float64, t float64) [2]float64 {
+	return [2]float64{a[0] + (b[0]-a[0])*t, a[1] + (b[1]-a[1])*t}
+}
+
+// ellipsePath builds an ellipse inscribed in r using four cubic Bézier arcs.
+func ellipsePath(r [4]float64, m matrix) *rasterPath {
+	const k = 0.5522847498
+	cx, cy := (r[0]+r[2])/2, (r[1]+r[3])/2
+	rx, ry := (r[2]-r[0])/2, (r[3]-r[1])/2
+	dev := func(x, y float64) point {
+		px, py := m.apply(x, y)
+		return point{px, py}
+	}
+	var p rasterPath
+	p.moveTo(dev(cx+rx, cy))
+	p.curveTo(dev(cx+rx, cy+ry*k), dev(cx+rx*k, cy+ry), dev(cx, cy+ry))
+	p.curveTo(dev(cx-rx*k, cy+ry), dev(cx-rx, cy+ry*k), dev(cx-rx, cy))
+	p.curveTo(dev(cx-rx, cy-ry*k), dev(cx-rx*k, cy-ry), dev(cx, cy-ry))
+	p.curveTo(dev(cx+rx*k, cy-ry), dev(cx+rx, cy-ry*k), dev(cx+rx, cy))
+	p.close()
+	return &p
 }

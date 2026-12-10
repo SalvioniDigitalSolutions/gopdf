@@ -458,10 +458,15 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 	case 1, 2:
 		c.stmF, c.strF = cryptRC4, cryptRC4
 		c.r = 2
-		if l, ok := toInt(r.resolve(enc["Length"])); ok && l > 0 {
-			keyBytes = l / 8
-		} else if v == 1 {
+		if v == 1 {
 			keyBytes = 5
+		}
+		if _, hasLen := enc["Length"]; hasLen {
+			l, ok := toInt(r.resolve(enc["Length"]))
+			if !ok || l < 40 || l > 128 || l%8 != 0 {
+				return nil, fmt.Errorf("gopdf: invalid public-key encryption key length %d", l)
+			}
+			keyBytes = l / 8
 		}
 		recipArr, _ = r.resolve(enc["Recipients"]).(Array)
 	case 4, 5, 6:
@@ -477,8 +482,15 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 			strName = "Identity"
 		}
 		parsePubCF := func(d Dict) (cryptMethod, int, int, error) {
-			switch cfm, _ := r.resolve(d["CFM"]).(Name); cfm {
-			case "", "None":
+			if d["CFM"] == nil {
+				return cryptNone, 4, 16, nil
+			}
+			cfm, ok := r.resolve(d["CFM"]).(Name)
+			if !ok {
+				return cryptNone, 0, 0, errors.New("gopdf: malformed public-key crypt filter /CFM")
+			}
+			switch cfm {
+			case "None":
 				return cryptNone, 4, 16, nil
 			case "AESV3":
 				return cryptAESV3, 6, 32, nil
@@ -490,16 +502,27 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 				return cryptAESV2, 4, 16, nil
 			case "V2":
 				kb := 16
-				if l, ok := toInt(r.resolve(d["Length"])); ok && l > 0 {
+				if _, hasLen := d["Length"]; hasLen {
+					l, ok := toInt(r.resolve(d["Length"]))
+					if !ok || l <= 0 {
+						return cryptNone, 0, 0, errors.New("gopdf: invalid public-key crypt filter /Length")
+					}
+					// /Length here may be bytes or bits.
 					if l <= 32 {
+						if l < 5 || l > 16 {
+							return cryptNone, 0, 0, fmt.Errorf("gopdf: invalid public-key RC4 key length %d bytes", l)
+						}
 						kb = l
 					} else {
+						if l < 40 || l > 128 || l%8 != 0 {
+							return cryptNone, 0, 0, fmt.Errorf("gopdf: invalid public-key RC4 key length %d bits", l)
+						}
 						kb = l / 8
 					}
 				}
 				return cryptRC4, 4, kb, nil
 			default:
-				return cryptNone, 4, 16, fmt.Errorf("gopdf: unsupported public-key crypt filter method /%s", cfm)
+				return cryptNone, 0, 0, fmt.Errorf("gopdf: unsupported public-key crypt filter method /%s", cfm)
 			}
 		}
 		c.filters = map[Name]cryptMethod{"Identity": cryptNone}
@@ -510,6 +533,13 @@ func (r *Reader) newPubKeyCrypt(enc Dict) (*stdCrypt, error) {
 					return nil, err
 				}
 				c.filters[name] = m
+			}
+		}
+		// A filter name /CF does not define is an error rather than silently
+		// no encryption (which would read ciphertext as content).
+		for _, name := range []Name{stmName, strName, effName} {
+			if _, ok := c.filters[name]; name != "" && !ok {
+				return nil, fmt.Errorf("gopdf: unknown public-key crypt filter /%s", name)
 			}
 		}
 		c.stmF = c.filters[stmName]

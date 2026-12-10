@@ -63,8 +63,9 @@ func (rn *renderer) shadeMesh(gs *renderState, d Dict, stm *rawStream,
 		}
 		tris = m.freeTriangles()
 	case 5:
+		const maxMeshVerticesPerRow = 65536
 		perRow := intOr(rn.r, d["VerticesPerRow"], 0)
-		if perRow < 2 || perRow > maxMeshTriangles {
+		if perRow < 2 || perRow > maxMeshVerticesPerRow {
 			return false
 		}
 		tris = m.latticeTriangles(perRow)
@@ -449,6 +450,9 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 	var dev [3]meshVertex
 	for i, v := range t {
 		x, y := gs.ctm.apply(v.x, v.y)
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.IsNaN(y) || math.IsInf(y, 0) {
+			return
+		}
 		dev[i] = meshVertex{x: x, y: y, rgb: v.rgb}
 	}
 	minX, minY := dev[0].x, dev[0].y

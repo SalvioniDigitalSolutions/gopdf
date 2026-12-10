@@ -47,6 +47,12 @@ type halftoneParseState struct {
 	stmMemo     map[*rawStream]*Halftone
 	active      map[Ref]bool
 	threshBytes int
+	// thresholds, when set, is a cache of decoded threshold arrays that
+	// outlives this parse (a renderer keeps one for the page), so a
+	// threshold stream named by many graphics states is decoded once and
+	// its bytes shared rather than each holding a copy of a stream that
+	// may decode to megabytes.
+	thresholds map[*rawStream][]byte
 }
 
 func newHalftoneParseState() *halftoneParseState {
@@ -103,8 +109,15 @@ func (r *Reader) PageHalftoneOrigins(page int) (map[string][2]float64, error) {
 	return out, nil
 }
 
-func parseHalftone(r *Reader, v any, depth int) *Halftone {
-	return parseHalftoneWithState(r, v, depth, newHalftoneParseState())
+// parseHalftone reads a halftone. thresholds, if given, is a cache of
+// decoded threshold arrays shared with earlier and later calls (see
+// halftoneParseState.thresholds); only the first is used.
+func parseHalftone(r *Reader, v any, depth int, thresholds ...map[*rawStream][]byte) *Halftone {
+	st := newHalftoneParseState()
+	if len(thresholds) > 0 {
+		st.thresholds = thresholds[0]
+	}
+	return parseHalftoneWithState(r, v, depth, st)
 }
 
 func parseHalftoneWithState(r *Reader, v any, depth int, st *halftoneParseState) *Halftone {
@@ -269,6 +282,9 @@ func decodeHalftoneThresholds(r *Reader, stm *rawStream, expectedBytes int64, st
 	if stm == nil || expectedBytes < 0 {
 		return nil
 	}
+	if data, ok := st.thresholds[stm]; ok {
+		return data
+	}
 	remaining := int64(maxHalftoneThresholdBytes - st.threshBytes)
 	if remaining <= 0 || expectedBytes > remaining {
 		return nil
@@ -279,7 +295,16 @@ func decodeHalftoneThresholds(r *Reader, stm *rawStream, expectedBytes int64, st
 	}
 	st.threshBytes += len(data)
 	if int64(len(data)) > remaining {
+		// Remember a stream too big for any parse, so it is not inflated
+		// again; one that only overran what this parse had left may fit
+		// in another.
+		if st.thresholds != nil && len(data) > maxHalftoneThresholdBytes {
+			st.thresholds[stm] = nil
+		}
 		return nil
+	}
+	if st.thresholds != nil {
+		st.thresholds[stm] = data
 	}
 	return data
 }

@@ -35,6 +35,44 @@ type flatOutline struct {
 	count       int
 }
 
+// flatStructNode is a logical structure tree node with its pre-allocated
+// indirect object wiring for Tagged PDF serialization.
+type flatStructNode struct {
+	el        docStructElem
+	num       int
+	parentNum int
+	childNums []int
+	pageIdx   int // >= 0 for leaf nodes bound to a page MCID; -1 for containers
+}
+
+// hasValidStructElem reports whether el contains at least one valid leaf bound
+// to a page in pageIndex, so serialization never allocates dangling objects.
+func hasValidStructElem(el docStructElem, pageIndex map[*Page]int) bool {
+	if len(el.children) == 0 {
+		_, ok := pageIndex[el.page]
+		return ok && el.mcid >= 0
+	}
+	for _, ch := range el.children {
+		if hasValidStructElem(ch, pageIndex) {
+			return true
+		}
+	}
+	return false
+}
+
+// useDocStructElems reports whether the structure tree written is the one
+// the scan converter built (d.structElems) rather than one authored through
+// EnableTagging. A document carries one tree, so the two are exclusive: an
+// authored tree wins once it has an element, while a tagging call that
+// tagged nothing (SetPDFUA enables tagging) leaves the converter's tree in
+// place.
+func (d *Document) useDocStructElems() bool {
+	if len(d.structElems) == 0 {
+		return false
+	}
+	return !(d.tagged && d.structRoot != nil && len(d.structRoot.children) > 0)
+}
+
 // WriteTo serializes the document as a complete PDF file.
 func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	// WriteTo serializes the document as a complete PDF file.
@@ -60,14 +98,46 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
+	// Snapshot d.raw before transient serialization objects (attachments,
+	// page labels, layers, XMP, PDF/A output intents) are appended, so
+	// repeated WriteTo/Save calls remain idempotent.
+	origRawLen := len(d.raw)
+	defer func() {
+		d.raw = d.raw[:origRawLen]
+	}()
+
+	isPDFA4 := d.pdfa == PDFA4 || d.pdfa == PDFA4f || d.pdfa == PDFA4e
+	isPDFA123 := d.pdfa != "" && !isPDFA4
+
 	// Assign every object number up front so objects can reference each
 	// other while being written in a single pass.
-	const catalogNum, pagesNum, infoNum = 1, 2, 3
-	next := 4
+	const catalogNum, pagesNum = 1, 2
+	next := 3
 	alloc := func() int {
 		n := next
 		next++
 		return n
+	}
+	infoNum := 0
+	if !isPDFA4 || !d.CreationDate.IsZero() {
+		infoNum = alloc()
+	}
+	// Pages created by this library share one resource dictionary listing
+	// every font, image and graphics state in the document. Written into
+	// each page it made the file grow with pages times images: a scan of
+	// 3000 pages, one image each, wrote 9 million XObject entries, and past
+	// a couple of thousand pages the file could no longer be read back. It
+	// is written once and referenced.
+	sharedResNum := 0
+	if ownless := 0; true {
+		for _, p := range d.pages {
+			if p.ownResources == nil {
+				ownless++
+			}
+		}
+		if ownless >= 2 {
+			sharedResNum = alloc()
+		}
 	}
 
 	docID := d.documentID()
@@ -98,7 +168,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 
 	// Attachments become objects before the numbers are handed out,
 	// since they go into the same pool as everything else copied in.
-	attachTree := d.buildAttachments()
+	attachTree, afRefs := d.buildAttachmentsWithAF()
 	renditionsTree := d.buildRenditionsTree()
 	altPresTree := d.buildAltPresentationsTree()
 	webCaptureRef, webIDSTree, webURLSTree := d.buildWebCapture()
@@ -169,7 +239,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	}
 	labelTree := d.buildPageLabels()
 	layerProps := d.buildLayers()
-	xmpRef := d.buildXMP()
+	xmpRef := d.buildDocumentXMP()
 	intentRef := d.buildPDFAExtras()
 	pdfxIntentRef := d.buildPDFXOutputIntent()
 
@@ -293,8 +363,15 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		artAllocs = append(artAllocs, aa)
 	}
-	// Tagged PDF structure tree objects, when tagging is enabled.
-	structTree := d.allocStructTree(alloc)
+	// Tagged PDF structure tree objects. A tree authored through
+	// EnableTagging and the one the scan converter builds (d.structElems)
+	// are exclusive; useDocStructElems picks which one is written, and
+	// only that one gets object numbers.
+	useDocTree := d.useDocStructElems()
+	var structTree *structTreeAlloc
+	if !useDocTree {
+		structTree = d.allocStructTree(alloc)
+	}
 	// PDF 2.0 Document Parts tree, when present.
 	dpartsTree := d.allocDParts(alloc)
 	// Sub-page presentation navigation node chains (/PresSteps, §12.4.4.2).
@@ -307,11 +384,75 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			}
 		}
 	}
+	var structRootNum, structDocNum, structParentTreeNum int
+	var structTopNums []int
+	var flatStructNodes []*flatStructNode
+	pageHasStructLeaf := make([]bool, len(d.pages))
+	if useDocTree {
+		anyValid := false
+		for _, el := range d.structElems {
+			if hasValidStructElem(el, pageIndex) {
+				anyValid = true
+				break
+			}
+		}
+		if anyValid {
+			structRootNum = alloc()
+			structDocNum = alloc()
+			structParentTreeNum = alloc()
+			var walkStruct func(elems []docStructElem, parentNum int) []int
+			walkStruct = func(elems []docStructElem, parentNum int) []int {
+				var nums []int
+				for _, el := range elems {
+					if !hasValidStructElem(el, pageIndex) {
+						continue
+					}
+					num := alloc()
+					node := &flatStructNode{
+						el:        el,
+						num:       num,
+						parentNum: parentNum,
+						pageIdx:   -1,
+					}
+					flatStructNodes = append(flatStructNodes, node)
+					if len(el.children) > 0 {
+						node.childNums = walkStruct(el.children, num)
+					} else {
+						pIdx := pageIndex[el.page]
+						node.pageIdx = pIdx
+						pageHasStructLeaf[pIdx] = true
+					}
+					nums = append(nums, num)
+				}
+				return nums
+			}
+			structTopNums = walkStruct(d.structElems, structDocNum)
+		}
+	}
+	// Annotations of a tagged document belong to its structure tree
+	// (ISO 32000-1 §14.7.4.4, ISO 14289-1 §7.18).
+	for _, p := range d.pages {
+		for _, a := range p.annots {
+			a.structParent = 0
+		}
+	}
+	for _, f := range d.acroFields {
+		for _, w := range f.widgets {
+			w.structParent = 0
+		}
+	}
+	var annotPlan *annotTagPlan
+	if structRootNum != 0 {
+		annotPlan = d.planAnnotTags(annotNums, rawNums, flatStructNodes,
+			structDocNum, structTopNums, alloc)
+	}
 	// Packing objects requires two extra objects of its own (ObjStm + XRef).
 	// Per ISO 32000-1 §7.5.7 & §7.6.1, /ObjStm works with encryption: strings
 	// inside packed objects are left unencrypted and covered once by encrypting
 	// the /ObjStm stream itself, while /Encrypt and /XRef stay top-level unencrypted.
-	useObjStm := d.CompressObjects
+	// PDF/A-1 forbids both kinds of stream (pdfaCheck refuses the combination;
+	// the guard keeps the file valid regardless).
+	useObjStm := d.CompressObjects && d.pdfa != PDFA1b && d.pdfa != PDFA1a
 	objStmNum, xrefStmNum := 0, 0
 	if useObjStm {
 		objStmNum = alloc()
@@ -324,7 +465,15 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	if useObjStm {
 		version = "1.5" // object and cross-reference streams
 	}
-	if d.pdfVersion != "" {
+	if d.pdfa == PDFA3b || d.pdfa == PDFA3u || d.pdfa == PDFA3a {
+		version = "1.7" // PDF/A-3 (ISO 19005-3) is based on PDF 1.7
+	}
+	if isPDFA4 || d.pdfua == PDFUA2 {
+		version = "2.0" // PDF/A-4 (ISO 19005-4) and PDF/UA-2 (ISO 14289-2) require PDF 2.0
+	}
+	if d.pdfVersion != "" && (version != "2.0" || d.pdfVersion == "2.0") {
+		// An explicit version wins, except that it cannot lower a file a
+		// profile above requires to be PDF 2.0.
 		version = d.pdfVersion
 	}
 	if crypt != nil && crypt.r >= 6 {
@@ -358,15 +507,18 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		ow.endCapture()
 		ow.skipStrEncrypt = false
-		body := append([]byte(nil), capture.Bytes()...)
 		if ow.wroteStream {
 			// Streams stay in the file body; only their offset is recorded.
 			offsets[ow.obj] = ow.n
 			ow.printf("%d 0 obj\n", ow.obj)
-			ow.Write(body)
+			ow.Write(capture.Bytes())
 			ow.str("endobj\n")
+			if capture.Cap() > 1<<20 {
+				capture = bytes.Buffer{}
+			}
 			return
 		}
+		body := append([]byte(nil), capture.Bytes()...)
 		packed[ow.obj] = len(packedNums)
 		packedNums = append(packedNums, ow.obj)
 		packedBodies = append(packedBodies, bytes.TrimRight(body, " \r\n"))
@@ -432,9 +584,20 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /PageLayout ")
 		writeName(ow, Name(d.pageLayout))
 	}
-	if d.viewerPrefs != nil && !d.viewerPrefs.isEmpty() {
+	// PDF/UA (ISO 14289-1 §7.1) requires /DisplayDocTitle true, on top of
+	// whatever viewer preferences the document set.
+	vp := d.viewerPrefs
+	if d.pdfua != "" && (vp == nil || !vp.DisplayDocTitle) {
+		withTitle := ViewerPreferences{}
+		if vp != nil {
+			withTitle = *vp
+		}
+		withTitle.DisplayDocTitle = true
+		vp = &withTitle
+	}
+	if vp != nil && !vp.isEmpty() {
 		ow.str(" /ViewerPreferences ")
-		writeValue(ow, d.viewerPrefs.toDict(), ctx)
+		writeValue(ow, vp.toDict(), ctx)
 	}
 	litCtx := *ctx
 	litCtx.refsAreLiteral = true
@@ -506,17 +669,27 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		} else {
 			ow.printf(" /StructTreeRoot %d 0 R /MarkInfo << /Marked true >>", structTree.rootNum)
 		}
+	} else if structRootNum != 0 {
+		ow.printf(" /MarkInfo << /Marked true >> /StructTreeRoot %d 0 R", structRootNum)
 	}
 	if dpartsTree != nil {
 		ow.printf(" /DPartRoot %d 0 R", dpartsTree.rootNum)
 	}
-	if len(catAFRefs) > 0 {
+	// Catalog /AF: the attachments given an /AFRelationship
+	// (AttachAssociatedFile) and the associated files (AttachAssociated),
+	// in one array.
+	if len(afRefs)+len(catAFRefs) > 0 {
 		ow.str(" /AF [")
-		for i, ref := range catAFRefs {
-			if i > 0 {
-				ow.str(" ")
-			}
+		sep := ""
+		for _, ref := range afRefs {
+			ow.str(sep)
 			writeValue(ow, ref, ctx)
+			sep = " "
+		}
+		for _, ref := range catAFRefs {
+			ow.str(sep)
+			writeValue(ow, ref, ctx)
+			sep = " "
 		}
 		ow.str("]")
 	}
@@ -559,9 +732,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			writeValue(ow, ld, ctx)
 		}
 	}
-	if d.lang != "" {
+	// The language EnableTagging was given, or else the one the scan
+	// converter recorded.
+	if lang := d.lang; lang != "" || d.docLang != "" {
+		if lang == "" {
+			lang = d.docLang
+		}
 		ow.str(" /Lang ")
-		ow.pdfString(d.lang)
+		ow.pdfString(lang)
 	}
 	if xmpRef != nil {
 		ow.str(" /Metadata ")
@@ -600,44 +778,56 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	ow.printf("] /Count %d >>\n", len(d.pages))
 	endObj()
 
-	beginObj(infoNum)
-	ow.str("<<")
-	writeInfoEntry(ow, "Title", d.info.Title)
-	writeInfoEntry(ow, "Author", d.info.Author)
-	writeInfoEntry(ow, "Subject", d.info.Subject)
-	writeInfoEntry(ow, "Keywords", d.info.Keywords)
-	writeInfoEntry(ow, "Creator", d.info.Creator)
-	writeInfoEntry(ow, "Producer", d.info.Producer)
-	if !d.CreationDate.IsZero() {
-		dateStr := strings.Trim(pdfDate(d.CreationDate), "()")
-		ow.str(" /CreationDate ")
-		ow.pdfString(dateStr)
-		if d.pdfx != "" {
+	if infoNum != 0 {
+		beginObj(infoNum)
+		ow.str("<<")
+		if isPDFA4 {
+			// ISO 19005-4 §6.1.3: a PDF/A-4 /Info dictionary may contain only /ModDate.
 			ow.str(" /ModDate ")
-			ow.pdfString(dateStr)
+			ow.pdfString(strings.Trim(pdfDate(d.CreationDate), "()"))
+		} else {
+			writeInfoEntry(ow, "Title", d.info.Title)
+			writeInfoEntry(ow, "Author", d.info.Author)
+			writeInfoEntry(ow, "Subject", d.info.Subject)
+			writeInfoEntry(ow, "Keywords", d.info.Keywords)
+			writeInfoEntry(ow, "Creator", d.info.Creator)
+			producer := d.info.Producer
+			if isPDFA123 && producer == "" {
+				producer = "gopdf"
+			}
+			writeInfoEntry(ow, "Producer", producer)
+			if !d.CreationDate.IsZero() {
+				dateStr := strings.Trim(pdfDate(d.CreationDate), "()")
+				ow.str(" /CreationDate ")
+				ow.pdfString(dateStr)
+				if isPDFA123 || d.pdfx != "" {
+					ow.str(" /ModDate ")
+					ow.pdfString(dateStr)
+				}
+			}
+			if d.pdfx != "" {
+				ow.str(" /GTS_PDFXVersion ")
+				ow.pdfString(string(d.pdfx))
+				if d.pdfx == PDFX1a {
+					ow.str(" /GTS_PDFXConformance ")
+					ow.pdfString("PDF/X-1a:2001")
+				}
+				if d.info.Trapped == "" {
+					ow.str(" /Trapped /False")
+				}
+			}
+			if d.pdfvt != "" {
+				ow.str(" /GTS_PDFVTVersion ")
+				ow.pdfString(string(d.pdfvt))
+			}
+			if d.info.Trapped != "" {
+				ow.str(" /Trapped ")
+				writeName(ow, Name(d.info.Trapped))
+			}
 		}
+		ow.str(" >>\n")
+		endObj()
 	}
-	if d.pdfx != "" {
-		ow.str(" /GTS_PDFXVersion ")
-		ow.pdfString(string(d.pdfx))
-		if d.pdfx == PDFX1a {
-			ow.str(" /GTS_PDFXConformance ")
-			ow.pdfString("PDF/X-1a:2001")
-		}
-		if d.info.Trapped == "" {
-			ow.str(" /Trapped /False")
-		}
-	}
-	if d.pdfvt != "" {
-		ow.str(" /GTS_PDFVTVersion ")
-		ow.pdfString(string(d.pdfvt))
-	}
-	if d.info.Trapped != "" {
-		ow.str(" /Trapped ")
-		writeName(ow, Name(d.info.Trapped))
-	}
-	ow.str(" >>\n")
-	endObj()
 
 	if err := rs.write(ow, ctx, beginObj, endObj); err != nil {
 		return ow.n, err
@@ -645,9 +835,15 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 
 	for i, v := range d.raw {
 		beginObj(rawNums[i])
+		if t := annotPlan.rawTag(i); t != nil {
+			if ad, ok := v.(Dict); ok {
+				v = annotPlan.taggedDict(t, ad)
+			}
+		}
 		if rs, ok := v.(*rawStream); ok {
-			// Streams stay top-level (never packed into /ObjStm), so their
-			// dictionary strings use normal per-object encryption.
+			// Streams stay top-level (never packed into /ObjStm, ISO 32000-1
+			// §7.5.7), so their dictionary strings use normal per-object
+			// encryption.
 			ow.skipStrEncrypt = false
 			ow.wroteStream = true
 			// Copied streams keep their original encoding; only the
@@ -765,6 +961,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		layerEntries = b.String()
 		res.WriteString(" /Properties <<" + layerEntries + " >>")
 	}
+	if sharedResNum != 0 {
+		beginObj(sharedResNum)
+		ow.printf("<< %s >>\n", res.String())
+		endObj()
+	}
 
 	resolveOwnDict := func(v any) (Dict, bool) {
 		for step := 0; step < 16; step++ {
@@ -796,7 +997,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		if p.ownResources == nil {
 			if mcAFEntries.Len() == 0 {
-				ow.printf("<< %s >>", res.String())
+				if sharedResNum != 0 {
+					ow.printf("%d 0 R", sharedResNum)
+				} else {
+					ow.printf("<< %s >>", res.String())
+				}
 			} else if layerEntries != "" {
 				// Inject marked-content /AF property dicts alongside existing layer /Properties.
 				s := strings.Replace(res.String(), "/Properties <<"+layerEntries+" >>",
@@ -954,8 +1159,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			ow.str(" /SeparationInfo ")
 			writeValue(ow, siDict, &litCtx)
 		}
-		if structTree != nil {
-			ow.printf(" /StructParents %d /Tabs /S", i)
+		if structTree != nil || (structRootNum != 0 && pageHasStructLeaf[i]) {
+			ow.printf(" /StructParents %d", i)
+		}
+		if structTree != nil || d.pdfua != "" || annotPlan.tabsS(i) {
+			ow.str(" /Tabs /S")
 		}
 		if dpartsTree != nil {
 			if dpNum, ok := dpartsTree.leafPagePart[i]; ok {
@@ -1001,10 +1209,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.printf("%s%d 0 R", sep, num)
 				sep = " "
 			}
-			for _, a := range p.rawAnnots {
+			for k, a := range p.rawAnnots {
 				ow.str(sep)
-				writeValue(ow, a, ctx)
 				sep = " "
+				if t := annotPlan.directTag(i, k); t != nil {
+					ow.printf("%d 0 R", t.annot)
+					continue
+				}
+				writeValue(ow, a, ctx)
 			}
 			for _, num := range fieldWidgets {
 				ow.printf("%s%d 0 R", sep, num)
@@ -1072,13 +1284,34 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			}
 		}
 
+		// Annotation dictionaries stored in the page itself get objects of
+		// their own once tagged, so that an /OBJR can point at them.
+		for k, a := range p.rawAnnots {
+			t := annotPlan.directTag(i, k)
+			ad, ok := a.(Dict)
+			if t == nil || !ok {
+				continue
+			}
+			beginObj(t.annot)
+			writeValue(ow, annotPlan.taggedDict(t, ad), ctx)
+			ow.str("\n")
+			endObj()
+		}
+
 		for j, l := range p.links {
 			beginObj(annotNums[i][j])
 			ow.printf("<< /Type /Annot /Subtype /Link /Rect [%s %s %s %s] /Border [0 0 0]",
 				fl(l.x), fl(p.h-l.y-l.h), fl(l.x+l.w), fl(p.h-l.y))
+			if d.pdfa != "" {
+				// ISO 19005 (PDF/A-1 6.5.3, PDF/A-2/3/4 6.3.2): every annotation
+				// needs /F with the Print flag set.
+				ow.str(" /F 4")
+			}
+			treeTagged := false
 			if structTree != nil {
 				if spKey, ok := structTree.linkParents[p][j]; ok {
 					ow.printf(" /StructParent %d", spKey)
+					treeTagged = true
 				}
 			}
 			if l.action != nil {
@@ -1090,6 +1323,26 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.str(" >>")
 			} else if idx, ok := pageIndex[l.target]; ok {
 				ow.printf(" /Dest [%d 0 R /XYZ null %s null]", pageNums[idx], fl(l.target.h-l.targetY))
+			}
+			if t := annotPlan.linkTag(i, j); t != nil {
+				// ISO 14289-1 §7.18.5: a link needs an alternate description.
+				ow.printf(" /StructParent %d /Contents ", t.key)
+				ow.pdfString(linkContents(l, pageIndex))
+			} else if treeTagged {
+				// ISO 14289-1 §7.18.5: a tagged link needs an alternate
+				// description; the /Link element's /Alt is the natural one.
+				desc := strings.TrimSpace(l.contents)
+				if desc == "" {
+					desc = structTree.linkAlt[p][j]
+				}
+				if desc == "" {
+					desc = linkContents(l, pageIndex)
+				}
+				ow.str(" /Contents ")
+				ow.pdfString(desc)
+			} else if l.contents != "" {
+				ow.str(" /Contents ")
+				ow.pdfString(l.contents)
 			}
 			ow.str(" >>\n")
 			endObj()
@@ -1217,6 +1470,166 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
+	if structRootNum != 0 {
+		beginObj(structRootNum)
+		ow.printf("<< /Type /StructTreeRoot /K [%d 0 R] /ParentTree %d 0 R /ParentTreeNextKey %d >>\n",
+			structDocNum, structParentTreeNum, annotPlan.nextKey)
+		endObj()
+
+		beginObj(structDocNum)
+		ow.printf("<< /Type /StructElem /S /Document /P %d 0 R /K [", structRootNum)
+		for i, e := range annotPlan.top {
+			if i > 0 {
+				ow.str(" ")
+			}
+			ow.printf("%d 0 R", e.num)
+		}
+		ow.str("] >>\n")
+		endObj()
+
+		// Build per-page parent arrays mapping leaf MCID -> StructElem ref.
+		byPage := make([][]int, len(d.pages))
+		for _, node := range flatStructNodes {
+			beginObj(node.num)
+			role := node.el.role
+			if role == "" {
+				if len(node.childNums) > 0 {
+					role = "Sect"
+				} else {
+					role = "P"
+				}
+			}
+			ow.str("<< /Type /StructElem /S ")
+			writeName(ow, Name(role))
+			ow.printf(" /P %d 0 R", node.parentNum)
+			if len(node.childNums) > 0 {
+				ow.str(" /K [")
+				for i, childNum := range node.childNums {
+					if i > 0 {
+						ow.str(" ")
+					}
+					ow.printf("%d 0 R", childNum)
+				}
+				ow.str("]")
+			} else {
+				pIdx := node.pageIdx
+				setParent := func(mcid, num int) {
+					for len(byPage[pIdx]) <= mcid {
+						byPage[pIdx] = append(byPage[pIdx], 0)
+					}
+					byPage[pIdx][mcid] = num
+				}
+				kids := annotPlan.leafKids[node.num]
+				if len(kids) == 1 && kids[0].tag == nil && kids[0].mcid == node.el.mcid {
+					kids = nil // the common case: one marked-content sequence
+				}
+				if kids == nil {
+					setParent(node.el.mcid, node.num)
+					ow.printf(" /Pg %d 0 R /K %d", pageNums[pIdx], node.el.mcid)
+				} else {
+					ow.printf(" /Pg %d 0 R /K [", pageNums[pIdx])
+					for k, kid := range kids {
+						if k > 0 {
+							ow.str(" ")
+						}
+						if kid.tag == nil {
+							setParent(kid.mcid, node.num)
+							ow.printf("%d", kid.mcid)
+							continue
+						}
+						if kid.tag.mcid >= 0 {
+							setParent(kid.tag.mcid, kid.tag.elem)
+						}
+						ow.printf("%d 0 R", kid.tag.elem)
+					}
+					ow.str("]")
+				}
+			}
+			hasTableSpan := node.el.colSpan > 1 || node.el.rowSpan > 1 || node.el.scope != ""
+			hasBBox := node.el.hasBBox
+			tableAttrs := func() {
+				ow.str("<< /O /Table")
+				if node.el.colSpan > 1 {
+					ow.printf(" /ColSpan %d", node.el.colSpan)
+				}
+				if node.el.rowSpan > 1 {
+					ow.printf(" /RowSpan %d", node.el.rowSpan)
+				}
+				if node.el.scope != "" {
+					ow.printf(" /Scope /%s", node.el.scope)
+				}
+				ow.str(" >>")
+			}
+			if hasTableSpan && hasBBox {
+				ow.str(" /A [")
+				tableAttrs()
+				ow.printf(" << /O /Layout /BBox [%s %s %s %s] >>]",
+					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
+			} else if hasTableSpan {
+				ow.str(" /A ")
+				tableAttrs()
+			} else if hasBBox {
+				ow.printf(" /A << /O /Layout /BBox [%s %s %s %s] >>",
+					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
+			}
+			if node.el.lang != "" {
+				ow.str(" /Lang ")
+				ow.pdfString(node.el.lang)
+			}
+			if node.el.altText != "" {
+				ow.str(" /Alt ")
+				ow.pdfString(node.el.altText)
+			}
+			if node.el.actualText != "" && !annotPlan.dropActual[node.num] {
+				ow.str(" /ActualText ")
+				ow.pdfString(node.el.actualText)
+			}
+			ow.str(" >>\n")
+			endObj()
+		}
+
+		for _, t := range annotPlan.tags {
+			beginObj(t.elem)
+			t.writeElem(ow, pageNums[t.page])
+			endObj()
+		}
+
+		beginObj(structParentTreeNum)
+		ow.str("<< /Nums [")
+		firstEntry := true
+		for pIdx, refs := range byPage {
+			if len(refs) == 0 {
+				continue
+			}
+			if !firstEntry {
+				ow.str(" ")
+			}
+			firstEntry = false
+			ow.printf("%d [", pIdx)
+			for k, refNum := range refs {
+				if k > 0 {
+					ow.str(" ")
+				}
+				if refNum > 0 {
+					ow.printf("%d 0 R", refNum)
+				} else {
+					ow.str("null")
+				}
+			}
+			ow.str("]")
+		}
+		// Annotation keys follow the page keys, so /Nums stays sorted.
+		for _, t := range annotPlan.tags {
+			if !firstEntry {
+				ow.str(" ")
+			}
+			firstEntry = false
+			ow.printf("%d %d 0 R", t.key, t.elem)
+		}
+		ow.str("] >>\n")
+		endObj()
+	}
+
 	if useObjStm {
 		if err := d.writePackedTail(ow, offsets, packed, packedNums, packedBodies,
 			objStmNum, xrefStmNum, totalObjs, catalogNum, infoNum, encryptNum, docID, crypt != nil && crypt.macAlg != MACNone); err != nil {
@@ -1242,8 +1655,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	for num := 1; num <= totalObjs; num++ {
 		ow.printf("%010d 00000 n \n", offsets[num])
 	}
-	ow.printf("trailer\n<< /Size %d /Root %d 0 R /Info %d 0 R",
-		totalObjs+1, catalogNum, infoNum)
+	ow.printf("trailer\n<< /Size %d /Root %d 0 R",
+		totalObjs+1, catalogNum)
+	if infoNum != 0 {
+		ow.printf(" /Info %d 0 R", infoNum)
+	}
 	// The file identifier is not encrypted, even in a protected document.
 	ow.printf(" /ID [<%X> <%X>]", docID, docID)
 	if crypt != nil {
@@ -1653,6 +2069,33 @@ func subsetTag(name string, gids []uint16) string {
 	return string(tag)
 }
 
+// toUnicodeRunes returns the text a glyph drawn for r reads as. An Arabic
+// presentation form (the contextual shape a shaper picked, U+FB50..U+FEFF)
+// reads as the letter it shapes: otherwise shaped Arabic extracted as
+// presentation forms that no search for the word, and no copy into another
+// program, could match. A lam-alef ligature reads as its two letters in
+// visual order, alef then lam, like the glyph run it sits in: extractors
+// reverse a right-to-left run character by character, which gives lam-alef.
+func toUnicodeRunes(r rune) []rune {
+	if lam, alef, ok := lamAlefLigatureLetters(r); ok {
+		return []rune{alef, lam}
+	}
+	if base, ok := arabicFormToBase[r]; ok {
+		return []rune{base}
+	}
+	return []rune{r}
+}
+
+// lamAlefLigatureLetters splits a lam-alef ligature into its letters.
+func lamAlefLigatureLetters(r rune) (lam, alef rune, ok bool) {
+	for a, ligs := range lamAlefLigatures {
+		if r == ligs[0] || r == ligs[1] {
+			return 0x0644, a, true
+		}
+	}
+	return 0, 0, false
+}
+
 // buildToUnicode builds a ToUnicode CMap so text in an embedded font can be
 // extracted, searched and copied.
 func buildToUnicode(usage map[uint16]rune, gids []uint16) []byte {
@@ -1681,7 +2124,7 @@ endcodespacerange
 		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
 		for _, gid := range mapped[start:end] {
 			fmt.Fprintf(&b, "<%04X> <", gid)
-			for _, u := range utf16.Encode([]rune{usage[gid]}) {
+			for _, u := range utf16.Encode(toUnicodeRunes(usage[gid])) {
 				fmt.Fprintf(&b, "%04X", u)
 			}
 			b.WriteString(">\n")
@@ -1724,30 +2167,48 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	// The cross-reference stream indexes every object: those in the file
 	// body by offset, those in the object stream by their index in it.
 	xrefOffset := ow.n
-	// Field 3 of a packed entry is the object's index in the stream, which
-	// outgrows two bytes once more than 65536 objects are packed.
+	// Field 2 holds byte offsets, which outgrow four bytes in a file past
+	// 4 GiB. Field 3 of a packed entry is the object's index in the stream,
+	// which outgrows two bytes once more than 65536 objects are packed; it
+	// grows a byte at a time so the index never wraps.
+	maxF2 := xrefOffset
+	if int64(objStmNum) > maxF2 {
+		maxF2 = int64(objStmNum)
+	}
+	for num := 1; num <= totalObjs; num++ {
+		if offsets[num] > maxF2 {
+			maxF2 = offsets[num]
+		}
+	}
+	w2 := 4
+	if maxF2 > 0xFFFFFFFF {
+		w2 = 8
+	}
 	w3 := 2
 	for n := len(packedNums) - 1; n > 0xFFFF; n >>= 8 {
 		w3++
 	}
 	var table bytes.Buffer
-	put := func(typ byte, f2, f3 int) {
-		table.Write([]byte{typ,
-			byte(f2 >> 24), byte(f2 >> 16), byte(f2 >> 8), byte(f2)})
-		for i := w3 - 1; i >= 0; i-- {
-			table.WriteByte(byte(f3 >> (8 * i)))
+	writeBE := func(v uint64, width int) {
+		for shift := (width - 1) * 8; shift >= 0; shift -= 8 {
+			table.WriteByte(byte(v >> uint(shift)))
 		}
+	}
+	put := func(typ byte, f2, f3 int64) {
+		table.WriteByte(typ)
+		writeBE(uint64(f2), w2)
+		writeBE(uint64(f3), w3)
 	}
 	put(0, 0, 0xFFFF) // the free head of the chain
 	for num := 1; num <= totalObjs; num++ {
 		idx, isPacked := packed[num]
 		switch {
 		case num == xrefStmNum:
-			put(1, int(xrefOffset), 0)
+			put(1, xrefOffset, 0)
 		case isPacked:
-			put(2, objStmNum, idx)
+			put(2, int64(objStmNum), int64(idx))
 		default:
-			put(1, int(offsets[num]), 0)
+			put(1, offsets[num], 0)
 		}
 	}
 	data := table.Bytes()
@@ -1757,8 +2218,11 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 		filter = "/Filter /FlateDecode "
 	}
 	ow.obj = xrefStmNum
-	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 %d] /Root %d 0 R /Info %d 0 R",
-		xrefStmNum, totalObjs+1, w3, catalogNum, infoNum)
+	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 %d %d] /Root %d 0 R",
+		xrefStmNum, totalObjs+1, w2, w3, catalogNum)
+	if infoNum != 0 {
+		ow.printf(" /Info %d 0 R", infoNum)
+	}
 	if encryptNum != 0 {
 		ow.printf(" /Encrypt %d 0 R", encryptNum)
 		if withMAC {

@@ -38,7 +38,7 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 		d.readPackets(t)
 		if d.workOut {
 			// A picture decoded part of the way is not the picture.
-			return nil, errJPX
+			return nil, errJPXBudget
 		}
 
 		ints := make([][]int32, len(t.comps))
@@ -137,20 +137,13 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 					}
 					i := (y-tc.y0)*w + x - tc.x0
 					var v int32
-					if ints[ci] != nil && i >= 0 && i < len(ints[ci]) {
-						v = ints[ci][i]
-					} else if floats[ci] != nil && i >= 0 && i < len(floats[ci]) {
-						f := floats[ci][i]
-						if f >= 0 {
-							v = int32(f + 0.5)
-						} else {
-							v = -int32(0.5 - f)
-						}
-					}
-					if v += shift; v < lo {
-						v = lo
-					} else if v > hi {
-						v = hi
+					switch {
+					case ints[ci] != nil && i >= 0 && i < len(ints[ci]):
+						v = jpxClampSample(int64(ints[ci][i])+int64(shift), lo, hi)
+					case floats[ci] != nil && i >= 0 && i < len(floats[ci]):
+						v = jpxFloatToSample(floats[ci][i], lo, hi, shift)
+					default:
+						v = jpxClampSample(int64(shift), lo, hi)
 					}
 					g.data[gy*g.w+gx] = v
 				}
@@ -178,6 +171,45 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 		img.planes = append(img.planes, plane)
 	}
 	return img, nil
+}
+
+// jpxClampSample holds a sample, worked out in 64 bits so that nothing
+// wraps on the way, to the range [lo, hi].
+func jpxClampSample(v int64, lo, hi int32) int32 {
+	if v < int64(lo) {
+		return lo
+	}
+	if v > int64(hi) {
+		return hi
+	}
+	return int32(v)
+}
+
+// jpxFloatToSample rounds a sample of the irreversible wavelet, shifts it
+// back up from around zero and holds it to [lo, hi]. NaN and values far
+// out of range are settled before the conversion to an integer, which
+// would otherwise wrap.
+func jpxFloatToSample(f float32, lo, hi, shift int32) int32 {
+	var v int64
+	switch {
+	case f != f: // NaN
+		v = 0
+	case f <= float32(int64(lo)-int64(shift)):
+		v = int64(lo) - int64(shift)
+	case f >= float32(int64(hi)-int64(shift)):
+		v = int64(hi) - int64(shift)
+	case f >= 0:
+		v = int64(f + 0.5)
+	default:
+		v = -int64(0.5 - f)
+	}
+	return jpxClampSample(v+int64(shift), lo, hi)
+}
+
+// jpxDecodeInto decodes one code-block into its sub-band without
+// metering it against any decoder's budget.
+func jpxDecodeInto(t1 *jpxT1, b *jpxBand, blk *jpxBlock, style, roi int) {
+	_ = (*jpxDecoder)(nil).decodeBlockInto(t1, b, blk, style, roi)
 }
 
 // blkHasData reports whether a code-block received at least one coded byte.
@@ -210,7 +242,9 @@ func (tc *jpxTileComp) hasData() bool {
 // decodeBlockInto meters and decodes one code-block and writes its
 // coefficients into its sub-band.
 func (d *jpxDecoder) decodeBlockInto(t1 *jpxT1, b *jpxBand, blk *jpxBlock, style, roi int) error {
-	if !blk.included || !blkHasData(blk) || blk.numbps+roi < 1 {
+	// A band of no magnitude planes holds only zeros, in a region of
+	// interest or not: what it was shifted up from is zero too.
+	if !blk.included || !blkHasData(blk) || blk.numbps < 1 || roi < 0 {
 		return nil
 	}
 	if blk.numbps+roi > 61 {
@@ -236,8 +270,7 @@ func (d *jpxDecoder) decodeBlockInto(t1 *jpxT1, b *jpxBand, blk *jpxBlock, style
 				cost = 1
 			}
 			if !d.spendSamples(cost) {
-				d.workOut = true
-				return errJPX
+				return errJPXBudget
 			}
 		}
 	}
@@ -310,8 +343,7 @@ func (d *jpxDecoder) inverse53(tc *jpxTileComp) ([]int32, error) {
 				cost = 1
 			}
 			if !d.spendSamples(cost) {
-				d.workOut = true
-				return nil, errJPX
+				return nil, errJPXBudget
 			}
 		}
 		out := make([]int32, max(w*h, 0))
@@ -417,8 +449,7 @@ func (d *jpxDecoder) inverse97(tc *jpxTileComp) ([]float32, error) {
 				cost = 1
 			}
 			if !d.spendSamples(cost) {
-				d.workOut = true
-				return nil, errJPX
+				return nil, errJPXBudget
 			}
 		}
 		out := make([]float32, max(w*h, 0))
@@ -631,7 +662,7 @@ func jpxPart2MCTTransform(d *jpxDecoder, t *jpxTile, ints [][]int32, floats [][]
 					ops = int64(nOut) * int64(nSamp)
 				}
 				if memBytes > int64(d.budget) {
-					return nil, errJPX
+					return nil, errJPXBudget
 				}
 				d.budget -= int(memBytes)
 				work := (ops + 3) / 4
@@ -639,8 +670,7 @@ func jpxPart2MCTTransform(d *jpxDecoder, t *jpxTile, ints [][]int32, floats [][]
 					work = 1
 				}
 				if !d.spendSamples(work) {
-					d.workOut = true
-					return nil, errJPX
+					return nil, errJPXBudget
 				}
 			}
 
@@ -741,8 +771,7 @@ func (d *jpxDecoder) inverseATK(tc *jpxTileComp, atk *jpxATK) ([]float32, error)
 				cost = 1
 			}
 			if !d.spendSamples(cost) {
-				d.workOut = true
-				return nil, errJPX
+				return nil, errJPXBudget
 			}
 		}
 		out := make([]float32, max(w*h, 0))

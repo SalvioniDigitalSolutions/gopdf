@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -272,13 +273,15 @@ func TestPAdESCertifyTimestampAndDSSOffline(t *testing.T) {
 
 // verifyPDFSigBlocks cross-checks signed PDF bytes with Poppler's `pdfsig -nocert`
 // per signature block, asserting every named CMS signature reports "Signature is Valid."
-// and no signature block reports failure or invalid digest. In CI (`CI != ""`), a
-// missing `pdfsig` binary fails the subtest rather than silently skipping.
+// and no signature block reports failure or invalid digest. In CI (`CI != ""`)
+// on Linux and macOS, where the workflow installs Poppler, a missing `pdfsig`
+// binary fails the subtest rather than silently skipping; the Windows runner
+// has no Poppler, so it skips there.
 func verifyPDFSigBlocks(t *testing.T, pdfBytes []byte, wantValidFields, wantPresentFields []string, allowUnverifiedDocTS bool) string {
 	t.Helper()
 	pdfsig, err := exec.LookPath("pdfsig")
 	if err != nil {
-		if os.Getenv("CI") != "" {
+		if os.Getenv("CI") != "" && runtime.GOOS != "windows" {
 			t.Fatalf("pdfsig not found in CI environment: %v", err)
 		}
 		t.Skip("pdfsig not installed")

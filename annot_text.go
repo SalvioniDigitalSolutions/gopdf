@@ -34,18 +34,32 @@ func (r *Reader) annotationText(page int) string {
 			continue
 		}
 		for _, stm := range appearanceStreams(r, ad) {
-			data, err := r.decodeStream(stm.dict, stm.data)
-			if err != nil {
-				continue
-			}
-			ex := &textExtractor{r: r, lastY: math.Inf(1), visited: make(map[Ref]bool)}
-			ex.run(data, stm.dict["Resources"], identityMatrix, 0)
-			if s := ex.sb.String(); s != "" {
+			if s := extractAppearanceText(r, stm); s != "" {
 				out += s + "\n"
 			}
 		}
 	}
 	return out
+}
+
+// extractAppearanceText decodes an annotation appearance stream and extracts
+// its rendered text using textExtractor (handling CID/Type0 fonts, ToUnicode
+// CMaps, and TJ-kerned arrays), falling back to /AcroForm /DR when the stream
+// carries no /Resources of its own.
+func extractAppearanceText(r *Reader, stm *rawStream) string {
+	data, err := r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		return ""
+	}
+	res := stm.dict["Resources"]
+	if res == nil {
+		if acro, ok := r.resolve(r.Catalog()["AcroForm"]).(Dict); ok {
+			res = acro["DR"]
+		}
+	}
+	ex := &textExtractor{r: r, lastY: math.Inf(1), visited: make(map[Ref]bool)}
+	ex.run(data, res, identityMatrix, 0)
+	return ex.sb.String()
 }
 
 // appearanceStreams collects the streams an annotation's /AP holds. The

@@ -64,13 +64,16 @@ type jpxImage struct {
 	// From the boxes around the codestream, when there are any.
 	enumCS    int       // 16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK; 0 unsaid
 	labEP     *jpxLabEP // optional ISO/IEC 15444-2 §M.11.7.4.2 CIELab EP parameters
-	icc       []byte    // embedded ICC profile from colr box (meth 2 or 3)
+	icc       []byte    // embedded ICC profile from colr box (meth 2, 3 or 4)
 	alpha     int       // the logical channel that is opacity, or -1
 	palette   [][]int64
 	palDepth  []int
 	palSigned []bool
 	cmap      []jpxCMapEntry
 	cdef      []jpxCDefEntry
+	// palMapped is cmap seen by output channel: the palette column each
+	// channel takes, or -1 where it takes a component directly.
+	palMapped []int
 }
 
 type jpxComp struct {
@@ -205,7 +208,7 @@ type jpxDecoder struct {
 	// with the picture rather than with its bytes. That work draws on it
 	// first and on packetSteps after; laying structure out never does.
 	sampleSteps int
-	workOut     bool // the work budget ran out
+	workOut     bool // the work budget ran out; decoding fails with errJPXBudget
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -226,6 +229,7 @@ const (
 	jpxMaxDim       = 1 << 16
 	jpxMaxSamples   = maxDecodedStream
 	jpxMaxComps     = 32
+	jpxMaxPOC       = 256       // progression changes one header may declare
 	jpxMaxPartBytes = 128 << 20 // floor of the per-tile byte cap for precincts, code-blocks, and tag-trees
 	// jpxMaxTileBytes is the ceiling the per-tile cap grows to for a tile
 	// of many samples laid out in small precincts and code-blocks.
@@ -252,6 +256,15 @@ const (
 	jpxMaxMCCStages  = 32
 	jpxMaxMCOStages  = 16
 )
+
+// errJPXBudget is what a stream gets that asks for more structure or more
+// work than its own size (or, for sample decoding, its declared samples)
+// could justify. It is an error and not a picture decoded as far as the
+// budget went, which would be a picture missing parts with nothing to say
+// so. It wraps errJPX: such a stream is malformed as far as this decoder
+// is concerned.
+var errJPXBudget = fmt.Errorf("%w: it declares more tiles, resolutions or "+
+	"packets than its size can account for", errJPX)
 
 // jpxWorkBudget is the decoder-wide work budget for a codestream of n
 // bytes; parse allows sample decoding jpxWorkPerSample more for each
@@ -350,24 +363,30 @@ func jpxCodestream(data []byte, img *jpxImage) ([]byte, error) {
 
 // jpxBoxes walks a sequence of boxes.
 func jpxBoxes(data []byte, visit func(kind string, body []byte) error) error {
-	for pos := 0; pos+8 <= len(data); {
-		size := int(binary.BigEndian.Uint32(data[pos:]))
+	for pos := 0; pos <= len(data) && 8 <= len(data)-pos; {
+		rawSize := binary.BigEndian.Uint32(data[pos:])
 		kind := string(data[pos+4 : pos+8])
 		head := 8
-		switch size {
+		var size int
+		switch rawSize {
 		case 0:
 			size = len(data) - pos // the last box runs to the end
 		case 1:
-			if pos+16 > len(data) {
+			if 16 > len(data)-pos {
 				return errJPX
 			}
 			long := binary.BigEndian.Uint64(data[pos+8:])
-			if long > uint64(len(data)-pos) {
+			if long < 16 || long > uint64(len(data)-pos) {
 				return errJPX
 			}
 			size, head = int(long), 16
+		default:
+			if rawSize < 8 || uint64(rawSize) > uint64(len(data)-pos) {
+				return errJPX
+			}
+			size = int(rawSize)
 		}
-		if size < head || pos+size > len(data) {
+		if size < head || size > len(data)-pos {
 			return errJPX
 		}
 		if err := visit(kind, data[pos+head:pos+size]); err != nil {
@@ -453,13 +472,19 @@ func jpxHeaderBox(kind string, b []byte, img *jpxImage) {
 		}
 		img.palette, img.palDepth, img.palSigned = pal, depths, signed
 	case "cmap":
-		img.cmap = img.cmap[:0]
+		img.cmap, img.palMapped = img.cmap[:0], img.palMapped[:0]
 		for pos := 0; pos+4 <= len(b); pos += 4 {
-			img.cmap = append(img.cmap, jpxCMapEntry{
+			e := jpxCMapEntry{
 				comp: int(binary.BigEndian.Uint16(b[pos:])),
 				mtyp: b[pos+2],
 				pcol: int(b[pos+3]),
-			})
+			}
+			img.cmap = append(img.cmap, e)
+			col := -1
+			if e.mtyp == 1 {
+				col = e.pcol
+			}
+			img.palMapped = append(img.palMapped, col)
 		}
 	case "cdef":
 		if len(b) < 2 {
@@ -560,27 +585,32 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			return errJPX
 		}
 		index := int(binary.BigEndian.Uint16(cs[pos+4:]))
-		length := int(binary.BigEndian.Uint32(cs[pos+6:]))
-		end := pos + length
-		if length == 0 {
+		rawLen := binary.BigEndian.Uint32(cs[pos+6:])
+		var end int
+		if rawLen == 0 {
 			// The last tile-part may leave its length unsaid and run to
 			// the end of the codestream.
 			end = len(cs)
 			if end >= 2 && binary.BigEndian.Uint16(cs[end-2:]) == jpxEOC {
 				end -= 2
 			}
-		}
-		if index >= d.tilesX*d.tilesY || end > len(cs) || end < pos+14 {
+		} else if uint64(rawLen) > uint64(len(cs)-pos) {
 			// A part that claims more than there is: take what there is.
-			if index >= d.tilesX*d.tilesY || end < pos+14 {
-				return errJPX
-			}
 			end = len(cs)
+		} else {
+			end = pos + int(rawLen)
+		}
+		if index >= d.tilesX*d.tilesY || end < pos+14 {
+			return errJPX
 		}
 		t := d.tiles[index]
 		first := t == nil
 		if first {
-			t = &jpxTile{index: index, params: d.main.clone()}
+			// A tile shares the main header's tables until a tile-part
+			// header of its own changes them: a copy for each of tens of
+			// thousands of tiles would be gigabytes from a stream of a
+			// megabyte.
+			t = &jpxTile{index: index, params: d.main}
 			d.tiles[index] = t
 		}
 		p := pos + 12
@@ -599,6 +629,9 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			}
 			tsegs = append(tsegs, jpxSegment{marker, body})
 			p = next
+		}
+		if len(tsegs) > 0 && !t.ownParams {
+			t.params, t.ownParams = t.params.clone(), true
 		}
 		tpPOC, err := d.applyHeaderPart(&t.params, tsegs, false, first)
 		if err != nil {
@@ -623,10 +656,11 @@ func (d *jpxDecoder) parse(cs []byte) error {
 			if len(d.ppmData) < 4 {
 				return errJPX
 			}
-			n := int(binary.BigEndian.Uint32(d.ppmData))
-			if n > len(d.ppmData)-4 {
+			rawN := binary.BigEndian.Uint32(d.ppmData)
+			if uint64(rawN) > uint64(len(d.ppmData)-4) {
 				return errJPX
 			}
+			n := int(rawN)
 			partPacked = true
 			partHeaders = append([]byte(nil), d.ppmData[4:4+n]...)
 			t.packed = true
@@ -640,7 +674,7 @@ func (d *jpxDecoder) parse(cs []byte) error {
 				data:    append([]byte(nil), partData...),
 				headers: partHeaders,
 				packed:  partPacked,
-				poc:     append([]jpxProgression(nil), t.params.poc...),
+				poc:     t.params.poc[:len(t.params.poc):len(t.params.poc)],
 			})
 		} else if len(tpPOC) > 0 {
 			// ISO/IEC 15444-1 §A.6.6: a POC marker in a subsequent tile-part
@@ -715,19 +749,23 @@ func (d *jpxDecoder) readSIZ(b []byte) error {
 	if len(b) < 36 {
 		return errJPX
 	}
-	u := func(i int) int { return int(binary.BigEndian.Uint32(b[i:])) }
-	d.xsiz, d.ysiz, d.xo, d.yo = u(2), u(6), u(10), u(14)
-	d.xt, d.yt, d.xto, d.yto = u(18), u(22), u(26), u(30)
+	u := func(i int) int64 { return int64(binary.BigEndian.Uint32(b[i:])) }
+	xsiz, ysiz, xo, yo := u(2), u(6), u(10), u(14)
+	xt, yt, xto, yto := u(18), u(22), u(26), u(30)
+	if xsiz > math.MaxInt32 || ysiz > math.MaxInt32 || xo > math.MaxInt32 || yo > math.MaxInt32 ||
+		xt > math.MaxInt32 || yt > math.MaxInt32 || xto > math.MaxInt32 || yto > math.MaxInt32 {
+		return errJPX
+	}
 	n := int(binary.BigEndian.Uint16(b[34:]))
 	if n < 1 || n > jpxMaxComps || len(b) < 36+3*n {
 		return errJPX
 	}
-	w, h := d.xsiz-d.xo, d.ysiz-d.yo
-	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim || w*h*n > jpxMaxSamples {
+	w, h := xsiz-xo, ysiz-yo
+	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim || w*h > jpxMaxSamples/int64(n) {
 		return errJPX
 	}
-	if d.xt <= 0 || d.yt <= 0 || d.xto > d.xo || d.yto > d.yo ||
-		d.xto+d.xt <= d.xo || d.yto+d.yt <= d.yo {
+	if xt <= 0 || yt <= 0 || xto > xo || yto > yo ||
+		xto+xt <= xo || yto+yt <= yo {
 		return errJPX
 	}
 	for i := 0; i < n; i++ {
@@ -742,11 +780,14 @@ func (d *jpxDecoder) readSIZ(b []byte) error {
 		}
 		d.comps = append(d.comps, c)
 	}
-	d.tilesX = jpxCeilDiv(d.xsiz-d.xto, d.xt)
-	d.tilesY = jpxCeilDiv(d.ysiz-d.yto, d.yt)
-	if d.tilesX*d.tilesY > 65535 {
+	tx := (xsiz - xto + xt - 1) / xt
+	ty := (ysiz - yto + yt - 1) / yt
+	if tx <= 0 || ty <= 0 || tx > 65535 || ty > 65535 || tx*ty > 65535 {
 		return errJPX
 	}
+	d.xsiz, d.ysiz, d.xo, d.yo = int(xsiz), int(ysiz), int(xo), int(yo)
+	d.xt, d.yt, d.xto, d.yto = int(xt), int(yt), int(xto), int(yto)
+	d.tilesX, d.tilesY = int(tx), int(ty)
 	d.main.cod = make([]jpxCoding, n)
 	d.main.qcd = make([]jpxQuant, n)
 	d.main.roi = make([]int, n)
@@ -789,6 +830,9 @@ func (d *jpxDecoder) applyHeaderPart(p *jpxParams, segs []jpxSegment, main, firs
 			more, err := d.readPOC(s.body)
 			if err != nil {
 				return nil, err
+			}
+			if len(poc)+len(more) > jpxMaxPOC {
+				return nil, errJPX
 			}
 			poc = append(poc, more...)
 		case jpxPPM:
@@ -887,7 +931,7 @@ func (d *jpxDecoder) readPOC(b []byte) ([]jpxProgression, error) {
 		wide = 2
 	}
 	size := 5 + 2*wide
-	if len(b) == 0 || len(b)%size != 0 {
+	if len(b) == 0 || len(b)%size != 0 || len(b)/size > jpxMaxPOC {
 		return nil, errJPX
 	}
 	comp := func(b []byte) int {

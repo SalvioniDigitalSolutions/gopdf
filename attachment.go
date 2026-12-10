@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -65,6 +66,9 @@ type Attachment struct {
 	Description string
 	// MIMEType is the /Subtype the file specification declares.
 	MIMEType string
+	// AFRelationship is the PDF/A-3 /AFRelationship value (e.g. "Data",
+	// "Alternative", "Source", "Supplement"), when declared on the file spec.
+	AFRelationship string
 	// Size is the declared length in bytes, which is not always the
 	// actual length: Data is the authority.
 	Size int
@@ -103,8 +107,33 @@ func (r *Reader) Attachments() []Attachment {
 	var out []Attachment
 	seen := make(map[int]bool)
 
-	if names, ok := r.resolve(r.Catalog()["Names"]).(Dict); ok {
+	addAF := func(raw any, page int) {
+		if raw == nil {
+			return
+		}
+		var items Array
+		if arr, ok := r.resolve(raw).(Array); ok {
+			items = arr
+		} else {
+			items = Array{raw}
+		}
+		for _, item := range items {
+			if ref, isRef := item.(Ref); isRef && seen[ref.Num] {
+				continue
+			}
+			if a, ok := r.attachment(item, page); ok {
+				markSeen(seen, item)
+				out = append(out, a)
+			}
+		}
+	}
+
+	cat := r.Catalog()
+	if names, ok := r.resolve(cat["Names"]).(Dict); ok {
 		for _, e := range r.nameTree(names["EmbeddedFiles"], 0) {
+			if ref, isRef := e.value.(Ref); isRef && seen[ref.Num] {
+				continue
+			}
 			if a, ok := r.attachment(e.value, -1); ok {
 				if a.Name == "" {
 					a.Name = e.key
@@ -114,7 +143,9 @@ func (r *Reader) Attachments() []Attachment {
 			}
 		}
 	}
+	addAF(cat["AF"], -1)
 	for page := 0; page < len(r.pages); page++ {
+		addAF(r.pages[page].dict["AF"], page)
 		annots, ok := r.resolve(r.pages[page].dict["Annots"]).(Array)
 		if !ok {
 			continue
@@ -124,10 +155,11 @@ func (r *Reader) Attachments() []Attachment {
 			if !ok || r.resolve(d["Subtype"]) != Name("FileAttachment") {
 				continue
 			}
+			if ref, isRef := d["FS"].(Ref); isRef && seen[ref.Num] {
+				continue // already listed in the collection or /AF
+			}
 			if a, ok := r.attachment(d["FS"], page); ok {
-				if ref, isRef := d["FS"].(Ref); isRef && seen[ref.Num] {
-					continue // already listed in the collection
-				}
+				markSeen(seen, d["FS"])
 				out = append(out, a)
 			}
 		}
@@ -143,11 +175,17 @@ func markSeen(seen map[int]bool, v any) {
 
 // attachment reads one file specification.
 func (r *Reader) attachment(v any, page int) (Attachment, bool) {
-	spec, ok := r.resolve(v).(Dict)
+	return r.attachmentWith(v, page, r.resolve)
+}
+
+// attachmentWith reads one file specification, resolving references
+// through resolve (an Updater passes one that sees its pending objects).
+func (r *Reader) attachmentWith(v any, page int, resolve func(any) any) (Attachment, bool) {
+	spec, ok := resolve(v).(Dict)
 	if !ok {
 		return Attachment{}, false
 	}
-	ef, ok := r.resolve(spec["EF"]).(Dict)
+	ef, ok := resolve(spec["EF"]).(Dict)
 	if !ok {
 		return Attachment{}, false
 	}
@@ -155,7 +193,7 @@ func (r *Reader) attachment(v any, page int) (Attachment, bool) {
 	// named for other systems.
 	var stm *rawStream
 	for _, key := range []Name{"F", "UF", "DOS", "Mac", "Unix"} {
-		if s, ok := r.resolve(ef[key]).(*rawStream); ok {
+		if s, ok := resolve(ef[key]).(*rawStream); ok {
 			stm = s
 			break
 		}
@@ -168,41 +206,44 @@ func (r *Reader) attachment(v any, page int) (Attachment, bool) {
 		a.ref = ref
 	}
 	for _, key := range []Name{"UF", "F", "Desc"} {
-		if s, ok := r.resolve(spec[key]).(String); ok && key != "Desc" && a.Name == "" {
+		if s, ok := resolve(spec[key]).(String); ok && key != "Desc" && a.Name == "" {
 			a.Name = decodeTextString(s)
 		}
 	}
-	if s, ok := r.resolve(spec["Desc"]).(String); ok {
+	if s, ok := resolve(spec["Desc"]).(String); ok {
 		a.Description = decodeTextString(s)
 	}
-	if s, ok := r.resolve(stm.dict["Subtype"]).(Name); ok {
+	if rel, ok := resolve(spec["AFRelationship"]).(Name); ok {
+		a.AFRelationship = string(rel)
+	}
+	if s, ok := resolve(stm.dict["Subtype"]).(Name); ok {
 		a.MIMEType = unescapeName(string(s))
 	}
-	if params, ok := r.resolve(stm.dict["Params"]).(Dict); ok {
-		if n, ok := toInt(r.resolve(params["Size"])); ok {
+	if params, ok := resolve(stm.dict["Params"]).(Dict); ok {
+		if n, ok := toInt(resolve(params["Size"])); ok {
 			a.Size = n
 		}
-		if s, ok := r.resolve(params["CreationDate"]).(String); ok {
+		if s, ok := resolve(params["CreationDate"]).(String); ok {
 			a.Created = parsePDFDate(string(s))
 		}
-		if s, ok := r.resolve(params["ModDate"]).(String); ok {
+		if s, ok := resolve(params["ModDate"]).(String); ok {
 			a.Modified = parsePDFDate(string(s))
 		}
 	}
 	if a.Size == 0 {
-		if n, ok := toInt(r.resolve(stm.dict["Length"])); ok {
+		if n, ok := toInt(resolve(stm.dict["Length"])); ok {
 			a.Size = n
 		}
 	}
-	if rfDict, ok := r.resolve(spec["RF"]).(Dict); ok {
+	if rfDict, ok := resolve(spec["RF"]).(Dict); ok {
 		for _, key := range []Name{"UF", "F", "DOS", "Mac", "Unix"} {
-			arr, ok := r.resolve(rfDict[key]).(Array)
+			arr, ok := resolve(rfDict[key]).(Array)
 			if !ok {
 				continue
 			}
 			for i := 0; i+1 < len(arr); i += 2 {
-				name, _ := r.resolve(arr[i]).(String)
-				rs, ok := r.resolve(arr[i+1]).(*rawStream)
+				name, _ := resolve(arr[i]).(String)
+				rs, ok := resolve(arr[i+1]).(*rawStream)
 				if !ok {
 					continue
 				}
@@ -215,17 +256,17 @@ func (r *Reader) attachment(v any, page int) (Attachment, bool) {
 			break
 		}
 	}
-	if ciDict, ok := r.resolve(spec["CI"]).(Dict); ok && len(ciDict) > 0 {
+	if ciDict, ok := resolve(spec["CI"]).(Dict); ok && len(ciDict) > 0 {
 		ci := make(map[string]any)
 		for _, k := range sortedKeys(ciDict) {
 			if k == "Type" {
 				continue
 			}
-			v := r.resolve(ciDict[k])
+			v := resolve(ciDict[k])
 			// Subitem dictionary << /Type /CollectionSubitem /D ... /P ... >>
 			if sub, isDict := v.(Dict); isDict {
 				if dVal, hasD := sub["D"]; hasD {
-					v = r.resolve(dVal)
+					v = resolve(dVal)
 				}
 			}
 			switch tv := v.(type) {
@@ -397,6 +438,7 @@ type pendingAttachment struct {
 	name           string
 	description    string
 	mimeType       string
+	afRelationship string
 	data           []byte
 	relatedFiles   []RelatedFileInput
 	collectionItem map[string]any
@@ -445,6 +487,32 @@ func (d *Document) AttachWithOptions(name string, data []byte, opts AttachmentOp
 	return nil
 }
 
+// AttachAssociatedFile embeds a PDF/A-3 associated file (ISO 19005-3 /AF) in
+// the document being built, recording its MIME type (/Subtype on the
+// /EmbeddedFile stream) and relationship (/AFRelationship on the /Filespec,
+// e.g. "Data", "Alternative", "Source", "Supplement", or "Unspecified").
+func (d *Document) AttachAssociatedFile(name, description, mimeType, relationship string, data []byte) error {
+	if name == "" {
+		return errors.New("gopdf: an attachment needs a name")
+	}
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	relationship = strings.TrimSpace(relationship)
+	if relationship == "" {
+		relationship = "Unspecified"
+	}
+	d.attachments = append(d.attachments, pendingAttachment{
+		name:           name,
+		description:    description,
+		mimeType:       mimeType,
+		afRelationship: relationship,
+		data:           append([]byte(nil), data...),
+	})
+	return nil
+}
+
 func collectionItemToDict(ci map[string]any) Dict {
 	if len(ci) == 0 {
 		return nil
@@ -474,12 +542,20 @@ func collectionItemToDict(ci map[string]any) Dict {
 
 // buildAttachments turns the pending files into objects and returns the
 // name tree that lists them, or nil if there are none.
+func (d *Document) buildAttachments() any {
+	tree, _ := d.buildAttachmentsWithAF()
+	return tree
+}
+
+// buildAttachmentsWithAF turns the pending files into objects and returns
+// both the EmbeddedFiles name tree and the /AF array of associated file
+// specification references (nil when none declare an /AFRelationship).
 //
 // It runs before object numbers are handed out, since everything it adds
 // goes into the same pool the rest of the document's copied objects use.
-func (d *Document) buildAttachments() any {
+func (d *Document) buildAttachmentsWithAF() (tree any, af Array) {
 	if len(d.attachments) == 0 {
-		return nil
+		return nil, nil
 	}
 	type encodedAttach struct {
 		keyBytes []byte
@@ -499,15 +575,27 @@ func (d *Document) buildAttachments() any {
 	}
 	sort.Slice(items, func(i, j int) bool { return bytes.Compare(items[i].keyBytes, items[j].keyBytes) < 0 })
 
+	modTime := d.CreationDate
+	if modTime.IsZero() {
+		modTime = time.Now().UTC()
+	}
+	modDateStr := String(strings.Trim(pdfDate(modTime), "()"))
+
 	flat := make(Array, 0, len(items)*2)
 	for _, it := range items {
 		f := it.pa
+		params := Dict{"Size": int64(len(f.data))}
 		stmDict := Dict{
 			"Type":   Name("EmbeddedFile"),
-			"Params": Dict{"Size": int64(len(f.data))},
+			"Params": params,
 		}
 		if f.mimeType != "" {
+			// writeName encodes "/" as "#2F" per ISO 32000-1 §7.3.5.
 			stmDict["Subtype"] = Name(f.mimeType)
+		}
+		if f.afRelationship != "" {
+			// A PDF/A-3 associated file records when it was last changed.
+			params["ModDate"] = modDateStr
 		}
 		stream := rawRef(len(d.raw))
 		d.raw = append(d.raw, &rawStream{
@@ -522,6 +610,9 @@ func (d *Document) buildAttachments() any {
 		}
 		if f.description != "" {
 			spec["Desc"] = String(textStringBytes(f.description))
+		}
+		if f.afRelationship != "" {
+			spec["AFRelationship"] = Name(f.afRelationship)
 		}
 		if len(f.relatedFiles) > 0 {
 			rfArr := make(Array, 0, len(f.relatedFiles)*2)
@@ -545,10 +636,13 @@ func (d *Document) buildAttachments() any {
 		specRef := rawRef(len(d.raw))
 		d.raw = append(d.raw, spec)
 		flat = append(flat, String(it.keyBytes), specRef)
+		if f.afRelationship != "" {
+			af = append(af, specRef)
+		}
 	}
-	tree := rawRef(len(d.raw))
+	treeRef := rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{"Names": flat})
-	return tree
+	return treeRef, af
 }
 
 // Attach adds a file to an existing document, appended incrementally.
@@ -685,28 +779,91 @@ func (u *Updater) buildFilespecOpts(name string, data []byte, opts AttachmentOpt
 	return u.AddObject(spec)
 }
 
+// pendingAttachmentInfo reads one file specification, consulting pending
+// objects created in this Updater as well as the underlying Reader.
+func (u *Updater) pendingAttachmentInfo(v any, page int) (Attachment, bool) {
+	a, ok := u.r.attachmentWith(v, page, u.resolveForEdit)
+	if ok && a.Size == 0 && a.stream != nil {
+		// A stream this update created has no /Length until it is written.
+		a.Size = len(a.stream.data)
+	}
+	return a, ok
+}
+
+// workingCatalog returns the catalog dictionary including any pending edits
+// made in this Updater.
+func (u *Updater) workingCatalog() Dict {
+	cat := u.r.Catalog()
+	if pending, ok := u.changed[refNumOr(u.r.trailer["Root"])].(Dict); ok {
+		return pending
+	}
+	return cat
+}
+
 // RemoveAttachments takes files out of a document.
 //
-// It returns how many it removed. The file specifications are emptied
-// rather than merely unlinked from the collection, because an object a
-// document no longer points at is still an object in the file: an
-// incremental update appends, and what it stops referring to is still
-// there to be found.
+// It returns how many it removed. The file specifications and their underlying
+// embedded file streams are emptied rather than merely unlinked from the
+// collection, because an object a document no longer points at is still an
+// object in the file: an incremental update appends, and what it stops
+// referring to is still there to be found.
 func (u *Updater) RemoveAttachments(drop func(Attachment) bool) (int, error) {
-	list := u.r.Attachments()
-	if len(list) == 0 {
-		return 0, nil
-	}
-	removed := 0
-	kept := make([]nameTreeEntry, 0, len(list))
-	dropped := make(map[int]bool)
-
-	entries, err := u.nameTree(u.attachmentTreeRef())
+	treeEntries, err := u.currentAttachmentNames()
 	if err != nil {
 		return 0, err
 	}
-	for _, e := range entries {
-		a, ok := u.r.attachment(e.value, -1)
+	cat := u.workingCatalog()
+	hasAF := cat != nil && cat["AF"] != nil
+	if !hasAF {
+		for page := 0; page < len(u.r.pages); page++ {
+			pageNum, _ := u.r.pageObjectNumber(page)
+			pd := u.pageDict(pageNum, page)
+			if pd != nil && pd["AF"] != nil {
+				hasAF = true
+				break
+			}
+		}
+	}
+	if len(u.r.Attachments()) == 0 && len(treeEntries) == 0 && !hasAF {
+		return 0, nil
+	}
+
+	removed := 0
+	kept := make([]nameTreeEntry, 0, len(treeEntries))
+	droppedSpecs := make(map[int]bool)
+	droppedStreams := make(map[int]bool)
+
+	recordDrop := func(v any) {
+		if ref, ok := v.(Ref); ok && ref.Num > 0 {
+			droppedSpecs[ref.Num] = true
+		}
+		spec, ok := u.resolveForEdit(v).(Dict)
+		if !ok {
+			return
+		}
+		if ef, ok := u.resolveForEdit(spec["EF"]).(Dict); ok {
+			for _, k := range sortedKeys(ef) {
+				if sRef, ok := ef[k].(Ref); ok && sRef.Num > 0 {
+					droppedStreams[sRef.Num] = true
+				}
+			}
+		}
+		// Related files (/RF) travel with the file and go with it.
+		if rf, ok := u.resolveForEdit(spec["RF"]).(Dict); ok {
+			for _, k := range sortedKeys(rf) {
+				arr, _ := u.resolveForEdit(rf[k]).(Array)
+				for i := 1; i < len(arr); i += 2 {
+					if sRef, ok := arr[i].(Ref); ok && sRef.Num > 0 {
+						droppedStreams[sRef.Num] = true
+					}
+				}
+			}
+		}
+	}
+
+	treeChanged := false
+	for _, e := range treeEntries {
+		a, ok := u.pendingAttachmentInfo(e.value, -1)
 		if !ok {
 			kept = append(kept, e)
 			continue
@@ -718,32 +875,100 @@ func (u *Updater) RemoveAttachments(drop func(Attachment) bool) (int, error) {
 			kept = append(kept, e)
 			continue
 		}
-		removed++
-		markDropped(dropped, e.value)
+		if ref, isRef := e.value.(Ref); !isRef || !droppedSpecs[ref.Num] {
+			removed++
+		}
+		treeChanged = true
+		recordDrop(e.value)
 	}
 
-	// The page annotations that carry their own file.
+	filterAF := func(raw any, page int) (Array, bool) {
+		if raw == nil {
+			return nil, false
+		}
+		var items Array
+		if arr, ok := u.resolveForEdit(raw).(Array); ok {
+			items = arr
+		} else {
+			items = Array{raw}
+		}
+		var keep Array
+		changed := false
+		for _, item := range items {
+			if ref, isRef := item.(Ref); isRef && droppedSpecs[ref.Num] {
+				changed = true
+				continue
+			}
+			a, ok := u.pendingAttachmentInfo(item, page)
+			if !ok {
+				keep = append(keep, item)
+				continue
+			}
+			if drop != nil && !drop(a) {
+				keep = append(keep, item)
+				continue
+			}
+			removed++
+			changed = true
+			recordDrop(item)
+		}
+		return keep, changed
+	}
+
+	if cat != nil {
+		if keepAF, changed := filterAF(cat["AF"], -1); changed {
+			var nextVal any
+			if len(keepAF) > 0 {
+				nextVal = keepAF
+			}
+			if err := u.SetCatalogEntry("AF", nextVal); err != nil {
+				return removed, err
+			}
+		}
+	}
+
+	// Page-level /AF arrays and file attachment annotations.
 	for page := 0; page < len(u.r.pages); page++ {
-		annots, ok := u.r.resolve(u.r.pages[page].dict["Annots"]).(Array)
+		pageNum, _ := u.r.pageObjectNumber(page)
+		pd := u.pageDict(pageNum, page)
+		if pd == nil {
+			continue
+		}
+		if keepAF, changed := filterAF(pd["AF"], page); changed {
+			var nextVal any
+			if len(keepAF) > 0 {
+				nextVal = keepAF
+			}
+			if err := u.SetPageEntry(page, "AF", nextVal); err != nil {
+				return removed, err
+			}
+		}
+		annots, ok := u.resolveForEdit(pd["Annots"]).(Array)
 		if !ok {
 			continue
 		}
 		var keep Array
 		changed := false
 		for _, entry := range annots {
-			d, ok := u.r.resolve(entry).(Dict)
-			if !ok || u.r.resolve(d["Subtype"]) != Name("FileAttachment") {
+			d, ok := u.resolveForEdit(entry).(Dict)
+			if !ok || u.resolveForEdit(d["Subtype"]) != Name("FileAttachment") {
 				keep = append(keep, entry)
 				continue
 			}
-			a, ok := u.r.attachment(d["FS"], page)
-			if !ok || (drop != nil && !drop(a)) {
-				keep = append(keep, entry)
-				continue
+			alreadyDropped := false
+			if ref, isRef := d["FS"].(Ref); isRef && droppedSpecs[ref.Num] {
+				alreadyDropped = true
 			}
-			removed++
+			if !alreadyDropped {
+				a, ok := u.pendingAttachmentInfo(d["FS"], page)
+				if !ok || (drop != nil && !drop(a)) {
+					keep = append(keep, entry)
+					continue
+				}
+				removed++
+			}
 			changed = true
-			markDropped(dropped, d["FS"])
+			recordDrop(d["FS"])
 		}
 		if changed {
 			if err := u.SetPageEntry(page, "Annots", keep); err != nil {
@@ -755,40 +980,44 @@ func (u *Updater) RemoveAttachments(drop func(Attachment) bool) (int, error) {
 		return 0, nil
 	}
 
-	// Emptying the specifications is what actually removes the bytes.
-	for num := range dropped {
+	// Emptying the specifications and underlying embedded file streams clears
+	// their live references in the latest revision.
+	for num := range droppedStreams {
+		if err := u.SetObject(Ref{Num: num}, NewStream(Dict{"Type": Name("EmbeddedFile")}, nil)); err != nil {
+			return removed, fmt.Errorf("gopdf: removing embedded stream %d: %w", num, err)
+		}
+	}
+	for num := range droppedSpecs {
 		if err := u.SetObject(Ref{Num: num}, Dict{"Type": Name("Filespec")}); err != nil {
 			return removed, fmt.Errorf("gopdf: removing attachment %d: %w", num, err)
 		}
 	}
-	type encodedKept struct {
-		keyBytes []byte
-		value    any
+	if treeChanged {
+		// The collection is a name tree, sorted by encoded key bytes.
+		type encodedKept struct {
+			keyBytes []byte
+			value    any
+		}
+		sortedKept := make([]encodedKept, 0, len(kept))
+		for _, e := range kept {
+			sortedKept = append(sortedKept, encodedKept{keyBytes: textStringBytes(e.key), value: e.value})
+		}
+		sort.Slice(sortedKept, func(i, j int) bool { return bytes.Compare(sortedKept[i].keyBytes, sortedKept[j].keyBytes) < 0 })
+		flat := make(Array, 0, len(sortedKept)*2)
+		for _, e := range sortedKept {
+			flat = append(flat, String(e.keyBytes), e.value)
+		}
+		var tree any
+		if len(flat) > 0 {
+			tree = u.AddObject(Dict{"Names": flat})
+		}
+		names := u.namesWith("EmbeddedFiles", tree)
+		if len(names) == 0 {
+			return removed, u.SetCatalogEntry("Names", nil)
+		}
+		return removed, u.SetCatalogEntry("Names", names)
 	}
-	sortedKept := make([]encodedKept, 0, len(kept))
-	for _, e := range kept {
-		sortedKept = append(sortedKept, encodedKept{keyBytes: textStringBytes(e.key), value: e.value})
-	}
-	sort.Slice(sortedKept, func(i, j int) bool { return bytes.Compare(sortedKept[i].keyBytes, sortedKept[j].keyBytes) < 0 })
-	flat := make(Array, 0, len(sortedKept)*2)
-	for _, e := range sortedKept {
-		flat = append(flat, String(e.keyBytes), e.value)
-	}
-	var tree any
-	if len(flat) > 0 {
-		tree = u.AddObject(Dict{"Names": flat})
-	}
-	names := u.namesWith("EmbeddedFiles", tree)
-	if len(names) == 0 {
-		return removed, u.SetCatalogEntry("Names", nil)
-	}
-	return removed, u.SetCatalogEntry("Names", names)
-}
-
-func markDropped(dropped map[int]bool, v any) {
-	if ref, ok := v.(Ref); ok {
-		dropped[ref.Num] = true
-	}
+	return removed, nil
 }
 
 // namesWith returns the catalog's /Names dictionary with one entry set,

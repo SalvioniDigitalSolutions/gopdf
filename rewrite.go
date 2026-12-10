@@ -1,6 +1,7 @@
 package gopdf
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -235,14 +236,17 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 // version returns the version to stamp on the rewritten file, never
 // lower than the source claimed.
 func (rw *rewriter) version() string {
-	v := "1.7"
-	hdr := rw.r.headBytes(16)
-	if len(hdr) >= 8 {
-		if got := string(hdr[5:8]); got >= "1.0" && got <= "2.9" {
-			v = got
+	// The header may follow leading junk (common readers accept it
+	// anywhere in the first 1024 bytes), so search for it rather than
+	// assume offset 0.
+	hdr := rw.r.headBytes(1024)
+	if idx := bytes.Index(hdr, []byte("%PDF-")); idx >= 0 && idx+8 <= len(hdr) {
+		v := hdr[idx+5 : idx+8]
+		if (v[0] == '1' || v[0] == '2') && v[1] == '.' && v[2] >= '0' && v[2] <= '9' {
+			return string(v)
 		}
 	}
-	return v
+	return "1.7"
 }
 
 // writeXref emits a classic cross-reference table. Objects that are gone

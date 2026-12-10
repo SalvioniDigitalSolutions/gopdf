@@ -23,6 +23,10 @@ type strokeStyle struct {
 	miterLimit float64
 	dash       []float64
 	dashPhase  float64
+	// canvasDiag is the diagonal of the picture being drawn, in device
+	// units, where it is known: no part of a segment longer than it can
+	// be seen, which is what sizes the work a dash pattern may take.
+	canvasDiag float64
 }
 
 // strokeOutline returns the region a stroke covers, ready to be filled
@@ -273,36 +277,60 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 	for _, d := range pattern {
 		total += d
 	}
-	if total <= 0 {
+	if math.IsNaN(total) || math.IsInf(total, 0) || total < 0.25 {
 		return p.subs
+	}
+	phase := st.dashPhase
+	if math.IsNaN(phase) || math.IsInf(phase, 0) {
+		return p.subs
+	}
+	if phase > 0 {
+		cycle := total
+		if len(pattern)%2 == 1 {
+			cycle *= 2
+		}
+		phase = math.Mod(phase, cycle)
 	}
 
-	const maxDashSegments = 100000
-	// A pattern so fine against the path that it would cut it into more
-	// dashes than the cap is finer than anything a pixel can show. Cutting
-	// up to the cap and dropping the rest left the far part of the line
-	// undrawn; the line is drawn whole instead.
-	pathLen := 0.0
+	// The pattern is walked a step at a time, so the steps are bounded.
+	// Every step of a segment as long as the picture is wide may be one
+	// that shows, so the allowance is what the path's own segments need,
+	// each counted at most a picture's diagonal long; with no picture to
+	// measure by, a fixed allowance.
+	//
+	// A path that needs more steps than that — a pattern finer against
+	// the path than anything a pixel can show, or a segment running far
+	// off the picture — is drawn whole rather than dashed. Cutting up to
+	// the allowance and dropping the rest left the far part of the line
+	// undrawn.
+	maxDashSegments := 100000
+	need, seen := 0.0, 0.0
 	for _, s := range p.subs {
-		for i := 1; i < len(s.pts); i++ {
-			if l := math.Hypot(s.pts[i].x-s.pts[i-1].x, s.pts[i].y-s.pts[i-1].y); isFinite(l) {
-				pathLen += l
-			}
+		n := len(s.pts)
+		if s.closed && n > 1 {
+			n++ // the closing segment
 		}
-		if s.closed && len(s.pts) > 1 {
-			if l := math.Hypot(s.pts[0].x-s.pts[len(s.pts)-1].x, s.pts[0].y-s.pts[len(s.pts)-1].y); isFinite(l) {
-				pathLen += l
+		for i := 1; i < n; i++ {
+			a, b := s.pts[i-1], s.pts[i%len(s.pts)]
+			l := math.Hypot(b.x-a.x, b.y-a.y)
+			if !isFinite(l) {
+				continue
+			}
+			need += (l/total + 2) * float64(len(pattern))
+			if st.canvasDiag > 0 {
+				seen += (math.Min(l, st.canvasDiag)/total + 2) * float64(len(pattern))
 			}
 		}
 	}
-	if pathLen*float64(len(pattern))/(2*total) > maxDashSegments {
+	if seen > float64(maxDashSegments) {
+		maxDashSegments = int(math.Min(seen, 1<<26))
+	}
+	if need > float64(maxDashSegments) {
 		return p.subs
 	}
+	dashSteps := 0
 	var out []subpath
 	for _, s := range p.subs {
-		if len(out) >= maxDashSegments {
-			break
-		}
 		pts := dedupe(s.pts)
 		if s.closed && len(pts) > 1 && pts[0] != pts[len(pts)-1] {
 			pts = append(pts, pts[0])
@@ -310,19 +338,23 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 		if len(pts) < 2 {
 			continue
 		}
-		idx, on, left := dashStart(pattern, st.dashPhase)
+		idx, on, left := dashStart(pattern, phase)
 		var cur []point
 		if on {
 			cur = []point{pts[0]}
 		}
-		for i := 1; i < len(pts) && len(out) < maxDashSegments; i++ {
+		for i := 1; i < len(pts); i++ {
 			a, b := pts[i-1], pts[i]
 			segLen := math.Hypot(b.x-a.x, b.y-a.y)
-			if math.IsNaN(segLen) || math.IsInf(segLen, 0) || segLen <= 0 {
+			if math.IsNaN(segLen) || math.IsInf(segLen, 0) || segLen <= 1e-9 {
 				continue
 			}
 			pos := 0.0
-			for segLen-pos > 1e-9 && len(out) < maxDashSegments {
+			for segLen-pos > 1e-9 {
+				dashSteps++
+				if dashSteps > maxDashSegments {
+					return p.subs
+				}
 				if left <= 1e-9 {
 					// A dash of no length (§8.4.3.6): under a round or
 					// square cap it is a dot, so it is kept as a single

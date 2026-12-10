@@ -25,6 +25,7 @@ type jpxTile struct {
 	headers        []byte
 	packed         bool
 	parts          []jpxTilePart
+	ownParams      bool // params is the tile's own copy, not the main header's
 	hdr            *jpxBits
 	x0, y0, x1, y1 int
 	comps          []*jpxTileComp
@@ -118,9 +119,7 @@ func (d *jpxDecoder) tileBudget(t *jpxTile) int {
 	if d.tilesX <= 0 {
 		return jpxMaxPartBytes
 	}
-	p, q := t.index%d.tilesX, t.index/d.tilesX
-	x0, y0 := max(d.xto+p*d.xt, d.xo), max(d.yto+q*d.yt, d.yo)
-	x1, y1 := min(d.xto+(p+1)*d.xt, d.xsiz), min(d.yto+(q+1)*d.yt, d.ysiz)
+	x0, y0, x1, y1 := d.tileRect(t.index)
 	samples := 0
 	for _, c := range d.comps {
 		if c.dx <= 0 || c.dy <= 0 {
@@ -136,12 +135,30 @@ func (d *jpxDecoder) tileBudget(t *jpxTile) int {
 	return min(max(b, jpxMaxPartBytes), jpxMaxTileBytes)
 }
 
+// tileRect is the area of the picture's grid that tile index covers.
+// It is worked out in 64 bits: a tile's far edge, before it is held to
+// the picture's, need not fit in an int on every platform.
+func (d *jpxDecoder) tileRect(index int) (x0, y0, x1, y1 int) {
+	p, q := int64(index%d.tilesX), int64(index/d.tilesX)
+	tx0, ty0 := int64(d.xto)+p*int64(d.xt), int64(d.yto)+q*int64(d.yt)
+	tx1, ty1 := tx0+int64(d.xt), ty0+int64(d.yt)
+	if tx0 < int64(d.xo) {
+		tx0 = int64(d.xo)
+	}
+	if ty0 < int64(d.yo) {
+		ty0 = int64(d.yo)
+	}
+	if tx1 > int64(d.xsiz) {
+		tx1 = int64(d.xsiz)
+	}
+	if ty1 > int64(d.ysiz) {
+		ty1 = int64(d.ysiz)
+	}
+	return int(tx0), int(ty0), int(tx1), int(ty1)
+}
+
 func (d *jpxDecoder) layout(t *jpxTile) error {
-	p, q := t.index%d.tilesX, t.index/d.tilesX
-	t.x0 = max(d.xto+p*d.xt, d.xo)
-	t.y0 = max(d.yto+q*d.yt, d.yo)
-	t.x1 = min(d.xto+(p+1)*d.xt, d.xsiz)
-	t.y1 = min(d.yto+(q+1)*d.yt, d.ysiz)
+	t.x0, t.y0, t.x1, t.y1 = d.tileRect(t.index)
 
 	for ci, c := range d.comps {
 		cod, quant := t.params.cod[ci], t.params.qcd[ci]
@@ -159,10 +176,10 @@ func (d *jpxDecoder) layout(t *jpxTile) error {
 			// many levels declares millions of them in a few bytes.
 			const perRes, perBand = 160, 112
 			if !d.spend((perRes + 3*perBand) / jpxWorkBytes) {
-				return errJPX
+				return errJPXBudget
 			}
 			if d.budget -= perRes + 3*perBand; d.budget < 0 {
-				return errJPX
+				return errJPXBudget
 			}
 			sh := uint(cod.levels - r)
 			res := &jpxRes{
@@ -267,14 +284,14 @@ func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int
 	}
 	perPrecinct := 64 + len(res.bands)*96
 	if res.pw > d.budget/perPrecinct/res.ph {
-		return errJPX
+		return errJPXBudget
 	}
 	n := res.pw * res.ph
 	if d.budget -= n * perPrecinct; d.budget < 0 {
-		return errJPX
+		return errJPXBudget
 	}
 	if !d.spend(n * perPrecinct / jpxWorkBytes) {
-		return errJPX
+		return errJPXBudget
 	}
 	// A precinct is a square of the resolution; in a sub-band above the
 	// lowest it is half that on a side, the band being half the size.
@@ -302,15 +319,18 @@ func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int
 				pb.cw = jpxCeilPow2(x1, cbx) - bx0
 				pb.ch = jpxCeilPow2(y1, cby) - by0
 				const perBlock = 112 // jpxBlock + tag-tree nodes
-				if pb.cw <= 0 || pb.ch <= 0 || d.budget < 128 || pb.cw > (d.budget-128)/perBlock/pb.ch {
+				if pb.cw <= 0 || pb.ch <= 0 {
 					return errJPX
+				}
+				if d.budget < 128 || pb.cw > (d.budget-128)/perBlock/pb.ch {
+					return errJPXBudget
 				}
 				nb := pb.cw * pb.ch
 				if d.budget -= 128 + nb*perBlock; d.budget < 0 {
-					return errJPX
+					return errJPXBudget
 				}
 				if !d.spend(nb * perBlock / jpxWorkBytes) {
-					return errJPX
+					return errJPXBudget
 				}
 				pb.blocks = make([]jpxBlock, nb)
 				for k := range pb.blocks {

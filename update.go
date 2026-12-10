@@ -738,7 +738,7 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 			ow.str("endobj\n")
 			continue
 		}
-		switch v := u.changed[num].(type) {
+		switch v := u.withLiveGens(u.changed[num], 0).(type) {
 		case *rawStream:
 			if err := writeRawStream(v); err != nil {
 				return ow.n, err
@@ -804,6 +804,45 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		return ow.n, err
 	}
 	return ow.n, ow.err
+}
+
+// withLiveGens is a safety net under refFor: it returns v with every
+// generation-0 reference to an existing object rewritten to the generation
+// that object is written under (objGen). A reference the update builds
+// itself without refFor says generation 0, and an existing object kept at
+// its own generation would otherwise be named by a reference that misses
+// (Poppler and qpdf then resolve it to null). A reference carrying some
+// other mismatched generation is left alone: it came from the source and
+// was already stale there (ISO 32000-1 §7.3.10), so it must not be
+// resurrected.
+func (u *Updater) withLiveGens(v any, depth int) any {
+	if depth > maxCopyDepth {
+		return v
+	}
+	switch t := v.(type) {
+	case Ref:
+		if t.Gen == 0 {
+			if g := u.objGen(t.Num); g != 0 {
+				return Ref{Num: t.Num, Gen: g}
+			}
+		}
+		return t
+	case Dict:
+		out := make(Dict, len(t))
+		for k, e := range t {
+			out[k] = u.withLiveGens(e, depth+1)
+		}
+		return out
+	case Array:
+		out := make(Array, len(t))
+		for i, e := range t {
+			out[i] = u.withLiveGens(e, depth+1)
+		}
+		return out
+	case *rawStream:
+		return &rawStream{dict: u.withLiveGens(t.dict, depth+1).(Dict), data: t.data}
+	}
+	return v
 }
 
 // writeXref appends the cross-reference section for the update, in the
@@ -879,6 +918,14 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 	sort.Ints(entries)
 	offsets[streamNum] = xrefOffset
 
+	w2 := 4
+	for _, num := range entries {
+		if offsets[num] > 0xFFFFFFFF {
+			w2 = 8
+			break
+		}
+	}
+
 	var data bytes.Buffer
 	var index strings.Builder
 	for i := 0; i < len(entries); {
@@ -888,13 +935,15 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 		}
 		fmt.Fprintf(&index, "%d %d ", entries[i], j-i+1)
 		for k := i; k <= j; k++ {
-			off := offsets[entries[k]]
-			gen := u.objGen(entries[k])
-			data.Write([]byte{
-				1,
-				byte(off >> 24), byte(off >> 16), byte(off >> 8), byte(off),
-				byte(gen >> 8), byte(gen),
-			})
+			num := entries[k]
+			off := uint64(offsets[num])
+			gen := u.objGen(num)
+			data.WriteByte(1)
+			for shift := (w2 - 1) * 8; shift >= 0; shift -= 8 {
+				data.WriteByte(byte(off >> uint(shift)))
+			}
+			data.WriteByte(byte(gen >> 8))
+			data.WriteByte(byte(gen))
 		}
 		i = j + 1
 	}
@@ -907,8 +956,9 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 	}
 
 	ow.obj = streamNum
-	ow.printf("%d 0 obj\n<< /Type /XRef /W [1 4 2] /Index [%s] /Size %d",
-		streamNum, strings.TrimSpace(index.String()), size)
+	ow.gen = 0
+	ow.printf("%d 0 obj\n<< /Type /XRef /W [1 %d 2] /Index [%s] /Size %d",
+		streamNum, w2, strings.TrimSpace(index.String()), size)
 	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
 	if rootRef != nil {
 		ow.str(" /Root ")

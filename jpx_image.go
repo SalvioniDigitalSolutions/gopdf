@@ -144,6 +144,11 @@ func (j *jpxImage) resolveChannels(chans []jpxChannel) (colours []int, alpha int
 }
 
 func (j *jpxImage) rawUnsigned(ch jpxChannel, i int) int64 {
+	// Past 38 bits (more than any box or marker can declare) the shifts
+	// below would overflow.
+	if ch.depth <= 0 || ch.depth > 38 {
+		return 0
+	}
 	var v int64
 	if ch.palCol >= 0 {
 		idx := int(j.planes[ch.comp][i])
@@ -154,11 +159,8 @@ func (j *jpxImage) rawUnsigned(ch jpxChannel, i int) int64 {
 	} else {
 		v = int64(j.planes[ch.comp][i])
 	}
-	if ch.signed && ch.depth > 0 {
+	if ch.signed {
 		v += int64(1) << uint(ch.depth-1)
-	}
-	if ch.depth <= 0 {
-		return 0
 	}
 	top := int64(1)<<uint(ch.depth) - 1
 	if v < 0 {
@@ -171,7 +173,7 @@ func (j *jpxImage) rawUnsigned(ch jpxChannel, i int) int64 {
 }
 
 func (j *jpxImage) chanAt8(ch jpxChannel, i int) uint8 {
-	if ch.depth <= 0 {
+	if ch.depth <= 0 || ch.depth > 38 {
 		return 0
 	}
 	v := j.rawUnsigned(ch, i)
@@ -425,7 +427,7 @@ func mathPow18(v float64) float64 {
 
 func clampByte(v float64) uint8 {
 	switch {
-	case v <= 0:
+	case math.IsNaN(v) || v <= 0:
 		return 0
 	case v >= 255:
 		return 255

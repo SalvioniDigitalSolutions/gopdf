@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -482,6 +483,13 @@ func (rd *Redactor) matchesInChains(runs []*TextRun) map[*TextRun][][2]int {
 				}
 			}
 		}
+		for _, re := range rd.patterns {
+			for _, m := range re.FindAllStringIndex(chain.text, -1) {
+				if m[0] < m[1] && chain.throughKeptHyphen(m[0], m[1]) {
+					add(chain.chainRanges(m[0], m[1]))
+				}
+			}
+		}
 	}
 	for _, chain := range append(append([]runChain(nil), chains...), hyphenSplitChains(runs)...) {
 		for _, lit := range rd.literals {
@@ -491,14 +499,23 @@ func (rd *Redactor) matchesInChains(runs []*TextRun) map[*TextRun][][2]int {
 		}
 		for _, re := range rd.patterns {
 			for _, m := range re.FindAllStringIndex(chain.text, -1) {
-				add(chain.chainRanges(m[0], m[1]))
+				if m[0] < m[1] {
+					add(chain.chainRanges(m[0], m[1]))
+				}
 			}
 		}
 	}
 	// And the occurrences a line break runs through: each line gives
-	// up the part of the name it holds.
+	// up the part of the match it holds.
 	for _, lit := range rd.literals {
 		for _, occ := range acrossChains(chains, lit, rd.mode()) {
+			for _, part := range occ {
+				add(chains[part.chain].chainRanges(part.start, part.end))
+			}
+		}
+	}
+	for _, re := range rd.patterns {
+		for _, occ := range acrossChainsPattern(chains, re) {
 			for _, part := range occ {
 				add(chains[part.chain].chainRanges(part.start, part.end))
 			}
@@ -514,26 +531,9 @@ type chainPart struct {
 	start, end int
 }
 
-// acrossChains finds the occurrences of a literal that begin in one
-// chain and end in another.
-//
-// A chain is a line, and a name of two words is as often as not broken
-// between them: "Marialuisa" ends a line and "Vanetti" begins the next.
-// Matching line by line found neither half — neither IS the name — and
-// the name stayed on the page, in two pieces any reader joins. So the
-// chains are also read one after the other, a space apart, the way the
-// page's text is read back, and what is found only in that reading is
-// returned with the part each chain holds of it.
-//
-// Greedy on purpose. Two lines that follow each other in the page's
-// instructions and are not one paragraph — the foot of one column, the
-// head of the next — can spell a name between them, and then both
-// halves go. That is the right way round: anything reading the page
-// back joins them just the same.
-func acrossChains(chains []runChain, lit string, mode matchMode) [][]chainPart {
-	if len(chains) < 2 || !strings.ContainsAny(lit, " \t\u00a0") {
-		return nil
-	}
+// joinChains concatenates consecutive chains with the spacing a page reader
+// inserts between them, returning the joined string and each chain's byte start.
+func joinChains(chains []runChain) (string, []int) {
 	var b strings.Builder
 	base := make([]int, len(chains))
 	for i, c := range chains {
@@ -549,9 +549,15 @@ func acrossChains(chains []runChain, lit string, mode matchMode) [][]chainPart {
 		base[i] = b.Len()
 		b.WriteString(c.text)
 	}
-	joined := b.String()
+	return b.String(), base
+}
+
+func splitChainRanges(chains []runChain, base []int, ranges [][2]int) [][]chainPart {
 	var out [][]chainPart
-	for _, rg := range literalRanges(joined, lit, mode) {
+	for _, rg := range ranges {
+		if rg[0] >= rg[1] {
+			continue
+		}
 		var parts []chainPart
 		for i, c := range chains {
 			lo, hi := base[i], base[i]+len(c.text)
@@ -574,6 +580,50 @@ func acrossChains(chains []runChain, lit string, mode matchMode) [][]chainPart {
 		}
 	}
 	return out
+}
+
+// acrossChains finds the occurrences of a literal that begin in one
+// chain and end in another.
+//
+// A chain is a line, and a name of two words is as often as not broken
+// between them: "Marialuisa" ends a line and "Vanetti" begins the next.
+// Matching line by line found neither half — neither IS the name — and
+// the name stayed on the page, in two pieces any reader joins. So the
+// chains are also read one after the other, a space apart, the way the
+// page's text is read back, and what is found only in that reading is
+// returned with the part each chain holds of it.
+//
+// Greedy on purpose. Two lines that follow each other in the page's
+// instructions and are not one paragraph — the foot of one column, the
+// head of the next — can spell a name between them, and then both
+// halves go. That is the right way round: anything reading the page
+// back joins them just the same.
+func acrossChains(chains []runChain, lit string, mode matchMode) [][]chainPart {
+	if len(chains) < 2 || !strings.ContainsAny(lit, " \t\u00a0") {
+		return nil
+	}
+	joined, base := joinChains(chains)
+	return splitChainRanges(chains, base, literalRanges(joined, lit, mode))
+}
+
+// acrossChainsPattern finds matches of re that begin in one chain and end in
+// another (e.g., an identifier, address, or phone number wrapped across lines).
+func acrossChainsPattern(chains []runChain, re *regexp.Regexp) [][]chainPart {
+	if len(chains) < 2 || re == nil {
+		return nil
+	}
+	joined, base := joinChains(chains)
+	raw := re.FindAllStringIndex(joined, -1)
+	if len(raw) == 0 {
+		return nil
+	}
+	ranges := make([][2]int, 0, len(raw))
+	for _, m := range raw {
+		if m[0] < m[1] {
+			ranges = append(ranges, [2]int{m[0], m[1]})
+		}
+	}
+	return splitChainRanges(chains, base, ranges)
 }
 
 // continuesHyphenated reports whether the chain so far ends in a hyphen

@@ -33,6 +33,11 @@ type FontRequest struct {
 	Bold, Italic, Serif, Fixed bool
 }
 
+const (
+	maxFontRequestCache = 512
+	maxFontFileCache    = 128
+)
+
 // SystemFonts returns a substitution function that looks for a matching
 // face among the fonts installed on this machine.
 //
@@ -56,6 +61,7 @@ func SystemFonts() func(FontRequest) []byte {
 // had drawn before it.
 func fontsIn(dirs []string) func(FontRequest) []byte {
 	cache := map[FontRequest][]byte{}
+	fileCache := map[string][]byte{}
 	var index []string
 	// The returned function is the obvious thing to share between
 	// goroutines rendering different pages, so it holds a lock rather
@@ -80,12 +86,28 @@ func fontsIn(dirs []string) func(FontRequest) []byte {
 		// happens when a machine has no Arial and the closest match by
 		// name turns out to be a dingbat.
 		for _, c := range rankFonts(index, req) {
-			data, err := os.ReadFile(c.path)
-			if err != nil || !usableFont(data, c.namedFamily) {
+			data, loaded := fileCache[c.path]
+			if !loaded {
+				var err error
+				data, err = os.ReadFile(c.path)
+				if err != nil {
+					continue
+				}
+			}
+			if !usableFont(data, c.namedFamily) {
 				continue
+			}
+			if !loaded {
+				if len(fileCache) >= maxFontFileCache {
+					clear(fileCache)
+				}
+				fileCache[c.path] = data
 			}
 			chosen = data
 			break
+		}
+		if len(cache) >= maxFontRequestCache {
+			clear(cache)
 		}
 		cache[req] = chosen
 		return chosen
@@ -118,11 +140,18 @@ func usableFont(data []byte, namedFamily bool) bool {
 
 func systemFontDirs() []string {
 	home, _ := os.UserHomeDir()
+	winFonts := `C:\Windows\Fonts`
+	if winDir := os.Getenv("WINDIR"); winDir != "" {
+		winFonts = filepath.Join(winDir, "Fonts")
+	}
 	dirs := []string{
 		"/System/Library/Fonts", "/System/Library/Fonts/Supplemental",
 		"/Library/Fonts",                             // macOS
 		"/usr/share/fonts", "/usr/local/share/fonts", // Unix
-		`C:\Windows\Fonts`, // Windows
+		winFonts, // Windows
+	}
+	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+		dirs = append(dirs, filepath.Join(localAppData, "Microsoft", "Windows", "Fonts"))
 	}
 	if home != "" {
 		dirs = append(dirs, filepath.Join(home, "Library", "Fonts"),
@@ -171,6 +200,21 @@ type fontCandidate struct {
 	namedFamily bool
 }
 
+// shortStyleSuffix reads the style suffix Windows gives a face's file
+// name after the family (arial + "bd", verdana + "z"), and reports false
+// for anything else.
+func shortStyleSuffix(s string) (bold, italic, ok bool) {
+	switch s {
+	case "b", "bd":
+		return true, false, true
+	case "i", "it":
+		return false, true, true
+	case "bi", "bdi", "bdit", "z":
+		return true, true, true
+	}
+	return false, false, false
+}
+
 func rankFonts(index []string, req FontRequest) []fontCandidate {
 	family := strings.ReplaceAll(strings.ToLower(familyOf(req.BaseFont)), " ", "")
 	type scored struct {
@@ -189,10 +233,18 @@ func rankFonts(index []string, req FontRequest) []fontCandidate {
 		// out, or "Arial Black" scores the same as "Arial" for a request
 		// that asked for neither — and comes first in the directory.
 		byName := false
+		// Windows names its faces with short suffixes rather than words:
+		// arialbd, ariali, arialbi, verdanaz. Without reading those, a
+		// request for bold Arial scored the regular arial.ttf, whose stem
+		// matched exactly, above arialbd.ttf, and got it.
+		var sfxBold, sfxItalic, sfxStyled bool
+		if len(family) >= 4 && strings.HasPrefix(flat, family) {
+			sfxBold, sfxItalic, sfxStyled = shortStyleSuffix(flat[len(family):])
+		}
 		if family != "" {
 			stem := stripStyleWords(flat)
 			switch {
-			case stem == family:
+			case stem == family || sfxStyled:
 				score += 20
 				byName = true
 			case strings.Contains(flat, family):
@@ -206,8 +258,8 @@ func rankFonts(index []string, req FontRequest) []fontCandidate {
 				byName = true
 			}
 		}
-		bold := strings.Contains(flat, "bold")
-		italic := strings.Contains(flat, "italic") || strings.Contains(flat, "oblique")
+		bold := strings.Contains(flat, "bold") || sfxBold
+		italic := strings.Contains(flat, "italic") || strings.Contains(flat, "oblique") || sfxItalic
 		if bold == req.Bold {
 			score += 4
 		}

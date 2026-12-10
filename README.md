@@ -249,7 +249,16 @@ go get github.com/SalvioniDigitalSolutions/gopdf
 - **Width-fitted substitutions**: or keep the whole token and set it at
   the size that makes it exactly as wide as the text it replaced, so the
   line breaks stay where they were and nothing below them moves
-- **OCR-driven redaction**: plug in an engine (a tesseract adapter ships
+- **Scanned PDF to PC Editable PDF conversion**: convert image-only or hybrid
+  scans 100% locally (`ConvertScannedPDF`, `ConvertScannedFile`, `cmd/scan2pdf`)
+  with edge- and border-preserving local ink inpainting (keeping logos, photos,
+  colored banners, shaded table cells, borders, stamps and signatures intact),
+  sampled ink colors, bold/italic/serif/monospace style matching, full-repertoire
+  embedded local fonts, automatic deskew & 90°/180°/270° rotation, multi-column
+  reading order, table & optional interactive form-field detection, Tagged PDF
+  output, lossless preservation of born-digital pages, and read-back verification
+- **OCR-driven redaction**: plug in a local engine (`ocr/tesseract`,
+  `ocr/vision`, `ocr/winocr`, `ocr/localcmd`, and `ocr/consensus` all ship
   in the repo) and text rules also reach words inside a scan — pixels
   overwritten, a token drawn in their place, then read again to prove it
 - **Fonts are told apart by identity, not by name**: a form XObject
@@ -378,6 +387,121 @@ page.AddChoiceField("country", 160, 130, 160, 20,
 	[]string{"Italy", "France", "Spain"}, gopdf.FieldOptions{Value: "Italy"})
 ```
 
+### Convert a scanned PDF or image (TIFF/BigTIFF/PNG/JPEG/WebP/JP2/BMP/GIF/PNM) to an editable PDF (100% locally)
+
+```go
+engine, _ := tesseract.New(tesseract.Options{
+	Languages:         []string{"auto"}, // or explicit {"eng", "deu", "ara"}
+	AutoLanguage:      true,             // local OSD script -> installed model routing
+	DetectOrientation: true,
+})
+// Local OCR adapters included (all 100% offline, zero cgo):
+//   - ocr/tesseract : cross-platform Tesseract CLI
+//   - ocr/vision    : macOS native Apple Vision (handwriting, receipts, dense CJK)
+//   - ocr/winocr    : Windows 10/11 native WinRT OCR
+//   - ocr/localcmd  : PaddleOCR / RapidOCR / Surya / EasyOCR / custom CLI or loopback 127.0.0.1 HTTP
+//   - ocr/consensus : parallel multi-engine consensus combining any two local engines
+
+report, err := gopdf.ConvertScannedFileContext(ctx, "scanned.pdf", "editable.pdf",
+	gopdf.ScanConvertOptions{
+		Mode:                   gopdf.ConvertEditable, // or ConvertSearchable / ConvertRebuild
+		OCR:                    engine,
+		Password:               "",           // optional password for encrypted source PDFs
+		PDFA:                   gopdf.PDFA4f, // archival PDF/A-1b, 2b, 2u, 2a, 3b, 3u, 3a, 4, 4f, or 4e (with embedded sRGB ICC)
+		PDFUA2:                 true,         // accessible PDF/UA-2 (or PDFUA for PDF/UA-1)
+		Linearize:              true,         // ISO 32000-1 Annex F Fast Web View byte layout
+		MRC:                    true,         // 3-layer Mixed Raster Content backdrop compression
+		JBIG2:                  true,         // pure-Go JBIG2 1-bit compression
+		EmbedStructuredData:    true,         // attach report.json (scrubbed if RedactPII active) as /AF
+		ExtractFigures:         true,         // crop visual figures for DOCX, HTML5 & EPUB 3 embedding
+		DropBlankPages:         true,         // omit empty & pixel-blank duplex ADF back pages
+		DropDuplicatePages:     true,         // omit perceptual-dHash duplicate scanned pages
+		ReOCRWeakWords:         true,         // 2nd-pass 2x-3x bicubic + Sauvola crop re-OCR on weak words
+		NormalizeIllumination:  true,         // flatten uneven phone shadows & flash gradients
+		SuppressBleedThrough:   true,         // suppress double-sided paper ghost ink
+		OCRDigitalImages:       true,         // OCR embedded scanned screenshots inside born-digital pages
+		BackdropDPI:            150,          // optional backdrop downsampling while keeping 300-DPI OCR
+		BatchSize:              8,            // bounded-memory sliding batch
+		StreamMedia:            true,         // disk-backed spool for O(1) RAM on 10,000+ page scans
+		CheckpointDir:          "./chk",      // optional per-page checkpoints (PDFs & image batches)
+		BestEffort:             true,         // recover per-page codec/OCR failures without aborting
+		GenerateOutlines:       true,         // auto-generate H1/H2 PDF bookmarks when source has none
+		DewarpPerspective:      true,         // 4-point homography unwarping for angled phone photos
+		DewarpCurve:            true,         // 3D cylindrical book-page curve dewarping
+		CleanBorders:           true,         // remove flatbed edges, punch holes & spine shadows
+		SplitSpreads:           true,         // split landscape 2-up book spreads into upright pages
+		HighlightLowConfidence: true,         // attach yellow review highlights on low-confidence words
+		// Optional one-pass PII burn-in redaction, reversible pseudonymization, AES-256 encryption, or PKCS#7 signing:
+		// RedactPII:        &gopdf.PIIRedactOptions{BuiltinTypes: []string{"ssn", "credit_card", "email"}},
+		// PseudonymizePII:  &gopdf.PIIPseudonymizeOptions{BuiltinTypes: []string{"ssn", "email"}},
+		// OutputEncryption: &gopdf.ScanEncryptionOptions{UserPassword: "secret", Method: gopdf.AES256},
+		// Sign:             &gopdf.ScanSignOptions{CertPath: "cert.pem", KeyPath: "key.pem", Reason: "Archived"},
+	})
+// Direct multi-page TIFF / BigTIFF / PNG / JPEG (EXIF-aware) / WebP / JP2 / BMP / GIF / Netpbm input:
+// report, err := gopdf.ConvertScannedImageFilesContext(ctx, []string{"scan.tiff"}, "editable.pdf", opts)
+// Batch split a multi-document ADF scan stack on QR/barcode or blank separator sheets:
+// parts, err := gopdf.SplitScannedFileContext(ctx, "adf_stack.pdf", "./split_out", opts, gopdf.SplitDocumentOptions{SplitOnBarcode: true, BarcodePrefix: "DOC:"})
+
+md := report.Markdown()                         // GFM Markdown (headings, lists, merged tables, formulas, barcodes)
+htmlDoc := report.HTML()                        // Standalone semantic HTML5 with figures, clickable footnotes & merged tables
+docxBytes, _ := report.DOCX()                   // Native OOXML Word (.docx) with rich runs, hyperlinks, footnotes & figures
+xlsxBytes, _ := report.XLSX()                   // Multi-sheet OOXML Excel (.xlsx) workbook (Summary + stitched tables)
+epubBytes, _ := report.EPUB()                   // Pure-Go EPUB 3 reflowable e-book with embedded figures & footnotes
+hocrDoc := report.HOCR()                        // W3C hOCR 1.2 word-coordinate XHTML
+altoXML := report.ALTO()                        // Library of Congress ALTO XML v4
+ragJSONL := report.RAGJSONL(gopdf.RAGChunkOptions{}) // Section-aware RAG/LLM JSONL chunks with bounding boxes
+plain := report.PlainText()                     // Stitched reading-order plain text without running headers/footers
+_, _ = report.WriteCSVTables("./csv")           // RFC 4180 CSV file per detected table
+```
+
+Or directly from the command line:
+
+```sh
+go run ./cmd/scan2pdf scanned.pdf editable.pdf
+go run ./cmd/scan2pdf multi_page_scan.tiff editable.pdf
+# Archive preset defaults to PDF/A-3u + PDF/UA-1 + linearization + embedded report.json;
+# override with PDF/A-4f + PDF/UA-2 + MRC/JBIG2 + PII redaction (scrubbing report.json) + all exports:
+go run ./cmd/scan2pdf -preset archive -pdfa 4f -pdfua2 -mrc -jbig2 -redact-pii all -reocr-weak -drop-blank -drop-duplicates \
+  -docx out.docx -xlsx out.xlsx -html out.html -epub out.epub -hocr out.hocr -alto out.alto.xml \
+  -markdown out.md -txt out.txt -rag-jsonl chunks.jsonl -csv-tables ./tables -json-report report.json \
+  scanned.pdf editable.pdf
+# Split a multi-document ADF scan stack on barcode separator sheets:
+go run ./cmd/scan2pdf -split-barcode "DOC:" -in adf_stack.pdf -out ./split_docs
+# Merge a folder of numbered scanned photos (WebP/JP2/BMP/GIF/PNM/PNG/JPG/TIFF) into one editable PDF:
+go run ./cmd/scan2pdf -in ./page_photos -out combined_editable.pdf -merge-images
+# Hardened concurrent local hot-folder daemon with archive/quarantine directories & JSON config:
+go run ./cmd/scan2pdf -config ./scan2pdf.json -in ./inbox -out ./editable -done-dir ./done -error-dir ./errors -watch -watch-workers 4
+# Benchmark standard + adversarial suites (WER/CER, Table F1, SSIM/PSNR, external qpdf/verapdf):
+go run ./cmd/scan2pdf-bench -dpi 200 -adversarial -verify-external
+```
+
+Everything runs locally with zero cloud calls. Recognized text ink — including
+sideways 90°/270° vertical margin labels — is inpainted out of the scan using
+edge- and rule-preserving interpolation (leaving colored banners, shaded table
+headers, crisp gridlines, logos, photographs and signatures untouched) and
+replaced with live, style-matched, paragraph-flowed Unicode text (including
+Arabic contextual glyph shaping & Hebrew/Arabic BiDi visual order with logical
+`/ActualText`, vector underlines, strikethroughs, and superscript/subscript
+offsets) backed by full-repertoire local fonts so the result looks like the
+original scan and edits cleanly in Acrobat, Preview, Word, LibreOffice and
+`gopdf`'s own `Flows()` engine. Colored stamps and translucent watermarks are
+separated on the OCR copy only, clean bitonal scans re-compress with 1-bit
+CCITT Group 4, born-digital pages are preserved losslessly, hybrid pages keep
+their original vectors/fonts/links verbatim, existing markup annotations and
+remapped page labels survive conversion, digitally signed PDFs emit clear
+warnings (or skip via `SkipSigned`), 1D/2D barcodes & QR codes, display math
+formulas (`/Formula`), and linked footnotes (`/Note`) & captions (`/Caption`)
+are extracted automatically, tables and lists emit nested Tagged PDF trees
+(`/Table` → `/TR` → `/TH`/`/TD` with `/ColSpan`/`/RowSpan`/`/BBox`, `/L` → `/LI`),
+every output file is read back and verified (including optional `CheckPDFA` and
+`CheckPDFUA`/`CheckPDFUA2`), `ScanConvertReport` exposes `Pages` (each
+`PageConvertReport` carrying `Blocks`, `TablesDetail`, `KeyValues`, `Barcodes`,
+`Formulas`, `Footnotes`, `Captions`, `LowConfidenceWords`, and
+`FormFieldsDetail`), `CrossPageLinks`, `MergedTables`, `DOCX()`, `XLSX()`,
+`EPUB()`, `HOCR()`, `ALTO()`, `RAGJSONL(...)`, `HTML()`, `Markdown()`,
+`PlainText()`, and `WriteCSVTables(...)` for immediate programmatic downstream
+use.
+
 ### Update a file without rewriting it
 
 ```go
@@ -411,7 +535,8 @@ under a collision-proof prefix.
 ### Images and restyling
 
 ```go
-for _, im := range r.PageImages(0) {
+imgs, _ := r.PageImages(0)
+for _, im := range imgs {
 	fmt.Printf("%dx%d %s at (%.0f,%.0f)\n", im.Width, im.Height, im.ColorSpace, im.X, im.Y)
 	pixels, err := im.Decode()          // an image.Image
 }
@@ -791,9 +916,10 @@ go run ./examples/redact -in case.pdf -list -text "Ada Lovelace"
 Coordinates are in points (1/72 inch) with the origin at the **top-left**
 of the page; `Mm`, `Cm` and `Inch` convert other units.
 
-- **1,170+ tests** across the root package, `internal/ccitt`, and
-  `ocr/tesseract` (including differential cross-checks against Poppler,
-  qpdf, OpenJPEG, OpenSSL, and Tesseract), covering the writer, the parser
+- **1,700+ tests** across the module (the root package, `internal/ccitt`,
+  the OCR engines and the `scan2pdf` command), including differential
+  cross-checks against Poppler, qpdf, OpenJPEG, OpenSSL, and Tesseract,
+  covering the writer, the parser
   (in-memory & lazy `io.ReaderAt` streaming, `/ObjStm /Extends` chains, and
   strict generation checks), the font subsetter (including baked `gvar`
   variable-font subsets), OpenType `GPOS` PairPos/MarkToBase/MarkToMark,
@@ -817,7 +943,8 @@ of the page; `Mm`, `Cm` and `Inch` convert other units.
   encrypted linearization, deep PDF/A-1..4, PDF/X-1a/3/4/6, PDF/UA-1/2
   (with typed `StructAttr` `/A` & `/C`/`ClassMap`), PDF 2.0 (including
   extended `/AF` across StructElems, XObjects, Annotations & Marked
-  Content), multimedia, prepress, redaction, rendering and attachments
+  Content), multimedia, prepress, redaction, rendering, attachments and the
+  local scanned-to-editable OCR pipeline
 - **Text extraction measured against `pdftotext`** over 918 real
   documents: agreement rose from 0.773 to 0.849 when word breaks started
   being measured rather than guessed, improving 581 files and regressing

@@ -86,7 +86,7 @@ func TestBuiltInICCProfilesPDFAAndPDFUA2(t *testing.T) {
 		t.Errorf("CheckPDFUALevel(PDFUA2) issues = %v", issues)
 	}
 	x := r.XMP()
-	if x.PDFAPart != "4" || x.PDFAConformance != "f" || x.PDFARev != "2020" {
+	if x.PDFAPart != "4" || x.PDFAConformance != "F" || x.PDFARev != "2020" { // ISO 19005-4 §6.7.3
 		t.Errorf("XMP PDFA ID = %q/%q/%q", x.PDFAPart, x.PDFAConformance, x.PDFARev)
 	}
 	if x.PDFUAPart != "2" || x.PDFUARev != "2024" {
@@ -1280,13 +1280,6 @@ func buildTestOCSPResponse(t *testing.T, cert, issuer *x509.Certificate, issuerK
 		t.Fatal(err)
 	}
 	return respDER
-}
-
-func absInt(x int) int {
-	if x < 0 {
-		return -x
-	}
-	return x
 }
 
 // TestSpecParityEdgeCasesAndValidators exercises the strict validator rules

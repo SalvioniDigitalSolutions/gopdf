@@ -84,6 +84,13 @@ func TestShadingBackgroundAndBBoxAgainstPoppler(t *testing.T) {
 	if rB, gB, bB := px(30, 25); rB > 10 || gB > 10 || bB < 245 {
 		t.Errorf("pattern /Background at (30,25) = (%d,%d,%d), want blue", rB, gB, bB)
 	}
+	// Inside Coords: the gradient runs from red (left edge) to green (right edge).
+	if rIn, _, bIn := px(45, 25); rIn < 180 || bIn > 15 {
+		t.Errorf("pattern inside Coords left at (45,25) = (%d,_,%d), want reddish", rIn, bIn)
+	}
+	if _, gR, bR := px(75, 25); gR < 180 || bR > 15 {
+		t.Errorf("pattern inside Coords right at (75,25) = (_,%d,%d), want greenish", gR, bR)
+	}
 	// sh half (image y=75): x=30 is white (/Background ignored by sh!).
 	if rW, gW, bW := px(30, 75); rW < 245 || gW < 245 || bW < 245 {
 		t.Errorf("sh outside Coords at (30,75) = (%d,%d,%d), want white", rW, gW, bW)

@@ -335,7 +335,8 @@ func (r *Reader) PageSize(index int) (PageSize, error) {
 	return PageSize{W: w, H: h}, nil
 }
 
-// Info returns the document metadata.
+// Info returns the document metadata. When the trailer /Info dictionary omits
+// document fields (as in PDF 2.0 / PDF/A-4), it falls back to XMP metadata.
 func (r *Reader) Info() Info {
 	info, _ := r.resolve(r.trailer["Info"]).(Dict)
 	get := func(key Name) string {
@@ -346,7 +347,7 @@ func (r *Reader) Info() Info {
 	if tr, ok := r.resolve(info["Trapped"]).(Name); ok {
 		trapped = string(tr)
 	}
-	return Info{
+	out := Info{
 		Title:    get("Title"),
 		Author:   get("Author"),
 		Subject:  get("Subject"),
@@ -355,6 +356,20 @@ func (r *Reader) Info() Info {
 		Producer: get("Producer"),
 		Trapped:  trapped,
 	}
+	if (out == Info{Trapped: trapped}) {
+		if x := r.XMP(); len(x.Raw) > 0 {
+			out = Info{
+				Title:    x.Title,
+				Author:   x.Author,
+				Subject:  x.Subject,
+				Keywords: x.Keywords,
+				Creator:  x.Creator,
+				Producer: x.Producer,
+				Trapped:  trapped,
+			}
+		}
+	}
+	return out
 }
 
 // pdfDocEncoding maps non-ASCII/special byte codes of ISO 32000-1 Annex D.2
@@ -548,7 +563,7 @@ func (r *Reader) parseClassicXref(p *parser) (Dict, error) {
 				return nil, errSyntax
 			}
 			gen, err := p.expectInt()
-			if err != nil { // generation
+			if err != nil || gen < 0 || gen > 65535 {
 				return nil, errSyntax
 			}
 			kind, err := p.next()
@@ -718,8 +733,11 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		}
 		return t, nil
 	case Dict:
+		// A signature dictionary: typed /Sig or /DocTimeStamp, or untyped
+		// with the /ByteRange, /Contents and /Filter or /SubFilter a
+		// signature carries.
 		isSigDict := t["Type"] == Name("Sig") || t["Type"] == Name("DocTimeStamp") ||
-			(t["ByteRange"] != nil && t["Contents"] != nil && t["SubFilter"] != nil)
+			(t["ByteRange"] != nil && t["Contents"] != nil && (t["SubFilter"] != nil || t["Filter"] != nil))
 		for k, e := range t {
 			// ISO 32000-1 §7.6.1: signature /Contents is never encrypted.
 			if isSigDict && k == "Contents" {
@@ -961,6 +979,8 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 		for end > start && (r.data[end-1] == '\n' || r.data[end-1] == '\r') {
 			end--
 		}
+	} else {
+		end = start + length
 	}
 	return &rawStream{dict: dict, data: r.data[start:end]}, gen, nil
 }
@@ -1029,12 +1049,16 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 		if err1 != nil || err2 != nil {
 			break
 		}
+		if off < 0 {
+			// A negative offset is malformed, not merely out of range.
+			return nil, errSyntax
+		}
 		objNum := -1
 		if num >= 0 && num <= int64(maxObjects) {
 			objNum = int(num)
 		}
 		objOff := -1
-		if off >= 0 && off < maxOff {
+		if off < maxOff {
 			objOff = int(off)
 		}
 		if objNum >= 0 && objOff >= 0 {
@@ -1048,8 +1072,14 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 }
 
 // objStmObject extracts an object from an /ObjStm container, following
-// /Extends chains per ISO 32000-1 §7.5.7 Table 16.
-func (r *Reader) objStmObject(stmNum, objNum, stmIdx int) (any, error) {
+// /Extends chains per ISO 32000-1 §7.5.7 Table 16. The optional stmIdx is
+// the object's index in stmNum from the cross-reference entry; without it
+// the object is looked up by number only.
+func (r *Reader) objStmObject(stmNum, objNum int, stmIdxOpt ...int) (any, error) {
+	stmIdx := -1
+	if len(stmIdxOpt) > 0 {
+		stmIdx = stmIdxOpt[0]
+	}
 	seen := make(map[int]bool)
 	cur := stmNum
 	totalEntries := 0

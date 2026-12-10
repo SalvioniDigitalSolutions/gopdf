@@ -255,12 +255,23 @@ func (im ImageRef) Decode() (image.Image, error) {
 	base = fitDeclared(base, im.Width, im.Height)
 	// ISO 32000-1 §11.6.5.3: /SMask takes precedence over /Mask and may carry
 	// a /Matte array specifying the pre-blended matte colour to remove.
-	mask, matte, hasMatte, err := im.softMaskWithMatte()
+	mask, matte, err := im.softMaskWithMatte()
 	if err != nil {
 		return base, err
 	}
 	if mask != nil {
-		return applySoftMaskWithMatte(base, mask, matte, hasMatte), nil
+		if len(matte) == 0 {
+			return applySoftMask(base, mask), nil
+		}
+		// Samples still in CMYK (fromSamples and DCTDecode keep them so
+		// when there is a matte to remove) are un-blended in CMYK, where
+		// the matte was blended in; anything else through sRGB.
+		if c, ok := base.(*image.CMYK); ok && len(matte) == 4 {
+			if cs := readColorSpace(im.r, im.stream.dict["ColorSpace"], 0); cs == nil || !cs.isCalibrated() {
+				return applySoftMaskCMYKMatte(c, mask, matte), nil
+			}
+		}
+		return applySoftMaskWithMatte(base, mask, im.matteToRGB(matte), true), nil
 	}
 	// ISO 32000-1 §8.9.6.3 Explicit Masking (/Mask <stream>) and
 	// §8.9.6.4 Colour Key Masking (/Mask [min0 max0 ...]).
@@ -295,7 +306,13 @@ func (im ImageRef) Decode() (image.Image, error) {
 }
 
 // decodeBase decodes the image's own samples, without its soft mask.
-func (im ImageRef) decodeBase() (image.Image, error) {
+// A decoder that panics on a malformed stream reports an error instead.
+func (im ImageRef) decodeBase() (img image.Image, err error) {
+	defer func() {
+		if e := recover(); e != nil {
+			img, err = nil, fmt.Errorf("gopdf: image decode failed: %v", e)
+		}
+	}()
 	r := im.r
 	filters, parms, err := r.filterChain(im.stream.dict)
 	if err != nil {
@@ -310,7 +327,15 @@ func (im ImageRef) decodeBase() (image.Image, error) {
 		if err != nil {
 			return nil, err
 		}
-		return im.fromJPX(j)
+		out, err := im.fromJPX(j)
+		if err != nil {
+			return nil, err
+		}
+		// With a /ColorSpace, fromSamples has applied /Decode already.
+		if im.stream.dict["ColorSpace"] == nil {
+			out = im.applyDecodeArray(out)
+		}
+		return out, nil
 	}
 	for _, f := range filters {
 		if f == "JPXDecode" {
@@ -327,7 +352,7 @@ func (im ImageRef) decodeBase() (image.Image, error) {
 	// A fax stream is decoded by the vendored CCITT codec; anything
 	// before it in the chain is unwrapped inside decodeFax.
 	if n := len(filters); n > 0 && (filters[n-1] == "CCITTFaxDecode" || filters[n-1] == "CCF") {
-		return im.decodeFax(filters, parms)
+		return im.decodeFaxSafe(filters, parms)
 	}
 	// A JPEG is decoded by the standard library; anything before it in
 	// the chain is unwrapped first. Honor PDF /DecodeParms /ColorTransform
@@ -342,6 +367,15 @@ func (im ImageRef) decodeBase() (image.Image, error) {
 			dctParm, _ = r.resolve(parms[i]).(Dict)
 		}
 		adjData := applyDCTColorTransform(r, data, dctParm)
+		// The frame's size is checked before the decoder allocates for it.
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(adjData))
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > maxImageDim || cfg.Height > maxImageDim ||
+			int64(cfg.Width)*int64(cfg.Height) > 1<<28 {
+			return nil, fmt.Errorf("gopdf: JPEG image dimensions %dx%d out of range", cfg.Width, cfg.Height)
+		}
 		decoded, err := jpeg.Decode(bytes.NewReader(adjData))
 		if err != nil {
 			return nil, err
@@ -354,6 +388,111 @@ func (im ImageRef) decodeBase() (image.Image, error) {
 		return nil, err
 	}
 	return im.fromSamples(samples)
+}
+
+// decodeFaxSafe hardens CCITTFaxDecode by inheriting /Width and /Height when
+// /Columns or /Rows are omitted from /DecodeParms, falling back to the PDF
+// 1728-column default if the stream really used standard fax width, and
+// converting any panic on malformed/truncated streams into a clean error.
+func (im ImageRef) decodeFaxSafe(filters []Name, parms []any) (img image.Image, err error) {
+	defer func() {
+		if e := recover(); e != nil {
+			img, err = nil, fmt.Errorf("gopdf: decode CCITT image: %v", e)
+		}
+	}()
+	lastIdx := len(filters) - 1
+	var origParm Dict
+	if lastIdx < len(parms) {
+		origParm, _ = im.r.resolve(parms[lastIdx]).(Dict)
+	}
+	hasCols := false
+	if origParm != nil {
+		if v, ok := toInt(im.r.resolve(origParm["Columns"])); ok && v > 0 {
+			hasCols = true
+		}
+	}
+	hasRows := false
+	if origParm != nil {
+		if v, ok := toInt(im.r.resolve(origParm["Rows"])); ok && v > 0 {
+			hasRows = true
+		}
+	}
+
+	needInherit := (!hasCols && im.Width > 0) || (!hasRows && im.Height > 0)
+	if !needInherit {
+		return im.decodeFax(filters, parms)
+	}
+
+	patchedParms := make([]any, max(len(parms), len(filters)))
+	copy(patchedParms, parms)
+	patched := Dict{}
+	if origParm != nil {
+		patched = cloneDict(origParm)
+	}
+	if !hasCols && im.Width > 0 {
+		patched["Columns"] = int64(im.Width)
+	}
+	if !hasRows && im.Height > 0 {
+		patched["Rows"] = int64(im.Height)
+	}
+	patchedParms[lastIdx] = patched
+
+	img, err = im.decodeFax(filters, patchedParms)
+	if err == nil {
+		return img, nil
+	}
+	// If /Columns was omitted and /Width != 1728, the stream might still be
+	// encoded at the ISO 32000-1 default 1728-column fax width; try that too.
+	if !hasCols && im.Width > 0 && im.Width != 1728 {
+		if fallback, ferr := im.decodeFax(filters, parms); ferr == nil {
+			return fallback, nil
+		}
+	}
+	return nil, err
+}
+
+// applyDecodeArray applies a non-identity /Decode array to a decoded image
+// (used for codecs like JPXDecode when no PDF /ColorSpace triggered fromSamples).
+func (im ImageRef) applyDecodeArray(src image.Image) image.Image {
+	if src == nil || im.stream == nil || im.r == nil {
+		return src
+	}
+	dec := floatArray(im.r, im.stream.dict["Decode"])
+	if len(dec) < 2 || decodeArrayIsIdentity(dec) {
+		return src
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			c := color.NRGBAModel.Convert(src.At(b.Min.X+x, b.Min.Y+y)).(color.NRGBA)
+			if len(dec) >= 6 {
+				c.R = clampByte(clamp01(dec[0]+float64(c.R)/255*(dec[1]-dec[0])) * 255)
+				c.G = clampByte(clamp01(dec[2]+float64(c.G)/255*(dec[3]-dec[2])) * 255)
+				c.B = clampByte(clamp01(dec[4]+float64(c.B)/255*(dec[5]-dec[4])) * 255)
+			} else {
+				lo, hi := dec[0], dec[1]
+				c.R = clampByte(clamp01(lo+float64(c.R)/255*(hi-lo)) * 255)
+				c.G = clampByte(clamp01(lo+float64(c.G)/255*(hi-lo)) * 255)
+				c.B = clampByte(clamp01(lo+float64(c.B)/255*(hi-lo)) * 255)
+			}
+			out.SetNRGBA(x, y, c)
+		}
+	}
+	return out
+}
+
+func decodeArrayIsIdentity(dec []float64) bool {
+	if len(dec) < 2 {
+		return true
+	}
+	for i := 0; i+1 < len(dec); i += 2 {
+		if math.Abs(dec[i]) > 1e-6 || math.Abs(dec[i+1]-1) > 1e-6 {
+			return false
+		}
+	}
+	return true
 }
 
 // unwrapOuter reverses every filter ahead of the last one, which the
@@ -575,24 +714,25 @@ func (im ImageRef) fromSamplesWithOpts(samples []byte, indexedMaxVal float64, sk
 	}
 	r := im.r
 
-	// An image mask is a one-bit stencil: set bits are painted.
+	// An image mask is a one-bit stencil: samples /Decode maps to 0.5 or
+	// less are painted ([0 1], the default, paints the zero bits).
 	if im.ColorSpace == "ImageMask" {
-		invert := false
-		if d, ok := r.resolve(im.stream.dict["Decode"]).(Array); ok && len(d) >= 1 {
-			if f, ok := toFloat(r.resolve(d[0])); ok && f == 1 {
-				invert = true
-			}
+		needed := ((int64(w) + 7) / 8) * int64(h)
+		if int64(w)*int64(h) > 1<<18 && (len(samples) == 0 || int64(len(samples)) < needed/4) {
+			return nil, fmt.Errorf("gopdf: image mask sample stream truncated (%d < %d bytes)", len(samples), needed)
+		}
+		d0, d1 := 0.0, 1.0
+		if d := floatArray(r, im.stream.dict["Decode"]); len(d) >= 2 {
+			d0, d1 = d[0], d[1]
+		} else if len(d) == 1 && d[0] == 1 {
+			d0, d1 = 1.0, 0.0
 		}
 		out := image.NewGray(image.Rect(0, 0, w, h))
 		rd := newBitReader(samples, w, 1, 1)
 		for y := 0; y < h; y++ {
 			rd.startRow(y)
 			for x := 0; x < w; x++ {
-				on := rd.next() == 0 // a zero bit paints, by default
-				if invert {
-					on = !on
-				}
-				if on {
+				if s := float64(rd.next()); d0+s*(d1-d0) <= 0.5 {
 					out.SetGray(x, y, color.Gray{Y: 0})
 				} else {
 					out.SetGray(x, y, color.Gray{Y: 255})
@@ -609,6 +749,13 @@ func (im ImageRef) fromSamplesWithOpts(samples []byte, indexedMaxVal float64, sk
 	if comps <= 0 {
 		return nil, fmt.Errorf("gopdf: colour space %q has no components", space)
 	}
+	// A large image whose stream holds far less than its samples is
+	// refused before its pixels are allocated: a few bytes cannot ask for
+	// gigabytes of a picture that is nearly all missing.
+	needed := ((int64(w)*int64(comps)*int64(bpc) + 7) / 8) * int64(h)
+	if int64(w)*int64(h) > 1<<18 && (len(samples) == 0 || int64(len(samples)) < needed/4) {
+		return nil, fmt.Errorf("gopdf: image sample stream truncated (%d < %d bytes)", len(samples), needed)
+	}
 	csObj := readColorSpace(r, im.stream.dict["ColorSpace"], 0)
 	maxVal := float64((uint32(1) << uint(bpc)) - 1)
 	idxMaxVal := maxVal
@@ -616,7 +763,6 @@ func (im ImageRef) fromSamplesWithOpts(samples []byte, indexedMaxVal float64, sk
 		idxMaxVal = indexedMaxVal
 	}
 	rd := newBitReader(samples, w, comps, bpc)
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
 	px := make([]uint32, comps)
 
 	// /Decode maps the sample range onto the colour range, a pair of
@@ -671,6 +817,34 @@ func (im ImageRef) fromSamplesWithOpts(samples []byte, indexedMaxVal float64, sk
 	}
 
 	useCal := csObj != nil && csObj.isCalibrated()
+	if useCal && space == "Indexed" && (csObj.indexed == nil || csObj.base == nil) {
+		useCal = false
+	}
+
+	// A DeviceCMYK image whose soft mask has a /Matte keeps its CMYK
+	// samples, so that the matte is taken out in the space it was
+	// blended in (Decode). A colour key does not apply: /SMask overrides
+	// /Mask.
+	if !useCal && space == "DeviceCMYK" && comps >= 4 && im.stream.dict["SMaskInData"] == nil && im.hasSMaskMatte() {
+		cmykOut := image.NewCMYK(image.Rect(0, 0, w, h))
+		for y := 0; y < h; y++ {
+			rd.startRow(y)
+			for x := 0; x < w; x++ {
+				for c := 0; c < comps; c++ {
+					px[c] = rd.next()
+				}
+				cmykOut.SetCMYK(x, y, color.CMYK{
+					C: clampByte(unit(0) * 255),
+					M: clampByte(unit(1) * 255),
+					Y: clampByte(unit(2) * 255),
+					K: clampByte(unit(3) * 255),
+				})
+			}
+		}
+		return cmykOut, nil
+	}
+
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
 	var compBuf []float64
 	if useCal {
 		compBuf = make([]float64, comps)
@@ -731,22 +905,50 @@ func (im ImageRef) fromSamplesWithOpts(samples []byte, indexedMaxVal float64, sk
 					col = color.NRGBA{0, 0, 0, alpha}
 				}
 			case "DeviceGray", "CalGray", "G":
-				v := uint8(unit(0) * 255)
+				v := clampByte(unit(0) * 255)
 				col = color.NRGBA{v, v, v, alpha}
+			case "Separation":
+				// Without a usable tint function, tint 0 = white paper, 1 = full ink.
+				v := clampByte((1 - unit(0)) * 255)
+				col = color.NRGBA{v, v, v, alpha}
+			case "DeviceN":
+				if comps == 4 {
+					k := unit(3)
+					col = color.NRGBA{
+						clampByte((1 - unit(0)) * (1 - k) * 255),
+						clampByte((1 - unit(1)) * (1 - k) * 255),
+						clampByte((1 - unit(2)) * (1 - k) * 255),
+						alpha,
+					}
+				} else {
+					maxInk := 0.0
+					for c := 0; c < comps; c++ {
+						if u := unit(c); u > maxInk {
+							maxInk = u
+						}
+					}
+					v := clampByte((1 - maxInk) * 255)
+					col = color.NRGBA{v, v, v, alpha}
+				}
 			case "DeviceCMYK", "CMYK":
 				k := unit(3)
 				col = color.NRGBA{
-					uint8((1 - unit(0)) * (1 - k) * 255),
-					uint8((1 - unit(1)) * (1 - k) * 255),
-					uint8((1 - unit(2)) * (1 - k) * 255),
+					clampByte((1 - unit(0)) * (1 - k) * 255),
+					clampByte((1 - unit(1)) * (1 - k) * 255),
+					clampByte((1 - unit(2)) * (1 - k) * 255),
 					alpha,
 				}
 			default: // DeviceRGB and anything three-component
-				col = color.NRGBA{
-					uint8(unit(0) * 255),
-					uint8(unit(1) * 255),
-					uint8(unit(2) * 255),
-					alpha,
+				if comps >= 3 {
+					col = color.NRGBA{
+						clampByte(unit(0) * 255),
+						clampByte(unit(1) * 255),
+						clampByte(unit(2) * 255),
+						alpha,
+					}
+				} else {
+					v := clampByte(unit(0) * 255)
+					col = color.NRGBA{v, v, v, alpha}
 				}
 			}
 			// out.SetNRGBA(x, y, col), without its bounds check per pixel.
@@ -761,6 +963,14 @@ func (im ImageRef) fromSamplesWithOpts(samples []byte, indexedMaxVal float64, sk
 func (im ImageRef) colorSpaceInfo() (string, int, []byte, error) {
 	r := im.r
 	cs := r.resolve(im.stream.dict["ColorSpace"])
+	if cs == nil {
+		switch im.ColorSpace {
+		case "DeviceGray", "CalGray", "G":
+			return "DeviceGray", 1, nil, nil
+		case "DeviceCMYK", "CMYK":
+			return "DeviceCMYK", 4, nil, nil
+		}
+	}
 	switch t := cs.(type) {
 	case Name:
 		switch t {
@@ -808,12 +1018,15 @@ func (im ImageRef) colorSpaceInfo() (string, int, []byte, error) {
 				return "", 0, nil, fmt.Errorf("gopdf: malformed DeviceN colour space")
 			}
 			names, ok := r.resolve(t[1]).(Array)
-			if !ok || len(names) == 0 || len(names) > 64 {
+			if !ok || len(names) == 0 {
 				return "", 0, nil, fmt.Errorf("gopdf: malformed DeviceN colour space")
 			}
-			return "DeviceGray", len(names), nil, nil
+			if len(names) > 32 {
+				return "", 0, nil, fmt.Errorf("gopdf: DeviceN colour space has too many components (%d)", len(names))
+			}
+			return "DeviceN", len(names), nil, nil
 		case "Separation":
-			return "DeviceGray", 1, nil, nil
+			return "Separation", 1, nil, nil
 		case "CalGray":
 			return "DeviceGray", 1, nil, nil
 		}
@@ -858,27 +1071,34 @@ func expandPalette(base string, lookup []byte) []byte {
 	}
 }
 
-// softMaskWithMatte decodes the image's /SMask stream and, when the mask
-// carries a /Matte array (ISO 32000-1 §11.6.5.3), converts the matte colour
-// from the parent image's colour space into sRGB [0,1]^3.
-func (im ImageRef) softMaskWithMatte() (*image.Gray, [3]float64, bool, error) {
+// softMaskWithMatte decodes the image's /SMask (honouring its /Decode array,
+// including inverted /Decode [1 0]) and returns any /Matte colour components
+// declared on the soft-mask dictionary (ISO 32000-1 §11.6.5.3), in the
+// parent image's colour space.
+func (im ImageRef) softMaskWithMatte() (*image.Gray, []float64, error) {
 	stm, ok := im.r.resolve(im.stream.dict["SMask"]).(*rawStream)
 	if !ok {
-		return nil, [3]float64{}, false, nil
+		return nil, nil, nil
 	}
-	sub := im.r.describeImage(stm, nil)
+	// ISO 32000-1 §11.6.5.3 Table 145: a soft-mask image's samples are pure
+	// DeviceGray opacity values in [0, 1] mapped through its own /Decode array.
+	maskDict := cloneDict(stm.dict)
+	maskDict["ColorSpace"] = Name("DeviceGray")
+	delete(maskDict, "ImageMask")
+	maskStm := &rawStream{dict: maskDict, data: stm.data}
+
+	sub := im.r.describeImage(maskStm, nil)
 	sub.ColorSpace = "DeviceGray"
 	m, err := sub.decodeBase()
-	if err != nil {
-		return nil, [3]float64{}, false, nil // a mask we cannot read simply leaves the image opaque
+	if err != nil || m == nil {
+		return nil, nil, nil // a mask we cannot read simply leaves the image opaque
 	}
-	out := maskGray(m)
-	matteVals := floatArray(im.r, stm.dict["Matte"])
-	if len(matteVals) == 0 {
-		return out, [3]float64{}, false, nil
+	m = fitDeclared(m, sub.Width, sub.Height)
+	matte := floatArray(im.r, stm.dict["Matte"])
+	if len(matte) == 0 {
+		matte = floatArray(im.r, im.stream.dict["Matte"])
 	}
-	matteRGB := im.matteToRGB(matteVals)
-	return out, matteRGB, true, nil
+	return maskGray(m), matte, nil
 }
 
 // maskGray is a decoded soft mask as grey, pixel by pixel through
@@ -929,8 +1149,9 @@ func maskGray(m image.Image) *image.Gray {
 // matteToRGB converts /Matte components (defined in the parent image's colour
 // space per ISO 32000-1 §11.6.5.3) to sRGB [0,1]^3.
 func (im ImageRef) matteToRGB(vals []float64) [3]float64 {
-	if csObj := readColorSpace(im.r, im.stream.dict["ColorSpace"], 0); csObj != nil && csObj.isCalibrated() {
-		return csObj.toRGB(vals, [3]float64{})
+	if csObj := readColorSpace(im.r, im.stream.dict["ColorSpace"], 0); csObj != nil && csObj.isCalibrated() &&
+		len(vals) >= csObj.components() {
+		return csObj.toRGB(vals[:csObj.components()], [3]float64{})
 	}
 	switch len(vals) {
 	case 1:
@@ -957,10 +1178,12 @@ func (im ImageRef) explicitMask() *image.Gray {
 	}
 	sub := im.r.describeImage(stm, nil)
 	sub.ColorSpace = "ImageMask"
+	sub.BitsPerComponent = 1
 	m, err := sub.decodeBase()
-	if err != nil {
+	if err != nil || m == nil {
 		return nil
 	}
+	m = fitDeclared(m, sub.Width, sub.Height)
 	b := m.Bounds()
 	out := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
 	for y := 0; y < b.Dy(); y++ {
@@ -1138,21 +1361,18 @@ func applySoftMaskWithMatte(base image.Image, mask *image.Gray, matte [3]float64
 // byte boundary.
 type bitReader struct {
 	data     []byte
-	rowBytes int
+	rowBytes int64
 	bpc      int
-	pos      int // bit position within the current row
-	rowStart int
+	pos      int64 // bit position within the current row
+	rowStart int64
 }
 
 func newBitReader(data []byte, width, comps, bpc int) *bitReader {
-	var rowBytes int
+	var rowBytes int64
 	if width > 0 && comps > 0 && bpc > 0 {
 		rowBits := int64(width) * int64(comps) * int64(bpc)
 		if rowBits > 0 && rowBits/int64(bpc)/int64(comps) == int64(width) {
-			rb := (rowBits + 7) / 8
-			if rb <= int64(math.MaxInt) {
-				rowBytes = int(rb)
-			}
+			rowBytes = (rowBits + 7) / 8
 		}
 	}
 	return &bitReader{
@@ -1163,7 +1383,7 @@ func newBitReader(data []byte, width, comps, bpc int) *bitReader {
 }
 
 func (b *bitReader) startRow(y int) {
-	b.rowStart = y * b.rowBytes
+	b.rowStart = int64(y) * b.rowBytes
 	b.pos = 0
 }
 
@@ -1172,7 +1392,7 @@ func (b *bitReader) next() uint32 {
 		// A sample is a whole byte: the byte, read at once rather than
 		// bit by bit as below; past the data, 0 (as below).
 		i := b.rowStart + b.pos>>3
-		if i < 0 || i >= len(b.data) {
+		if i < 0 || i >= int64(len(b.data)) {
 			return 0
 		}
 		b.pos += 8
@@ -1181,8 +1401,9 @@ func (b *bitReader) next() uint32 {
 	var v uint32
 	for i := 0; i < b.bpc; i++ {
 		byteIdx := b.rowStart + (b.pos >> 3)
-		if byteIdx < 0 || byteIdx >= len(b.data) {
-			return v << uint(b.bpc-i-1)
+		if byteIdx < 0 || byteIdx >= int64(len(b.data)) {
+			// Past the data the missing bits read as 0.
+			return v << uint(b.bpc-i)
 		}
 		bit := (b.data[byteIdx] >> uint(7-(b.pos&7))) & 1
 		v = v<<1 | uint32(bit)
@@ -1343,6 +1564,12 @@ func applyDCTColorTransform(r *Reader, data []byte, parm Dict) []byte {
 	return out
 }
 
+// postProcessJPEG is applyJPEGColorAndDecode under the name the scan
+// converter's callers use.
+func (im ImageRef) postProcessJPEG(img image.Image, jpegData []byte) image.Image {
+	return im.applyJPEGColorAndDecode(img, jpegData)
+}
+
 // applyJPEGColorAndDecode applies colour-key masking on raw decoded JPEG
 // samples (§8.9.6.4), then applies the PDF image dictionary's /Decode array
 // (including ISO 32000-1 §8.9.5.2 Table 90 defaults for /Lab) and
@@ -1354,14 +1581,7 @@ func (im ImageRef) applyJPEGColorAndDecode(img image.Image, jpegData []byte) ima
 	csObj := readColorSpace(im.r, im.stream.dict["ColorSpace"], 0)
 	dec := floatArray(im.r, im.stream.dict["Decode"])
 	useCal := csObj != nil && csObj.isCalibrated()
-	// Check whether /Decode differs from identity [0 1 0 1 ...].
-	nonIdentityDec := false
-	for i := 0; i+1 < len(dec); i += 2 {
-		if math.Abs(dec[i]) > 1e-6 || math.Abs(dec[i+1]-1) > 1e-6 {
-			nonIdentityDec = true
-			break
-		}
-	}
+	nonIdentityDec := !decodeArrayIsIdentity(dec)
 	// Go's image/jpeg undoes Adobe's APP14 CMYK inversion automatically, whereas
 	// PDF's DCTDecode delivers raw stored samples and relies on /Decode [1 0 ...].
 	cmykImg, isCMYK := img.(*image.CMYK)
@@ -1513,6 +1733,68 @@ func (im ImageRef) applyJPEGColorAndDecode(img image.Image, jpegData []byte) ima
 				clampByte(rgb[1] * 255),
 				clampByte(rgb[2] * 255),
 				alpha,
+			})
+		}
+	}
+	return out
+}
+
+// hasSMaskMatte reports whether the image's soft mask (or, failing that,
+// the image itself) declares a /Matte.
+func (im ImageRef) hasSMaskMatte() bool {
+	if im.stream == nil || im.r == nil {
+		return false
+	}
+	if stm, ok := im.r.resolve(im.stream.dict["SMask"]).(*rawStream); ok {
+		if len(floatArray(im.r, stm.dict["Matte"])) > 0 {
+			return true
+		}
+	}
+	return len(floatArray(im.r, im.stream.dict["Matte"])) > 0
+}
+
+// applySoftMaskCMYKMatte is applySoftMaskWithMatte for samples still in
+// DeviceCMYK with a four-component /Matte: the matte is taken out in CMYK,
+// c = m + (c' - m) / alpha, before the colour is converted, since the
+// conversion to RGB does not commute with the blend.
+func applySoftMaskCMYKMatte(base *image.CMYK, mask *image.Gray, matte []float64) image.Image {
+	b := base.Bounds()
+	mb := mask.Bounds()
+	if mb.Dx() == 0 || mb.Dy() == 0 || b.Dx() == 0 || b.Dy() == 0 {
+		return base
+	}
+	w, h := max(b.Dx(), mb.Dx()), max(b.Dy(), mb.Dy())
+	if w > maxImageDim || h > maxImageDim || int64(w)*int64(h) > maxImagePixels {
+		w, h = b.Dx(), b.Dy()
+		if w > maxImageDim || h > maxImageDim || int64(w)*int64(h) > maxImagePixels {
+			return base
+		}
+	}
+	mc, mm, my, mk := clamp01(matte[0]), clamp01(matte[1]), clamp01(matte[2]), clamp01(matte[3])
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		by := b.Min.Y + int(int64(y)*int64(b.Dy())/int64(h))
+		myPos := mb.Min.Y + int(int64(y)*int64(mb.Dy())/int64(h))
+		for x := 0; x < w; x++ {
+			px := base.CMYKAt(b.Min.X+int(int64(x)*int64(b.Dx())/int64(w)), by)
+			a8 := mask.GrayAt(mb.Min.X+int(int64(x)*int64(mb.Dx())/int64(w)), myPos).Y
+			if a8 == 0 {
+				continue // fully transparent: nothing of the colour is left to recover
+			}
+			cf, mf, yf, kf := float64(px.C)/255, float64(px.M)/255, float64(px.Y)/255, float64(px.K)/255
+			if a8 < 255 {
+				a := float64(a8) / 255
+				cf = clamp01(mc + (cf-mc)/a)
+				mf = clamp01(mm + (mf-mm)/a)
+				yf = clamp01(my + (yf-my)/a)
+				kf = clamp01(mk + (kf-mk)/a)
+			}
+			rgb := cmykRGB(cf, mf, yf, kf)
+			out.SetNRGBA(x, y, color.NRGBA{
+				clampByte(rgb[0] * 255),
+				clampByte(rgb[1] * 255),
+				clampByte(rgb[2] * 255),
+				a8,
 			})
 		}
 	}

@@ -194,7 +194,7 @@ func parseEncodingCMapStream(data []byte, spec *cmapSpec) {
 				if err2 != nil {
 					break
 				}
-				if s, ok := src.(String); ok {
+				if s, ok := src.(String); ok && len(s) > 0 && len(s) <= 4 {
 					if cid, ok := toInt(dst); ok && cid >= 0 && cid <= 65535 {
 						spec.cidMap[beCode(s)] = uint16(cid)
 					}
@@ -220,7 +220,7 @@ func parseEncodingCMapStream(data []byte, spec *cmapSpec) {
 				loS, ok1 := lo.(String)
 				hiS, ok2 := hi.(String)
 				cidStart, ok3 := toInt(dst)
-				if !ok1 || !ok2 || !ok3 {
+				if !ok1 || !ok2 || !ok3 || len(loS) == 0 || len(loS) != len(hiS) || len(loS) > 4 {
 					continue
 				}
 				start, end := beCode(loS), beCode(hiS)

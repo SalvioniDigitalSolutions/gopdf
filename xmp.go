@@ -133,8 +133,9 @@ func unescapeXML(s string) string {
 }
 
 func escapeXML(s string) string {
+	s = sanitizeXMLText(s)
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;",
-		`"`, "&quot;")
+		`"`, "&quot;", "'", "&apos;")
 	return r.Replace(s)
 }
 
@@ -248,6 +249,11 @@ func xmpPacket(info Info, created time.Time, extra string) []byte {
 		simple("xmp:ModifyDate", stamp)
 	}
 	b.WriteString(extra)
+	if strings.Contains(extra, "pdfuaid:part") && !strings.Contains(extra, "pdfaExtension:schemas") {
+		if part := xmpElementOrAttr(extra, "pdfaid:part"); part == "1" || part == "2" || part == "3" {
+			b.WriteString(pdfaUAExtensionSchemaXMP(strings.Contains(extra, "pdfuaid:rev")))
+		}
+	}
 	b.WriteString("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n")
 	// The padding is what lets a later tool rewrite the packet without
 	// moving anything after it, and the specification asks for it.
@@ -256,4 +262,40 @@ func xmpPacket(info Info, created time.Time, extra string) []byte {
 	}
 	b.WriteString(`<?xpacket end="w"?>`)
 	return []byte(b.String())
+}
+
+// pdfaUAExtensionSchemaXMP emits the PDF/A XMP Extension Schema declaration
+// (ISO 19005-1/2/3, veraPDF rule 6.6.2.3.1-2) for the PDF/UA identification
+// namespace (http://www.aiim.org/pdfua/ns/id/) so strict PDF/A + PDF/UA
+// validators accept pdfuaid properties alongside PDF/A-1/2/3 metadata.
+func pdfaUAExtensionSchemaXMP(includeRev bool) string {
+	var b strings.Builder
+	b.WriteString(`   <pdfaExtension:schemas xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/" xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#" xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">` + "\n")
+	b.WriteString("    <rdf:Bag>\n")
+	b.WriteString("     <rdf:li rdf:parseType=\"Resource\">\n")
+	b.WriteString("      <pdfaSchema:schema>PDF/UA Universal Accessibility Schema</pdfaSchema:schema>\n")
+	b.WriteString("      <pdfaSchema:namespaceURI>http://www.aiim.org/pdfua/ns/id/</pdfaSchema:namespaceURI>\n")
+	b.WriteString("      <pdfaSchema:prefix>pdfuaid</pdfaSchema:prefix>\n")
+	b.WriteString("      <pdfaSchema:property>\n")
+	b.WriteString("       <rdf:Seq>\n")
+	b.WriteString("        <rdf:li rdf:parseType=\"Resource\">\n")
+	b.WriteString("         <pdfaProperty:name>part</pdfaProperty:name>\n")
+	b.WriteString("         <pdfaProperty:valueType>Integer</pdfaProperty:valueType>\n")
+	b.WriteString("         <pdfaProperty:category>internal</pdfaProperty:category>\n")
+	b.WriteString("         <pdfaProperty:description>Part of ISO 14289 standard</pdfaProperty:description>\n")
+	b.WriteString("        </rdf:li>\n")
+	if includeRev {
+		b.WriteString("        <rdf:li rdf:parseType=\"Resource\">\n")
+		b.WriteString("         <pdfaProperty:name>rev</pdfaProperty:name>\n")
+		b.WriteString("         <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n")
+		b.WriteString("         <pdfaProperty:category>internal</pdfaProperty:category>\n")
+		b.WriteString("         <pdfaProperty:description>Revision year of ISO 14289 standard</pdfaProperty:description>\n")
+		b.WriteString("        </rdf:li>\n")
+	}
+	b.WriteString("       </rdf:Seq>\n")
+	b.WriteString("      </pdfaSchema:property>\n")
+	b.WriteString("     </rdf:li>\n")
+	b.WriteString("    </rdf:Bag>\n")
+	b.WriteString("   </pdfaExtension:schemas>\n")
+	return b.String()
 }

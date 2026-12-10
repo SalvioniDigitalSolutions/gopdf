@@ -5,3 +5,10 @@ examples/edit/edit
 *.test
 examples/demo/demo
 examples/stamp/stamp
+examples/redact/redact
+cmd/scan2pdf/scan2pdf
+cmd/scan2pdf-bench/scan2pdf-bench
+mask-bin
+*.exe
+*.prof
+.DS_Store

@@ -326,6 +326,9 @@ type pendingAnnot struct {
 	doc    *Document
 
 	num, apNum int // assigned at write time
+	// structParent is the annotation's /StructParent key in a tagged
+	// document, or 0 for none; assigned at write time.
+	structParent int
 }
 
 // pdfPoint converts a top-left point on the page to PDF user-space coordinates,
@@ -1096,6 +1099,15 @@ func writeAnnotationWithPageRef(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot
 	if !a.aa.isEmpty() {
 		ow.str(" /AA ")
 		writeValue(ow, a.aa.toDictWith(resolvePage, layerRefFn), &litCtx)
+	}
+	if a.structParent > 0 {
+		ow.printf(" /StructParent %d", a.structParent)
+		if _, ok := a.dict["Contents"]; !ok {
+			// ISO 14289-1 §7.18.1: a tagged annotation needs an alternate
+			// description.
+			ow.str(" /Contents ")
+			ow.pdfString(annotFallbackContents(a.dict))
+		}
 	}
 	if a.ap != nil {
 		ow.printf(" /AP << /N %d 0 R >>", a.apNum)

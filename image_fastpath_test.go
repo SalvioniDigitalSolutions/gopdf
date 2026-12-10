@@ -13,7 +13,7 @@ func refNext(b *bitReader) uint32 {
 	var v uint32
 	for i := 0; i < b.bpc; i++ {
 		byteIdx := b.rowStart + (b.pos >> 3)
-		if byteIdx >= len(b.data) {
+		if byteIdx >= int64(len(b.data)) {
 			return v << uint(b.bpc-i-1)
 		}
 		bit := (b.data[byteIdx] >> uint(7-(b.pos&7))) & 1

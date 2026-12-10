@@ -167,8 +167,15 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 					bits = l
 				}
 			}
-			switch m, _ := r.resolve(f["CFM"]).(Name); m {
-			case "", "None":
+			if f["CFM"] == nil {
+				return cryptNone, bits, nil
+			}
+			m, ok := r.resolve(f["CFM"]).(Name)
+			if !ok {
+				return cryptNone, 0, errors.New("gopdf: malformed crypt filter /CFM")
+			}
+			switch m {
+			case "None":
 				return cryptNone, bits, nil
 			case "V2":
 				return cryptRC4, bits, nil
@@ -179,7 +186,7 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 			case "AESV4", "AESGCM":
 				return cryptAESGCM, 256, nil
 			default:
-				return cryptNone, bits, fmt.Errorf("gopdf: unsupported crypt filter method /%s", m)
+				return cryptNone, 0, fmt.Errorf("gopdf: unsupported crypt filter method /%s", m)
 			}
 		}
 		for cfName, rawCF := range cf {
@@ -191,21 +198,29 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 				c.filters[cfName] = m
 			}
 		}
+		// A filter name that /CF does not define is an error rather than
+		// silently no encryption: reading it as Identity would hand back
+		// ciphertext as content (and write plaintext on an update).
 		lookup := func(key Name) (cryptMethod, int, error) {
 			name, _ := r.resolve(enc[key]).(Name)
 			if name == "" || name == "Identity" {
 				return cryptNone, length, nil
 			}
-			f, _ := r.resolve(cf[name]).(Dict)
+			f, ok := r.resolve(cf[name]).(Dict)
+			if !ok {
+				return cryptNone, 0, fmt.Errorf("gopdf: unknown crypt filter /%s", name)
+			}
 			return parseCFEntry(f)
 		}
+		var stmLen, strLen int
 		var err error
-		if c.stmF, length, err = lookup("StmF"); err != nil {
+		if c.stmF, stmLen, err = lookup("StmF"); err != nil {
 			return nil, err
 		}
-		if c.strF, _, err = lookup("StrF"); err != nil {
+		if c.strF, strLen, err = lookup("StrF"); err != nil {
 			return nil, err
 		}
+		length = maxInt(stmLen, strLen)
 		if _, hasEFF := enc["EFF"]; hasEFF {
 			effMethod, effBits, err := lookup("EFF")
 			if err != nil {
@@ -635,7 +650,16 @@ func aesCBCDecrypt(key, data []byte) ([]byte, error) {
 	out := make([]byte, len(body))
 	cipher.NewCBCDecrypter(block, iv).CryptBlocks(out, body)
 	if pad := int(out[len(out)-1]); pad >= 1 && pad <= aes.BlockSize && pad <= len(out) {
-		out = out[:len(out)-pad]
+		valid := true
+		for i := len(out) - pad; i < len(out); i++ {
+			if out[i] != byte(pad) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			out = out[:len(out)-pad]
+		}
 	}
 	return out, nil
 }
@@ -941,7 +965,7 @@ func buildAES128(userPw, ownerPw string, p int32, id []byte, encryptMetadata boo
 	u = append(u, make([]byte, 16)...) // pad to the required 32 bytes
 
 	return &stdCrypt{
-		key: key, r: 4, stmF: cryptAESV2, strF: cryptAESV2, id: id,
+		key: key, r: 4, stmF: cryptAESV2, strF: cryptAESV2, encryptMetadata: encryptMetadata, id: id,
 		encDict: Dict{
 			"Filter": Name("Standard"), "V": int64(4), "R": int64(4),
 			"Length": int64(128), "P": int64(p),
@@ -1009,7 +1033,7 @@ func buildAES256(userPw, ownerPw string, p int32, encryptMetadata, useGCM bool) 
 		v, r = 6, 7
 	}
 	return &stdCrypt{
-		key: key, r: int(r), stmF: cm, strF: cm,
+		key: key, r: int(r), stmF: cm, strF: cm, encryptMetadata: encryptMetadata,
 		encDict: Dict{
 			"Filter": Name("Standard"), "V": v, "R": r,
 			"Length": int64(256), "P": int64(p),
