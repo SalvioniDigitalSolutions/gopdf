@@ -247,3 +247,58 @@ func TestScanCheckpointFingerprintCoversEngineConfig(t *testing.T) {
 		t.Fatal("engines configured differently share a checkpoint fingerprint")
 	}
 }
+
+func TestDetectTextLanguage(t *testing.T) {
+	for _, tc := range []struct{ text, want string }{
+		{"Der Vorstand hat die Bilanz geprüft und sie ist nicht zu beanstanden, die Zahlen sind auf dem Stand des Jahres und werden mit dem Bericht vorgelegt.", "de"},
+		{"Le conseil a approuvé les comptes et la direction est chargée de la mise en œuvre des mesures pour les clients dans le cadre du plan qui sont prévues.", "fr"},
+		{"The board has approved the accounts and the management is responsible for the measures that are planned for this year, which will be reported.", "en"},
+		{"El consejo aprobó las cuentas y la dirección es responsable de las medidas para los clientes, como se indica en el plan del año y con sus objetivos.", "es"},
+		{"Совет директоров утвердил годовой отчёт компании.", "ru"},
+		{"在过去的一年里，公司的销售额大幅增长。", "zh"},
+		{"取締役会は、来年度の事業計画を承認しました。", "ja"},
+		{"تمت الموافقة على التقرير السنوي للشركة", "ar"},
+		{"Invoice 2041 Qty 3", ""}, // too little to tell
+	} {
+		if got := detectTextLanguage(tc.text); got != tc.want {
+			t.Errorf("detectTextLanguage(%.30q) = %q, want %q", tc.text, got, tc.want)
+		}
+	}
+}
+
+// TestScanAutoLanguageSetsCatalogLang: with Language "auto" the catalog
+// /Lang was always "en", whatever the document was written in.
+func TestScanAutoLanguageSetsCatalogLang(t *testing.T) {
+	var words []OCRLayoutWord
+	x, y := 60, 80
+	for i, w := range strings.Fields("Der Vorstand hat die Bilanz geprüft und sie ist nicht zu beanstanden die Zahlen sind auf dem Stand und werden mit dem Bericht vorgelegt") {
+		ww := 14 * len([]rune(w))
+		if x+ww > 840 {
+			x, y = 60, y+40
+		}
+		words = append(words, OCRLayoutWord{OCRWord: OCRWord{Text: w, X: x, Y: y, W: ww, H: 24, Confidence: 0.96}, Block: 1, Paragraph: 1, Line: 1 + (y-80)/40, WordNum: i + 1})
+		x += ww + 12
+	}
+	img := makeCleanWordCanvas(900, 1200, words)
+	pdfBytes := wrapImagesInPDF(t, []*image.NRGBA{img}, A4)
+	for _, tc := range []struct{ lang, want string }{{"auto", "de"}, {"", "de"}, {"fr", "fr"}} {
+		out, rep, err := ConvertScannedBytesContext(context.Background(), pdfBytes, ScanConvertOptions{
+			OCR: &e2eStaticOCR{refW: 900, refH: 1200, words: words}, Language: tc.lang,
+			NoAutoRotate: true, NoDeskew: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewReader(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if s, ok := r.resolve(r.Catalog()["Lang"]).(String); ok {
+			got = decodeTextString(s)
+		}
+		if rep.Language != tc.want || got != tc.want {
+			t.Errorf("Language %q: report %q, catalog /Lang %q, want %q", tc.lang, rep.Language, got, tc.want)
+		}
+	}
+}

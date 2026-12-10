@@ -1222,3 +1222,11 @@ func TestBatchAndWatchCanceledNeverQuarantines(t *testing.T) {
 		}
 	})
 }
+
+func TestPrimaryBCP47LeavesAutoToTheConverter(t *testing.T) {
+	for in, want := range map[string]string{"auto": "auto", "script/Latin": "auto", "deu": "de", "chi_sim": "zh-Hans"} {
+		if got := primaryBCP47([]string{in}); got != want {
+			t.Errorf("primaryBCP47(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

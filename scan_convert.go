@@ -75,8 +75,15 @@ type ScanConvertOptions struct {
 	BackgroundQuality int
 
 	// Language is the BCP-47 language tag written to catalog /Lang when
-	// tagging is enabled (default: "en").
+	// tagging is enabled. Empty or "auto" (the default) uses the language
+	// of the text read: the dominant script, or for Latin script English,
+	// German, French, Spanish, Italian, Portuguese or Dutch by their
+	// common words; "en" when the text does not tell.
 	Language string
+
+	// languageAuto records that Language was empty or "auto" before
+	// normalization.
+	languageAuto bool
 
 	// FontResolver optionally overrides SystemFonts() for resolving local
 	// TrueType/OpenType font bytes when embedding fonts.
@@ -316,7 +323,7 @@ func DefaultScanConvertOptions(ocr OCREngine) ScanConvertOptions {
 		OCR:           ocr,
 		DPI:           300,
 		MinConfidence: 0.25,
-		Language:      "en",
+		Language:      "auto",
 	}
 }
 
@@ -346,6 +353,7 @@ func (o ScanConvertOptions) normalized() ScanConvertOptions {
 	}
 	if out.Language == "" || strings.EqualFold(strings.TrimSpace(out.Language), "auto") {
 		out.Language = "en"
+		out.languageAuto = true
 	}
 	if out.Workers <= 0 {
 		out.Workers = runtime.NumCPU()
@@ -433,6 +441,9 @@ type PageConvertReport struct {
 
 // ScanConvertReport summarizes a full document conversion.
 type ScanConvertReport struct {
+	// Language is the document language written to catalog /Lang: the
+	// Language option, or the one detected when it is "auto".
+	Language               string              `json:"language,omitempty"`
 	TotalPages             int                 `json:"total_pages"`
 	ScannedPages           int                 `json:"scanned_pages"`
 	DigitalPages           int                 `json:"digital_pages"`
@@ -1033,6 +1044,14 @@ func assembleConvertedDocument(
 	srcSigs []string,
 	opts ScanConvertOptions,
 ) (*ScanConvertReport, error) {
+	if opts.languageAuto {
+		if lg := detectDocumentLanguage(results); lg != "" {
+			opts.Language = lg
+			if doc.docLang != "" {
+				doc.docLang = lg
+			}
+		}
+	}
 	// Detect near-duplicate pages via 64-bit perceptual dHash across non-blank
 	// scanned pages, and optionally drop blank / duplicate pages before assembly.
 	hashes := make([]uint64, len(results))
@@ -1111,6 +1130,7 @@ func assembleConvertedDocument(
 	}
 
 	report := &ScanConvertReport{
+		Language:              opts.Language,
 		TotalPages:            nOut,
 		BlankPagesDropped:     blankDropped,
 		DuplicatePagesFound:   dupFound,
