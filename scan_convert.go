@@ -4140,6 +4140,19 @@ func emitConvertedLineTagged(doc *Document, p *Page, fm *scanFontManager,
 			tz = math.Max(50.0, math.Min(200.0, ratio))
 		} else if math.Abs(ratio-100.0) > 3.0 {
 			tz = math.Max(88.0, math.Min(112.0, ratio))
+			// A line that would still be wider than the scan's is set in
+			// a smaller size rather than left to run past its box: the
+			// size of CJK text, whose characters fill their em, came out a
+			// quarter too large, and the end of each line ran off the page,
+			// where viewers and text extraction lose it.
+			if ratio < 88.0 {
+				k := ratio / 88.0
+				for i := range segs {
+					segs[i].fontSize *= k
+					segs[i].risePt *= k
+				}
+				naturalW *= k
+			}
 		}
 	}
 

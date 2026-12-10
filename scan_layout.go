@@ -317,7 +317,7 @@ func buildPageLayout(img *image.NRGBA, words []analyzedWord, sl *structuralLines
 	}
 
 	// 1. Group words into horizontal lines and split across vertical rules / wide column gutters.
-	lines := groupWordsIntoLines(words, sl, scaleX, scaleY)
+	lines := groupWordsIntoLinesOnImage(img, words, sl, scaleX, scaleY)
 	if len(lines) == 0 {
 		return plan
 	}
@@ -369,6 +369,16 @@ func buildPageLayout(img *image.NRGBA, words []analyzedWord, sl *structuralLines
 // across vertical structural rules or wide column/table gutters, and computes
 // exact pixel baselines, font sizes, monospace hints, and merged styled spans.
 func groupWordsIntoLines(words []analyzedWord, sl *structuralLines, scaleX, scaleY float64) []convLine {
+	return groupWordsIntoLinesOnImage(nil, words, sl, scaleX, scaleY)
+}
+
+// groupWordsIntoLinesOnImage is groupWordsIntoLines that, given the page
+// image, splits a line at a wide gap between word boxes only when the gap
+// is blank on the page: a column gutter or a table's column space is, but
+// tesseract's boxes for CJK text are not always where the characters are
+// ("增长" reported as a 6-pixel box past the comma), and a line of Chinese
+// or Japanese was cut in two side by side blocks, read out of order.
+func groupWordsIntoLinesOnImage(img *image.NRGBA, words []analyzedWord, sl *structuralLines, scaleX, scaleY float64) []convLine {
 	if len(words) == 0 {
 		return nil
 	}
@@ -447,7 +457,7 @@ func groupWordsIntoLines(words []analyzedWord, sl *structuralLines, scaleX, scal
 					split = true
 				} else if gapPx > math.Max(medH*2.0, 12.0/math.Max(scaleX, 1e-6)) {
 					// Wide tab/column/table gutter wider than justified inter-word space.
-					split = true
+					split = !gapHoldsText(img, prev.inkX1+1, cur.inkX0, min(prev.inkY0, cur.inkY0), max(prev.inkY1, cur.inkY1), medH)
 				}
 			}
 			if split {
@@ -3200,4 +3210,31 @@ func absInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// gapHoldsText reports whether the gap [x0,x1) x [y0,y1] of img holds text:
+// ink in at least a quarter of its columns, and in no fewer than half a
+// line height of them. A gutter is blank, or crossed by a speck.
+func gapHoldsText(img *image.NRGBA, x0, x1, y0, y1 int, lineH float64) bool {
+	if img == nil {
+		return false
+	}
+	b := img.Bounds()
+	x0, x1 = max(x0, b.Min.X), min(x1, b.Max.X)
+	y0, y1 = max(y0, b.Min.Y), min(y1, b.Max.Y-1)
+	if x1 <= x0 || y1 < y0 {
+		return false
+	}
+	inked := 0
+	for x := x0; x < x1; x++ {
+		for y := y0; y <= y1; y++ {
+			o := img.PixOffset(x, y)
+			p := img.Pix[o : o+3 : o+3]
+			if int(p[0])*299+int(p[1])*587+int(p[2])*114 < 110*1000 {
+				inked++
+				break
+			}
+		}
+	}
+	return inked*4 >= x1-x0 && float64(inked) >= lineH*0.5
 }
