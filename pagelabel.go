@@ -172,27 +172,33 @@ type numberTreeEntry struct {
 // integers: the same /Kids and /Limits, with /Nums where a name tree has
 // /Names.
 func (r *Reader) numberTree(v any, depth int) []numberTreeEntry {
-	if depth > 32 {
-		return nil
-	}
-	node, ok := r.resolve(v).(Dict)
-	if !ok {
-		return nil
-	}
 	var out []numberTreeEntry
+	r.numberTreeWalk(v, depth, make(map[Ref]bool), &out)
+	return out
+}
+
+// numberTreeWalk visits each node once: a node listed twice, or reached
+// through two references, would otherwise double the walk at every level.
+func (r *Reader) numberTreeWalk(v any, depth int, seen map[Ref]bool, out *[]numberTreeEntry) {
+	if depth > 32 {
+		return
+	}
+	node, ok := r.resolveUnseen(v, seen).(Dict)
+	if !ok {
+		return
+	}
 	if arr, ok := r.resolve(node["Nums"]).(Array); ok {
 		for i := 0; i+1 < len(arr); i += 2 {
 			key, ok := toInt(r.resolve(arr[i]))
 			if !ok {
 				continue
 			}
-			out = append(out, numberTreeEntry{key: key, value: arr[i+1]})
+			*out = append(*out, numberTreeEntry{key: key, value: arr[i+1]})
 		}
 	}
 	for _, kid := range arrayOf(r, node["Kids"]) {
-		out = append(out, r.numberTree(kid, depth+1)...)
+		r.numberTreeWalk(kid, depth+1, seen, out)
 	}
-	return out
 }
 
 // --- writing ---

@@ -865,6 +865,34 @@ func (r *Reader) resolveErr(v any) (any, error) {
 	return nil, nil
 }
 
+// resolveUnseen is resolve for walks of trees that must reach each object
+// once: every indirect reference followed is recorded in seen, and a value
+// reached through a reference already there reads as nil. Recording the
+// whole chain, not only the first reference, keeps an object reached
+// through two different objects that merely refer to it ("5 0 obj 7 0 R
+// endobj") from being walked twice.
+func (r *Reader) resolveUnseen(v any, seen map[Ref]bool) any {
+	for i := 0; i < 32; i++ {
+		ref, ok := v.(Ref)
+		if !ok {
+			return v
+		}
+		if seen[ref] {
+			return nil
+		}
+		seen[ref] = true
+		if _, exists := r.xref[ref.Num]; exists && !r.refMatchesXref(ref) {
+			return nil
+		}
+		obj, err := r.object(ref.Num)
+		if err != nil {
+			return nil
+		}
+		v = obj
+	}
+	return nil
+}
+
 // resolve follows indirect references until a direct value is reached.
 func (r *Reader) resolve(v any) any {
 	val, err := r.resolveErr(v)
