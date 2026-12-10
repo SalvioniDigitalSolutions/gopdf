@@ -1025,6 +1025,8 @@ func fontRequestForStyle(s fontStyleKey) FontRequest {
 	switch {
 	case s.mono:
 		base = "CourierNew"
+	case s.face != "" && isSerifTypeface(s.face) == s.serif:
+		base = compactFamily(s.face)
 	case s.serif:
 		base = "TimesNewRoman"
 	default:

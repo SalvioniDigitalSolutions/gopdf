@@ -85,6 +85,10 @@ type ScanConvertOptions struct {
 	// normalization.
 	languageAuto bool
 
+	// typefaces is the conversion's set of typeface candidates, nil when
+	// fonts are not embedded.
+	typefaces *typefaceSet
+
 	// FontResolver optionally overrides SystemFonts() for resolving local
 	// TrueType/OpenType font bytes when embedding fonts.
 	FontResolver func(FontRequest) []byte
@@ -627,6 +631,9 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 	doc.SetInfo(srcInfo)
 
 	fm := newScanFontManager(doc, !opts.NoEmbedFonts, opts.FontResolver)
+	if !opts.NoEmbedFonts {
+		opts.typefaces = newTypefaceSet(fm.resolver)
+	}
 
 	type pageWork struct {
 		srcPage             int
@@ -2607,6 +2614,7 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 
 	// Analyze local ink/background colors, tight bounds, and typography.
 	analyzed := analyzeOCRWords(img, rawWords, sl, opts.MinConfidence)
+	applyPageTypefaces(opts.typefaces, img, analyzed)
 
 	// Protect detected 1D/2D barcodes & QR codes from OCR hallucinations so
 	// spurious tokens inside barcode modules never inpaint or corrupt scannable codes.

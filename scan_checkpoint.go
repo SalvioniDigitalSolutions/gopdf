@@ -81,6 +81,7 @@ func (c *scanCheckpointer) cleanup() {
 
 type chkFontStyle struct {
 	Serif, Mono, Bold, Italic bool
+	Face                      string
 }
 
 type chkSpan struct {
@@ -322,7 +323,7 @@ func toChkPageItem(res convertedPageData) (chkPageItem, error) {
 			AngleDeg:   mt.AngleDeg,
 			FontSizePt: mt.FontSizePt,
 			Color:      mt.Color,
-			Style:      chkFontStyle{mt.Style.serif, mt.Style.mono, mt.Style.bold, mt.Style.italic},
+			Style:      chkFontStyle{mt.Style.serif, mt.Style.mono, mt.Style.bold, mt.Style.italic, mt.Style.face},
 		})
 	}
 
@@ -345,7 +346,7 @@ func toChkPageItem(res convertedPageData) (chkPageItem, error) {
 				Y1Pt:       l.y1Pt,
 				BaselinePt: l.baselinePt,
 				FontSizePt: l.fontSizePt,
-				Dominant:   chkFontStyle{l.dominant.serif, l.dominant.mono, l.dominant.bold, l.dominant.italic},
+				Dominant:   chkFontStyle{l.dominant.serif, l.dominant.mono, l.dominant.bold, l.dominant.italic, l.dominant.face},
 				BlockID:    l.blockID,
 				ParID:      l.parID,
 				InTable:    l.inTable,
@@ -353,14 +354,14 @@ func toChkPageItem(res convertedPageData) (chkPageItem, error) {
 			for _, w := range l.words {
 				cl.Words = append(cl.Words, chkWord{
 					Text:  w.text,
-					Style: chkFontStyle{w.style.serif, w.style.mono, w.style.bold, w.style.italic},
+					Style: chkFontStyle{w.style.serif, w.style.mono, w.style.bold, w.style.italic, w.style.face},
 					Fg:    w.fg,
 				})
 			}
 			for _, s := range l.spans {
 				cl.Spans = append(cl.Spans, chkSpan{
 					Text:  s.text,
-					Style: chkFontStyle{s.style.serif, s.style.mono, s.style.bold, s.style.italic},
+					Style: chkFontStyle{s.style.serif, s.style.mono, s.style.bold, s.style.italic, s.style.face},
 					Color: s.color,
 					X0Pt:  s.x0Pt,
 					X1Pt:  s.x1Pt,
@@ -509,7 +510,7 @@ func fromChkPageItem(item chkPageItem) (convertedPageData, error) {
 			AngleDeg:   mt.AngleDeg,
 			FontSizePt: mt.FontSizePt,
 			Color:      mt.Color,
-			Style:      fontStyleKey{mt.Style.Serif, mt.Style.Mono, mt.Style.Bold, mt.Style.Italic},
+			Style:      fontStyleKey{mt.Style.Serif, mt.Style.Mono, mt.Style.Bold, mt.Style.Italic, mt.Style.Face},
 		})
 	}
 
@@ -532,7 +533,7 @@ func fromChkPageItem(item chkPageItem) (convertedPageData, error) {
 				y1Pt:       cl.Y1Pt,
 				baselinePt: cl.BaselinePt,
 				fontSizePt: cl.FontSizePt,
-				dominant:   fontStyleKey{cl.Dominant.Serif, cl.Dominant.Mono, cl.Dominant.Bold, cl.Dominant.Italic},
+				dominant:   fontStyleKey{cl.Dominant.Serif, cl.Dominant.Mono, cl.Dominant.Bold, cl.Dominant.Italic, cl.Dominant.Face},
 				blockID:    cl.BlockID,
 				parID:      cl.ParID,
 				inTable:    cl.InTable,
@@ -540,14 +541,14 @@ func fromChkPageItem(item chkPageItem) (convertedPageData, error) {
 			for _, cw := range cl.Words {
 				l.words = append(l.words, analyzedWord{
 					text:  cw.Text,
-					style: fontStyleKey{cw.Style.Serif, cw.Style.Mono, cw.Style.Bold, cw.Style.Italic},
+					style: fontStyleKey{cw.Style.Serif, cw.Style.Mono, cw.Style.Bold, cw.Style.Italic, cw.Style.Face},
 					fg:    cw.Fg,
 				})
 			}
 			for _, cs := range cl.Spans {
 				l.spans = append(l.spans, convSpan{
 					text:  cs.Text,
-					style: fontStyleKey{cs.Style.Serif, cs.Style.Mono, cs.Style.Bold, cs.Style.Italic},
+					style: fontStyleKey{cs.Style.Serif, cs.Style.Mono, cs.Style.Bold, cs.Style.Italic, cs.Style.Face},
 					color: cs.Color,
 					x0Pt:  cs.X0Pt,
 					x1Pt:  cs.X1Pt,

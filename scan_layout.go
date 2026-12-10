@@ -883,6 +883,10 @@ func harmonizePageMonospace(lines []convLine) {
 	if multiTotal < 3 {
 		return
 	}
+	// A line turned back from monospace takes the class and typeface of
+	// the page's proportional lines: it lost them when it was taken for
+	// monospace, and a dated line of a Georgia letter came out in Arial.
+	propSerif, propFace := pageProportionalStyle(lines)
 	setLineMono := func(ln *convLine, wantMono bool) {
 		if ln.dominant.mono == wantMono {
 			return
@@ -897,14 +901,21 @@ func harmonizePageMonospace(lines []convLine) {
 			ln.dominant.serif = false
 			ln.dominant.italic = false
 		} else {
-			ln.fontSizePt = math.Round(math.Min(144, math.Max(4, ln.fontSizePt*(0.600/0.718)))*2) / 2
+			capRatio := 0.718
+			if propSerif {
+				capRatio = 0.675
+			}
+			ln.fontSizePt = math.Round(math.Min(144, math.Max(4, ln.fontSizePt*(0.600/capRatio)))*2) / 2
 			ln.dominant.mono = false
+			ln.dominant.serif, ln.dominant.face = propSerif, propFace
 		}
 		for i := range ln.words {
 			ln.words[i].style.mono = wantMono
 			if wantMono {
 				ln.words[i].style.serif = false
 				ln.words[i].style.italic = false
+			} else {
+				ln.words[i].style.serif, ln.words[i].style.face = propSerif, propFace
 			}
 		}
 		for i := range ln.spans {
@@ -912,6 +923,8 @@ func harmonizePageMonospace(lines []convLine) {
 			if wantMono {
 				ln.spans[i].style.serif = false
 				ln.spans[i].style.italic = false
+			} else {
+				ln.spans[i].style.serif, ln.spans[i].style.face = propSerif, propFace
 			}
 		}
 	}
@@ -3237,4 +3250,28 @@ func gapHoldsText(img *image.NRGBA, x0, x1, y0, y1 int, lineH float64) bool {
 		}
 	}
 	return inked*4 >= x1-x0 && float64(inked) >= lineH*0.5
+}
+
+// pageProportionalStyle returns the serif class and typeface most of the
+// page's proportional (not monospace) words have.
+func pageProportionalStyle(lines []convLine) (serif bool, face string) {
+	type cls struct {
+		serif bool
+		face  string
+	}
+	count := map[cls]int{}
+	for _, ln := range lines {
+		for _, w := range ln.words {
+			if !w.style.mono {
+				count[cls{w.style.serif, w.style.face}] += len(w.text)
+			}
+		}
+	}
+	best, bestN := cls{}, 0
+	for c, n := range count {
+		if n > bestN || (n == bestN && (c.face < best.face || (c.face == best.face && !c.serif && best.serif))) {
+			best, bestN = c, n
+		}
+	}
+	return best.serif, best.face
 }
