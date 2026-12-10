@@ -1787,6 +1787,38 @@ func buildTableStructElems(
 // from a page's ConvertedTable.Spans onto the corresponding /Table -> /TR ->
 // /TH|/TD docStructElems so Tagged PDF serialization emits ISO 32000-1
 // /A << /O /Table /ColSpan N /RowSpan M >> attributes accurately.
+// applyTableHeaderScopes gives every TH cell a /Scope: /Column in a
+// table's first row, /Row elsewhere (a header in the first column). PDF/UA
+// requires a header cell to say what it heads (gopdf's own structure check
+// reports TABLE_TH_MISSING_SCOPE), and without it a screen reader cannot
+// associate a data cell with its header.
+func applyTableHeaderScopes(elems []docStructElem) {
+	for ei := range elems {
+		el := &elems[ei]
+		if el.role == "Table" {
+			row := 0
+			for ri := range el.children {
+				tr := &el.children[ri]
+				if tr.role != "TR" {
+					applyTableHeaderScopes(tr.children)
+					continue
+				}
+				for ci := range tr.children {
+					if tr.children[ci].role == "TH" && tr.children[ci].scope == "" {
+						tr.children[ci].scope = "Row"
+						if row == 0 {
+							tr.children[ci].scope = "Column"
+						}
+					}
+				}
+				row++
+			}
+			continue
+		}
+		applyTableHeaderScopes(el.children)
+	}
+}
+
 func applyTableSpansToStructElems(elems []docStructElem, tables []ConvertedTable) {
 	if len(elems) == 0 || len(tables) == 0 {
 		return

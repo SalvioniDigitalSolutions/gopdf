@@ -2013,7 +2013,7 @@ func SplitScannedBytesContext(ctx context.Context, pdfBytes []byte, convOpts Sca
 			}
 			defer func() { _ = doc.Close() }()
 
-			out, finalRep, ferr := finalizeConvertedPDFBytes(doc, rep, partOpts)
+			out, finalRep, ferr := finalizeConvertedPDFBytes(ctx, doc, rep, partOpts)
 			if ferr != nil {
 				return nil, finalRep, fmt.Errorf("gopdf: finalizing split part %d: %w", i+1, ferr)
 			}

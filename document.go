@@ -322,6 +322,7 @@ type docStructElem struct {
 	hasBBox    bool       // emits /A << /O /Layout /BBox [x0 y0 x1 y1] >>
 	colSpan    int        // > 1 emits /A << /O /Table /ColSpan N >>
 	rowSpan    int        // > 1 emits /A << /O /Table /RowSpan M >>
+	scope      string     // "Column", "Row" or "Both" emits /A << /O /Table /Scope /... >> (TH)
 	children   []docStructElem
 }
 

@@ -123,6 +123,51 @@ type ContextScriptOCREngine interface {
 	RecognizeWithLanguagesContext(ctx context.Context, img image.Image, langs []string) (OCRPageLayout, error)
 }
 
+// OCRConfigFingerprinter is an optional extension of OCREngine that
+// describes the engine's configuration (languages, models, modes) as a
+// string. A checkpointed conversion records it and does not resume with
+// pages an engine read under a different configuration: before, only the
+// engine's Go type was compared, and changing the language between runs
+// mixed pages read with both.
+type OCRConfigFingerprinter interface {
+	OCRConfigFingerprint() string
+}
+
+// ocrConfigFingerprint returns engine's configuration fingerprint, or "".
+func ocrConfigFingerprint(engine OCREngine) string {
+	if fp, ok := engine.(OCRConfigFingerprinter); ok {
+		return fp.OCRConfigFingerprint()
+	}
+	return ""
+}
+
+type ocrImageDPIKey struct{}
+
+// WithOCRImageDPI returns a copy of ctx that tells an OCR engine the
+// resolution, in dots per inch, of the image it is given with it. The
+// converter knows the resolution of every page it reads, while the image
+// handed to an engine carries none: without the hint Tesseract guessed
+// (387 DPI for a 300 DPI scan) and lost or garbled whole ruled tables.
+// Engines read it with OCRImageDPI; a value outside 30..4800 is ignored.
+func WithOCRImageDPI(ctx context.Context, dpi float64) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !(dpi >= 30 && dpi <= 4800) {
+		return ctx
+	}
+	return context.WithValue(ctx, ocrImageDPIKey{}, dpi)
+}
+
+// OCRImageDPI reports the image resolution WithOCRImageDPI put in ctx.
+func OCRImageDPI(ctx context.Context) (float64, bool) {
+	if ctx == nil {
+		return 0, false
+	}
+	dpi, ok := ctx.Value(ocrImageDPIKey{}).(float64)
+	return dpi, ok
+}
+
 // recognizeLayoutContext runs OCR recognition honoring ctx when engine
 // implements ContextOCREngine, falling back to LayoutOCREngine or OCREngine.
 func recognizeLayoutContext(ctx context.Context, engine OCREngine, img image.Image) (OCRPageLayout, error) {

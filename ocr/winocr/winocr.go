@@ -1012,3 +1012,9 @@ try {
     exit 1
 }
 `
+
+// OCRConfigFingerprint describes the options that change what the engine
+// reads, for resumable conversions (gopdf.OCRConfigFingerprinter).
+func (e *Engine) OCRConfigFingerprint() string {
+	return fmt.Sprintf("winocr|bin=%q|l=%q", e.opts.Binary, e.opts.Languages)
+}

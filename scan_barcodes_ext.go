@@ -3521,7 +3521,10 @@ func detect1DBarcodesExtended(ctx context.Context, gray []uint8, w, h int, scale
 		if a.format == "ITF" && len(a.value) != 14 && a.hits < 2 {
 			continue
 		}
-		if a.format == "CODABAR" && a.hits < 2 && len(a.value) < 4 {
+		// Codabar has no checksum, and text strokes decode as short Codabar
+		// ("A9A" over a paragraph of prose): one data character is never
+		// enough, and fewer than three need more scanlines to agree.
+		if a.format == "CODABAR" && (len(a.value) < 4 || (a.hits < 2 && len(a.value) < 5)) {
 			continue
 		}
 		y0, y1 := a.minY, a.maxY+1

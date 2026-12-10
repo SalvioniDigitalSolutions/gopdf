@@ -26,6 +26,7 @@ import (
 	"image"
 	"image/png"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,7 +57,9 @@ type Options struct {
 	// PageSegMode is tesseract's --psm. The default, 3, suits a page of
 	// mixed text; 6 treats the image as one block, 11 as scattered text.
 	PageSegMode int
-	// DPI hints the image resolution (--dpi) to tesseract when > 0.
+	// DPI hints the image resolution (--dpi) to tesseract when > 0. A
+	// resolution the caller gives for one image (gopdf.WithOCRImageDPI, as
+	// the scan converter does for every page) takes precedence.
 	DPI int
 	// DetectOrientation enables OSD (--psm 0) detection during
 	// RecognizeLayout when requested.
@@ -502,9 +505,7 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 		"-l", strings.Join(effLangs, "+"),
 		"--psm", strconv.Itoa(e.opts.PageSegMode),
 	}
-	if e.opts.DPI > 0 {
-		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
-	}
+	args = append(args, e.dpiArgs(ctx)...)
 	args = append(args, "tsv")
 	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
@@ -531,7 +532,7 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 	}
 	res := gopdf.OCRPageLayout{
 		Words: words,
-		DPI:   float64(e.opts.DPI),
+		DPI:   float64(e.imageDPI(ctx)),
 	}
 	if e.opts.DetectOrientation {
 		if osdRan {
@@ -612,9 +613,7 @@ func (e *Engine) detectScriptFile(ctx context.Context, in string) (gopdf.OCRScri
 	defer cancel()
 
 	args := []string{safeInputPath(in), "-", "--psm", "0"}
-	if e.opts.DPI > 0 {
-		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
-	}
+	args = append(args, e.dpiArgs(ctx)...)
 	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := newLimitedBuffer(maxStdoutBytes)
@@ -671,9 +670,7 @@ func (e *Engine) DetectOrientationScript(ctx context.Context, img image.Image) (
 	defer cancel()
 
 	args := []string{safeInputPath(in), "-", "--psm", "0"}
-	if e.opts.DPI > 0 {
-		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
-	}
+	args = append(args, e.dpiArgs(ctx)...)
 	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := newLimitedBuffer(maxStdoutBytes)
@@ -774,9 +771,7 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 		"-l", strings.Join(effLangs, "+"),
 		"--psm", strconv.Itoa(psm),
 	}
-	if e.opts.DPI > 0 {
-		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
-	}
+	args = append(args, e.dpiArgs(ctx)...)
 	args = append(args, "tsv")
 	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
@@ -1064,4 +1059,28 @@ func parseTSVLayout(r io.Reader) ([]gopdf.OCRLayoutWord, error) {
 		return nil, fmt.Errorf("tesseract: reading TSV output: %w", err)
 	}
 	return out, nil
+}
+
+// imageDPI returns the resolution to tell tesseract: the one the caller
+// gave for this image (gopdf.WithOCRImageDPI), else Options.DPI, else 0
+// (tesseract estimates it).
+func (e *Engine) imageDPI(ctx context.Context) int {
+	if dpi, ok := gopdf.OCRImageDPI(ctx); ok {
+		return int(math.Round(dpi))
+	}
+	return e.opts.DPI
+}
+
+func (e *Engine) dpiArgs(ctx context.Context) []string {
+	if dpi := e.imageDPI(ctx); dpi > 0 {
+		return []string{"--dpi", strconv.Itoa(dpi)}
+	}
+	return nil
+}
+
+// OCRConfigFingerprint describes the options that change what the engine
+// reads, for resumable conversions (gopdf.OCRConfigFingerprinter).
+func (e *Engine) OCRConfigFingerprint() string {
+	return fmt.Sprintf("tesseract|bin=%q|l=%q|psm=%d|dpi=%d|osd=%v|auto=%v",
+		e.opts.Binary, e.opts.Languages, e.opts.PageSegMode, e.opts.DPI, e.opts.DetectOrientation, e.opts.AutoLanguage)
 }

@@ -322,6 +322,13 @@ func DefaultScanConvertOptions(ocr OCREngine) ScanConvertOptions {
 
 func (o ScanConvertOptions) normalized() ScanConvertOptions {
 	out := o
+	// NaN compares false with everything and slipped past every bound
+	// below ("page 1 has no area"); it means unset.
+	for _, f := range []*float64{&out.DPI, &out.MinConfidence, &out.ReviewConfidence, &out.BackdropDPI} {
+		if math.IsNaN(*f) || math.IsInf(*f, 0) {
+			*f = 0
+		}
+	}
 	if out.DPI <= 0 {
 		out.DPI = 300
 	} else if out.DPI < 72 {
@@ -577,6 +584,13 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 	if opts.PDFUA2 {
 		doc.SetPDFUA2(true)
 	}
+	// PDF/UA and PDF/A level A require a tagged document even when no page
+	// yields text to tag (a blank or photo-only scan, or born-digital pages
+	// kept as they are); tagging was only switched on by the first tagged
+	// paragraph, and such documents always failed their verification.
+	if !opts.NoTagPDF && (opts.PDFUA || opts.PDFUA2 || pdfaRequiresTags(opts.PDFA)) {
+		doc.EnableTagging("")
+	}
 	if opts.StreamMedia {
 		if err := doc.EnableMediaSpool(opts.SpoolTempDir); err != nil {
 			return nil, nil, nil, fmt.Errorf("gopdf: enabling media spool: %w", err)
@@ -826,8 +840,16 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 							}
 						}
 					} else {
-						res = processAcquiredPageContext(ctx, pw.srcPage, pw.spreadHalf, pw.info, pw.img, pw.effDPI,
-							pw.skipProcessing, pw.hybridCandidate, pw.digitalBoxes, opts)
+						// A panic in the OCR engine runs in this goroutine,
+						// where the caller cannot recover it: it is returned
+						// as the page's error instead of ending the process.
+						if perr := safeRecoverError(fmt.Sprintf("processing page %d", pw.srcPage+1), func() error {
+							res = processAcquiredPageContext(ctx, pw.srcPage, pw.spreadHalf, pw.info, pw.img, pw.effDPI,
+								pw.skipProcessing, pw.hybridCandidate, pw.digitalBoxes, opts)
+							return nil
+						}); perr != nil {
+							res = convertedPageData{index: pw.srcPage, info: pw.info, err: perr}
+						}
 					}
 					if pw.skipProcessing && len(pw.digitalOverlayWords) > 0 {
 						res.digitalOverlayWords = pw.digitalOverlayWords
@@ -985,7 +1007,7 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 		return nil, nil, nil, err
 	}
 
-	report, err := assembleConvertedDocument(doc, r, fm, results, outSrcPages, outSpreadHalves, spreadsSplit, srcSigs, opts)
+	report, err := assembleConvertedDocument(ctx, doc, r, fm, results, outSrcPages, outSpreadHalves, spreadsSplit, srcSigs, opts)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1000,6 +1022,7 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 // all processed pages (used by both ConvertScannedPDFContext and
 // ConvertScannedImagesContext when r is nil).
 func assembleConvertedDocument(
+	ctx context.Context,
 	doc *Document,
 	r *Reader,
 	fm *scanFontManager,
@@ -1110,6 +1133,9 @@ func assembleConvertedDocument(
 	outPages := make([]*Page, nOut)
 	firstTitleCandidate := ""
 	for outIdx, res := range results {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		srcPage := outSrcPages[outIdx]
 		rep := res.report
 		switch res.info.kind {
@@ -1425,6 +1451,7 @@ func assembleConvertedDocument(
 			var elems []docStructElem
 			elems, paraMCID, p.nextMCID = buildPageStructElems(res.layout.paragraphs, p, p.nextMCID, pageHF)
 			applyTableSpansToStructElems(elems, rep.TablesDetail)
+			applyTableHeaderScopes(elems)
 			applyLayoutBBoxAndAltToStructElems(elems, res.layout.paragraphs, paraMCID, rep.TablesDetail, formulaAltByPara, res.pageH, opts.Language)
 			doc.structElems = append(doc.structElems, elems...)
 		}
@@ -1645,7 +1672,7 @@ func ConvertScannedBytesContext(ctx context.Context, pdfBytes []byte, opts ScanC
 	}
 	defer func() { _ = doc.Close() }()
 
-	out, rep, err := finalizeConvertedPDFBytes(doc, report, opts)
+	out, rep, err := finalizeConvertedPDFBytes(ctx, doc, report, opts)
 	if err != nil {
 		return out, rep, err
 	}
@@ -1690,7 +1717,7 @@ func ConvertScannedFileContext(ctx context.Context, inPath, outPath string, opts
 	}
 	defer func() { _ = doc.Close() }()
 
-	rep, err := finalizeConvertedPDFToFile(doc, outPath, report, opts)
+	rep, err := finalizeConvertedPDFToFile(ctx, doc, outPath, report, opts)
 	if err != nil {
 		return rep, err
 	}
@@ -1709,7 +1736,13 @@ func hasPostSerializePasses(opts ScanConvertOptions) bool {
 // post-serialization passes (verified PII redaction + scrubbed report.json
 // re-attachment, reversible pseudonymization, Annex F linearization,
 // conformance verification, AES output encryption, and PKCS#7/PAdES signing).
-func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts ScanConvertOptions) ([]byte, *ScanConvertReport, error) {
+func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanConvertReport, opts ScanConvertOptions) ([]byte, *ScanConvertReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
 	var (
 		out []byte
 		err error
@@ -1775,6 +1808,12 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 		}
 	}
 
+	// Each pass below can take long on a large document; a cancelled
+	// conversion stops between them rather than finishing and reporting
+	// success.
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
 	if opts.PseudonymizePII != nil {
 		pseudoBytes, tokMap, nPseudo, perr := applyPIIPseudonymizationToPDFBytes(out, *opts.PseudonymizePII)
 		if perr != nil {
@@ -1806,6 +1845,9 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
 	if opts.Linearize {
 		if opts.OutputEncryption != nil {
 			report.Warnings = append(report.Warnings, "linearization skipped because output encryption is enabled")
@@ -1823,6 +1865,9 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
 	if !opts.NoVerify {
 		if err := verifyConvertedPDF(out, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
 			return out, report, err
@@ -1872,6 +1917,9 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 		report.Signed = true
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, report, err
+	}
 	return out, report, nil
 }
 
@@ -1879,7 +1927,10 @@ func finalizeConvertedPDFBytes(doc *Document, report *ScanConvertReport, opts Sc
 // temp-file write + verification + rename when possible (StreamMedia without
 // post-serialization passes), or runs the full post-serialization pipeline and
 // commits outPath atomically so unverified/corrupt files never land at outPath.
-func finalizeConvertedPDFToFile(doc *Document, outPath string, report *ScanConvertReport, opts ScanConvertOptions) (*ScanConvertReport, error) {
+func finalizeConvertedPDFToFile(ctx context.Context, doc *Document, outPath string, report *ScanConvertReport, opts ScanConvertOptions) (*ScanConvertReport, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if opts.StreamMedia && !hasPostSerializePasses(opts) {
 		dir := filepath.Dir(outPath)
 		tmpFile, err := os.CreateTemp(dir, ".gopdf-out-*.tmp")
@@ -1914,6 +1965,9 @@ func finalizeConvertedPDFToFile(doc *Document, outPath string, report *ScanConve
 				return report, err
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		if err := os.Rename(tmpPath, outPath); err != nil {
 			return nil, fmt.Errorf("gopdf: committing %s: %w", outPath, err)
 		}
@@ -1921,7 +1975,7 @@ func finalizeConvertedPDFToFile(doc *Document, outPath string, report *ScanConve
 		return report, nil
 	}
 
-	out, rep, err := finalizeConvertedPDFBytes(doc, report, opts)
+	out, rep, err := finalizeConvertedPDFBytes(ctx, doc, report, opts)
 	if err != nil {
 		return rep, err
 	}
@@ -2176,7 +2230,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 		}
 	}
 	if pdfua {
-		issues := CheckPDFUA(r2)
+		// Both of gopdf's checkers: the package-level one checks the
+		// document, the method the structure tree (TH /Scope and the like).
+		issues := append(CheckPDFUA(r2), r2.CheckPDFUA()...)
 		if len(issues) == 0 {
 			report.PDFUAVerified = true
 		} else if !bestEffort {
@@ -2277,18 +2333,23 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	// Optional coarse 90/180/270 auto-rotation + writing-script detection
 	// before deskew and OCR (preferring fast Tesseract OSD --psm 0 pre-pass when
 	// available, then ScriptOCREngine / OrientationOCREngine).
+	// orientationDecided records that an orientation detector already looked
+	// at this page. The rotation the OCR pass reports afterwards comes from a
+	// second detection on the preprocessed OCR copy; it is not applied over
+	// the first one's answer (it flipped upright pages upside down).
+	orientationDecided := false
 	if !opts.NoAutoRotate {
 		type osdFastDetector interface {
 			DetectOrientationScript(ctx context.Context, img image.Image) (int, string, float64, error)
 		}
 		osdHandled := false
 		if osdEng, ok := opts.OCR.(osdFastDetector); ok {
-			if deg, script, conf, oerr := osdEng.DetectOrientationScript(ctx, img); oerr == nil && conf >= 1.5 {
+			if deg, script, conf, oerr := osdEng.DetectOrientationScript(WithOCRImageDPI(ctx, effDPI), img); oerr == nil && conf >= 1.5 {
 				osdHandled = true
 				if script != "" {
 					res.report.DetectedScript = script
 				}
-				if deg == 90 || deg == 180 || deg == 270 {
+				if (deg == 90 || deg == 180 || deg == 270) && confirmPageRotation(WithOCRImageDPI(ctx, effDPI), opts.OCR, img, deg) {
 					img = rotate90(img, deg)
 					if deg == 90 || deg == 270 {
 						res.pageW, res.pageH = res.pageH, res.pageW
@@ -2301,16 +2362,17 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 			}
 		}
 		if !osdHandled {
-			if sinfo, ok, err := detectScriptContext(ctx, opts.OCR, img); ok {
+			if sinfo, ok, err := detectScriptContext(WithOCRImageDPI(ctx, effDPI), opts.OCR, img); ok {
 				if err != nil && ctx.Err() != nil {
 					res.err = err
 					return res
 				}
 				if err == nil {
+					osdHandled = true
 					if sinfo.Script != "" {
 						res.report.DetectedScript = sinfo.Script
 					}
-					if sinfo.RotationDeg == 90 || sinfo.RotationDeg == 180 || sinfo.RotationDeg == 270 {
+					if (sinfo.RotationDeg == 90 || sinfo.RotationDeg == 180 || sinfo.RotationDeg == 270) && confirmPageRotation(WithOCRImageDPI(ctx, effDPI), opts.OCR, img, sinfo.RotationDeg) {
 						img = rotate90(img, sinfo.RotationDeg)
 						if sinfo.RotationDeg == 90 || sinfo.RotationDeg == 270 {
 							res.pageW, res.pageH = res.pageH, res.pageW
@@ -2318,12 +2380,15 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 						res.report.RotationCorrected = sinfo.RotationDeg
 					}
 				}
-			} else if deg, ok, err := detectOrientationContext(ctx, opts.OCR, img); ok {
+			} else if deg, ok, err := detectOrientationContext(WithOCRImageDPI(ctx, effDPI), opts.OCR, img); ok {
 				if err != nil && ctx.Err() != nil {
 					res.err = err
 					return res
 				}
-				if err == nil && (deg == 90 || deg == 180 || deg == 270) {
+				if err == nil {
+					osdHandled = true
+				}
+				if err == nil && (deg == 90 || deg == 180 || deg == 270) && confirmPageRotation(WithOCRImageDPI(ctx, effDPI), opts.OCR, img, deg) {
 					img = rotate90(img, deg)
 					if deg == 90 || deg == 270 {
 						res.pageW, res.pageH = res.pageH, res.pageW
@@ -2332,6 +2397,7 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 				}
 			}
 		}
+		orientationDecided = osdHandled
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -2415,7 +2481,8 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 		return res
 	}
 	res.report.WatermarkCleaned = wmCleaned
-	if !opts.NoAutoRotate && res.report.RotationCorrected == 0 && (extraRot == 90 || extraRot == 180 || extraRot == 270) {
+	if !opts.NoAutoRotate && !orientationDecided && res.report.RotationCorrected == 0 && (extraRot == 90 || extraRot == 180 || extraRot == 270) &&
+		confirmPageRotation(WithOCRImageDPI(ctx, effDPI), opts.OCR, img, extraRot) {
 		img = rotate90(img, extraRot)
 		if extraRot == 90 || extraRot == 270 {
 			res.pageW, res.pageH = res.pageH, res.pageW
@@ -2500,6 +2567,7 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	// spurious tokens inside barcode modules never inpaint or corrupt scannable codes.
 	if len(res.report.Barcodes) > 0 && len(analyzed) > 0 {
 		b := img.Bounds()
+		res.report.Barcodes = dropBarcodesOverText(res.report.Barcodes, analyzed, b.Dx(), b.Dy(), res.pageW, res.pageH)
 		analyzed = filterWordsOverlappingBarcodes(analyzed, b.Dx(), b.Dy(), res.pageW, res.pageH, res.report.Barcodes)
 	}
 
@@ -2678,6 +2746,44 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 // filterWordsOverlappingBarcodes drops OCR words that overlap any detected
 // 1D/2D barcode or QR code bounding box so OCR hallucinations inside barcode
 // modules never erase or overwrite scannable codes on the backdrop.
+// dropBarcodesOverText discards a detected barcode whose area holds lines
+// of confidently read words: that is text the detector mistook for bars,
+// and filtering the words under it deleted whole paragraphs (42 words read
+// at 96% under a false Codabar). Hallucinated words inside real bar or
+// module patterns are short and read with low confidence.
+func dropBarcodesOverText(barcodes []ConvertedBarcode, words []analyzedWord, imgW, imgH int, pageW, pageH float64) []ConvertedBarcode {
+	if len(barcodes) == 0 || len(words) == 0 || imgW <= 0 || imgH <= 0 || pageW <= 0 || pageH <= 0 {
+		return barcodes
+	}
+	sx := pageW / float64(imgW)
+	sy := pageH / float64(imgH)
+	kept := barcodes[:0:0]
+	for _, bc := range barcodes {
+		textWords := 0
+		lines := map[int]bool{}
+		for _, w := range words {
+			if w.raw.Confidence < 0.85 || w.alnumCount < 3 {
+				continue
+			}
+			wx0, wy0 := float64(w.inkX0)*sx, float64(w.inkY0)*sy
+			wx1, wy1 := float64(w.inkX1+1)*sx, float64(w.inkY1+1)*sy
+			area := (wx1 - wx0) * (wy1 - wy0)
+			ix := math.Min(wx1, bc.X+bc.W) - math.Max(wx0, bc.X)
+			iy := math.Min(wy1, bc.Y+bc.H) - math.Max(wy0, bc.Y)
+			if area <= 0 || ix <= 0 || iy <= 0 || ix*iy < area*0.5 {
+				continue
+			}
+			textWords++
+			lines[int(math.Round((wy0+wy1)/2/math.Max(1, wy1-wy0)))] = true
+		}
+		if textWords >= 4 && len(lines) >= 2 {
+			continue
+		}
+		kept = append(kept, bc)
+	}
+	return kept
+}
+
 func filterWordsOverlappingBarcodes(words []analyzedWord, imgW, imgH int, pageW, pageH float64, barcodes []ConvertedBarcode) []analyzedWord {
 	if len(words) == 0 || len(barcodes) == 0 || imgW <= 0 || imgH <= 0 || pageW <= 0 || pageH <= 0 {
 		return words
@@ -3107,7 +3213,7 @@ func runOCROnImageCachedContext(ctx context.Context, img *image.NRGBA, effDPI fl
 		}
 	}
 
-	lay, err := recognizeLayoutContext(ctx, engine, ocrImg)
+	lay, err := recognizeLayoutContext(WithOCRImageDPI(ctx, effDPI*scale), engine, ocrImg)
 	if err != nil {
 		return nil, 0, wmCleaned, err
 	}

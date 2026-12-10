@@ -1156,3 +1156,10 @@ int main(int argc, const char *argv[]) {
     return 0;
 }
 `
+
+// OCRConfigFingerprint describes the options that change what the engine
+// reads, for resumable conversions (gopdf.OCRConfigFingerprinter).
+func (e *Engine) OCRConfigFingerprint() string {
+	return fmt.Sprintf("vision|l=%q|fast=%v|nocorr=%v|minh=%g",
+		e.opts.Languages, e.opts.Fast, e.opts.DisableLanguageCorrection, e.opts.MinimumTextHeight)
+}

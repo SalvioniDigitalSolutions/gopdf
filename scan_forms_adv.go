@@ -1707,7 +1707,7 @@ func computeImageBatchDimsHash(pages []*image.NRGBA, pageDPIs []float64) string 
 func computeImageBatchCheckpointKey(imgCount int, dimsHash string, opts ScanConvertOptions) string {
 	norm := opts.normalized()
 	h := sha256.New()
-	fmt.Fprintf(h, "imgchk-v2|count=%d|dims=%s|pr=%s|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|be=%v|ocr=%T|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
+	fmt.Fprintf(h, "imgchk-v3|count=%d|dims=%s|pr=%s|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|be=%v|ocr=%T|ocrcfg=%q|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
 		imgCount, dimsHash, norm.PageRange,
 		norm.Mode, norm.DPI, norm.BackdropDPI, norm.BackgroundQuality,
 		norm.MinConfidence, norm.ReviewConfidence, norm.Language,
@@ -1717,7 +1717,7 @@ func computeImageBatchCheckpointKey(imgCount int, dimsHash string, opts ScanConv
 		norm.HighlightLowConfidence, norm.MRC, norm.JBIG2,
 		norm.NormalizeIllumination, norm.SuppressBleedThrough, norm.DescreenHalftone,
 		norm.ReOCRWeakWords, norm.OCRDigitalImages, norm.DetectDiagonalText,
-		norm.NoVerticalCJK, norm.BestEffort, norm.OCR,
+		norm.NoVerticalCJK, norm.BestEffort, norm.OCR, ocrConfigFingerprint(norm.OCR),
 		norm.NoDeskew, norm.NoAutoRotate,
 		norm.NoEmbedFonts, norm.NoPreserveDigital, norm.NoDetectTables,
 		norm.NoTagPDF, norm.NoDetectLinks, norm.NoVerticalMargins,

@@ -825,6 +825,25 @@ func decodePNM(data []byte) (*image.NRGBA, error) {
 // decodeAnyScanImagePages sniffs magic bytes for BMP, GIF (single/multi-frame),
 // Netpbm (PBM/PGM/PPM), and delegates TIFF/PNG/JPEG to decodeImagePages.
 func decodeAnyScanImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
+	return decodeAnyScanImagePagesBounded(data, scanPageBound{})
+}
+
+// decodeAnyScanImagePagesBounded is decodeAnyScanImagePages with each page
+// reduced as pb says as soon as it is decoded.
+func decodeAnyScanImagePagesBounded(data []byte, pb scanPageBound) ([]*image.NRGBA, []float64, error) {
+	pages, dpis, err := decodeAnyScanImagePagesOnce(data, pb)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range pages {
+		if i < len(dpis) {
+			pages[i], dpis[i] = pb.apply(pages[i], dpis[i])
+		}
+	}
+	return pages, dpis, nil
+}
+
+func decodeAnyScanImagePagesOnce(data []byte, pb scanPageBound) ([]*image.NRGBA, []float64, error) {
 	if len(data) < 3 {
 		return nil, nil, errors.New("image: input too short")
 	}
@@ -865,17 +884,21 @@ func decodeAnyScanImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
 		return []*image.NRGBA{img}, []float64{dpi}, nil
 	}
 	// Delegate TIFF, PNG, and JPEG to decodeImagePages.
-	return decodeImagePages(data)
+	return decodeImagePagesBounded(data, pb)
 }
 
 // decodeAnyScanImageFilePages reads a local raster image file from disk and
 // decodes all of its page(s)/frame(s) via decodeAnyScanImagePages.
 func decodeAnyScanImageFilePages(path string) ([]*image.NRGBA, []float64, error) {
+	return decodeAnyScanImageFilePagesBounded(path, scanPageBound{})
+}
+
+func decodeAnyScanImageFilePagesBounded(path string, pb scanPageBound) ([]*image.NRGBA, []float64, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	return decodeAnyScanImagePages(data)
+	return decodeAnyScanImagePagesBounded(data, pb)
 }
 
 // isSupportedExtendedImagePath reports whether path has an image file extension

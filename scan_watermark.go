@@ -532,6 +532,56 @@ func markTranslucentGrayWatermarks(cls []uint8, liftMask []bool, w, h int, pxDar
 	}
 	nearR := max(12, min(48, min(w, h)/16))
 
+	// Prefix sum of all dark ink, to tell a watermark's body from the gray
+	// halo a blurred or JPEG-compressed glyph carries: a halo hugs the ink
+	// it surrounds, while most of a watermark stroke lies clear of the text.
+	// Lifting halos ate letter edges ("budget" read "bu::et").
+	darkPS := make([]int32, (h+1)*stride)
+	for y := 0; y < h; y++ {
+		var acc int32
+		pRow := y * w
+		cur := (y + 1) * stride
+		prev := y * stride
+		for x := 0; x < w; x++ {
+			if c := cls[pRow+x]; c == pxDarkInk || c == pxCrispDark {
+				acc++
+			}
+			darkPS[cur+x+1] = darkPS[prev+x+1] + acc
+		}
+	}
+	// Prefix sum of faint gray, to find the thick body of a watermark
+	// stroke: thin type on a blurred scan has no dark core and reads as
+	// faint gray end to end, but its strokes are a few pixels wide, while a
+	// watermark's are many times that.
+	faintPS := make([]int32, (h+1)*stride)
+	for y := 0; y < h; y++ {
+		var acc int32
+		pRow := y * w
+		cur := (y + 1) * stride
+		prev := y * stride
+		for x := 0; x < w; x++ {
+			if cls[pRow+x] == pxFaintGray {
+				acc++
+			}
+			faintPS[cur+x+1] = faintPS[prev+x+1] + acc
+		}
+	}
+	const thickR = 3
+	thick := func(idx int) bool {
+		x, y := idx%w, idx/w
+		if x < thickR || y < thickR || x+thickR >= w || y+thickR >= h {
+			return false
+		}
+		x0, y0, x1, y1 := x-thickR, y-thickR, x+thickR+1, y+thickR+1
+		return int(faintPS[y1*stride+x1]-faintPS[y0*stride+x1]-faintPS[y1*stride+x0]+faintPS[y0*stride+x0]) == (2*thickR+1)*(2*thickR+1)
+	}
+	clearOfInk := func(idx, r int) bool {
+		x, y := idx%w, idx/w
+		x0, y0 := max(0, x-r), max(0, y-r)
+		x1, y1 := min(w, x+r+1), min(h, y+r+1)
+		return darkPS[y1*stride+x1]-darkPS[y0*stride+x1]-darkPS[y1*stride+x0]+darkPS[y0*stride+x0] == 0
+	}
+
 	// Connected components of pxFaintGray pixels (4-connected).
 	visited := make([]bool, n)
 	queue := make([]int, 0, 1024)
@@ -612,8 +662,26 @@ func markTranslucentGrayWatermarks(cls []uint8, liftMask []bool, w, h int, pxDar
 		if crispNearby < 20 {
 			continue
 		}
-
+		clear, body := 0, 0
 		for _, idx := range compPixels {
+			if clearOfInk(idx, 4) {
+				clear++
+			}
+			if thick(idx) {
+				body++
+			}
+		}
+		if clear < 40 || clear*100 < len(compPixels)*35 || body < 40 || body*100 < len(compPixels)*10 {
+			continue
+		}
+
+		// The pixels right at a glyph's edge are left alone: on a blurred
+		// scan they are the glyph's own soft edge, and lifting them with a
+		// shaded box behind the text thinned strokes away.
+		for _, idx := range compPixels {
+			if !clearOfInk(idx, 2) {
+				continue
+			}
 			if !liftMask[idx] {
 				liftMask[idx] = true
 				marked++

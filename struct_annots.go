@@ -25,6 +25,7 @@ type annotTag struct {
 	parent int        // parent structure element object number
 	mcid   int        // marked-content ID of the annotation's text, or -1
 	rect   [4]float64 // annotation rectangle, PDF user space
+	alt    string     // a link's description, written as /Alt when it has no text (mcid < 0)
 	placed bool
 }
 
@@ -171,7 +172,12 @@ func (d *Document) planAnnotTags(annotNums [][]int, rawNums []int,
 	// 1. One tag per annotation, in /Annots order.
 	for i, p := range d.pages {
 		for j, l := range p.links {
-			plan.links[[2]int{i, j}] = newTag(i, annotNums[i][j], "Link", p.pdfRect(l.x, l.y, l.w, l.h))
+			t := newTag(i, annotNums[i][j], "Link", p.pdfRect(l.x, l.y, l.w, l.h))
+			t.alt = strings.TrimSpace(l.contents)
+			if t.alt == "" {
+				t.alt = l.url
+			}
+			plan.links[[2]int{i, j}] = t
 		}
 		for k, a := range p.rawAnnots {
 			switch v := a.(type) {
@@ -343,7 +349,15 @@ func (plan *annotTagPlan) taggedDict(t *annotTag, d Dict) Dict {
 // writeElem writes the structure element of one annotation: its marked
 // content, if any, and the object reference to the annotation itself.
 func (t *annotTag) writeElem(ow *offsetWriter, pageNum int) {
-	ow.printf("<< /Type /StructElem /S /%s /P %d 0 R /Pg %d 0 R /K [", t.role, t.parent, pageNum)
+	ow.printf("<< /Type /StructElem /S /%s /P %d 0 R /Pg %d 0 R", t.role, t.parent, pageNum)
+	// A link whose text could not be given marked content of its own
+	// (it is drawn shaped, or split across runs) still needs a text
+	// alternative for PDF/UA (ISO 14289-1 §7.18.5): its description.
+	if t.mcid < 0 && t.alt != "" {
+		ow.str(" /Alt ")
+		ow.pdfString(t.alt)
+	}
+	ow.str(" /K [")
 	if t.mcid >= 0 {
 		ow.printf("%d ", t.mcid)
 	}

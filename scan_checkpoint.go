@@ -37,7 +37,7 @@ func newScanCheckpointer(baseDir string, r *Reader, pageIndices []int, opts Scan
 
 func computeScanCheckpointFingerprint(r *Reader, pageIndices []int, opts ScanConvertOptions) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "v3|npages=%d|", r.NumPages())
+	fmt.Fprintf(h, "v4|npages=%d|", r.NumPages())
 	if len(r.data) > 0 {
 		fmt.Fprintf(h, "len=%d|", len(r.data))
 		_, _ = h.Write(r.data)
@@ -45,7 +45,7 @@ func computeScanCheckpointFingerprint(r *Reader, pageIndices []int, opts ScanCon
 	for _, idx := range pageIndices {
 		fmt.Fprintf(h, "%d,", idx)
 	}
-	fmt.Fprintf(h, "|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|be=%v|ocr=%T|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
+	fmt.Fprintf(h, "|mode=%d|dpi=%.2f|bdpi=%.2f|bq=%d|mc=%.4f|rc=%.4f|lang=%s|pdfa=%s|pdfua=%v|pdfua2=%v|esd=%v|efig=%v|dw=%v|dc=%v|cb=%v|ss=%v|df=%v|hlc=%v|mrc=%v|jb2=%v|nill=%v|sbl=%v|dsh=%v|reocr=%v|odi=%v|ddt=%v|nvcjk=%v|be=%v|ocr=%T|ocrcfg=%q|nd=%v|nar=%v|nef=%v|npd=%v|ndt=%v|nt=%v|ndl=%v|nvm=%v|nph=%v|nrhf=%v|nkv=%v|ntd=%v|nbd=%v|nsw=%v|nbc=%v|nbar=%v|nm=%v|nfn=%v|npa=%v|ntoc=%v|nfnl=%v|mcmd=%s",
 		opts.Mode, opts.DPI, opts.BackdropDPI, opts.BackgroundQuality,
 		opts.MinConfidence, opts.ReviewConfidence, opts.Language,
 		opts.PDFA, opts.PDFUA, opts.PDFUA2, opts.EmbedStructuredData, opts.ExtractFigures,
@@ -54,7 +54,7 @@ func computeScanCheckpointFingerprint(r *Reader, pageIndices []int, opts ScanCon
 		opts.HighlightLowConfidence, opts.MRC, opts.JBIG2,
 		opts.NormalizeIllumination, opts.SuppressBleedThrough, opts.DescreenHalftone,
 		opts.ReOCRWeakWords, opts.OCRDigitalImages, opts.DetectDiagonalText, opts.NoVerticalCJK,
-		opts.BestEffort, opts.OCR,
+		opts.BestEffort, opts.OCR, ocrConfigFingerprint(opts.OCR),
 		opts.NoDeskew, opts.NoAutoRotate,
 		opts.NoEmbedFonts, opts.NoPreserveDigital, opts.NoDetectTables,
 		opts.NoTagPDF, opts.NoDetectLinks, opts.NoVerticalMargins,

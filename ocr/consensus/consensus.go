@@ -1201,3 +1201,18 @@ func sameVisualRow(topA, botA, hA, topB, botB, hB int) bool {
 	midB := float64(topB+botB) / 2.0
 	return math.Abs(midA-midB) <= 0.4*float64(refH)
 }
+
+// OCRConfigFingerprint combines both engines' types and configurations with
+// the voting options, for resumable conversions
+// (gopdf.OCRConfigFingerprinter).
+func (e *Engine) OCRConfigFingerprint() string {
+	part := func(eng gopdf.OCREngine) string {
+		s := fmt.Sprintf("%T", eng)
+		if fp, ok := eng.(gopdf.OCRConfigFingerprinter); ok {
+			s += "(" + fp.OCRConfigFingerprint() + ")"
+		}
+		return s
+	}
+	return fmt.Sprintf("consensus|%s|%s|iou=%g|bonus=%g|tie=%v",
+		part(e.opts.Primary), part(e.opts.Secondary), e.opts.MinIoU, e.opts.SecondaryBonus, e.opts.PreferPrimaryOnTie)
+}

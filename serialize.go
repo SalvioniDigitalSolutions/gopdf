@@ -122,6 +122,23 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	if !isPDFA4 || !d.CreationDate.IsZero() {
 		infoNum = alloc()
 	}
+	// Pages created by this library share one resource dictionary listing
+	// every font, image and graphics state in the document. Written into
+	// each page it made the file grow with pages times images: a scan of
+	// 3000 pages, one image each, wrote 9 million XObject entries, and past
+	// a couple of thousand pages the file could no longer be read back. It
+	// is written once and referenced.
+	sharedResNum := 0
+	if ownless := 0; true {
+		for _, p := range d.pages {
+			if p.ownResources == nil {
+				ownless++
+			}
+		}
+		if ownless >= 2 {
+			sharedResNum = alloc()
+		}
+	}
 
 	docID := d.documentID()
 	var crypt *stdCrypt
@@ -944,6 +961,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		layerEntries = b.String()
 		res.WriteString(" /Properties <<" + layerEntries + " >>")
 	}
+	if sharedResNum != 0 {
+		beginObj(sharedResNum)
+		ow.printf("<< %s >>\n", res.String())
+		endObj()
+	}
 
 	resolveOwnDict := func(v any) (Dict, bool) {
 		for step := 0; step < 16; step++ {
@@ -975,7 +997,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		if p.ownResources == nil {
 			if mcAFEntries.Len() == 0 {
-				ow.printf("<< %s >>", res.String())
+				if sharedResNum != 0 {
+					ow.printf("%d 0 R", sharedResNum)
+				} else {
+					ow.printf("<< %s >>", res.String())
+				}
 			} else if layerEntries != "" {
 				// Inject marked-content /AF property dicts alongside existing layer /Properties.
 				s := strings.Replace(res.String(), "/Properties <<"+layerEntries+" >>",
@@ -1519,27 +1545,29 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 					ow.str("]")
 				}
 			}
-			hasTableSpan := node.el.colSpan > 1 || node.el.rowSpan > 1
+			hasTableSpan := node.el.colSpan > 1 || node.el.rowSpan > 1 || node.el.scope != ""
 			hasBBox := node.el.hasBBox
-			if hasTableSpan && hasBBox {
-				ow.str(" /A [<< /O /Table")
+			tableAttrs := func() {
+				ow.str("<< /O /Table")
 				if node.el.colSpan > 1 {
 					ow.printf(" /ColSpan %d", node.el.colSpan)
 				}
 				if node.el.rowSpan > 1 {
 					ow.printf(" /RowSpan %d", node.el.rowSpan)
 				}
-				ow.printf(" >> << /O /Layout /BBox [%s %s %s %s] >>]",
-					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
-			} else if hasTableSpan {
-				ow.str(" /A << /O /Table")
-				if node.el.colSpan > 1 {
-					ow.printf(" /ColSpan %d", node.el.colSpan)
-				}
-				if node.el.rowSpan > 1 {
-					ow.printf(" /RowSpan %d", node.el.rowSpan)
+				if node.el.scope != "" {
+					ow.printf(" /Scope /%s", node.el.scope)
 				}
 				ow.str(" >>")
+			}
+			if hasTableSpan && hasBBox {
+				ow.str(" /A [")
+				tableAttrs()
+				ow.printf(" << /O /Layout /BBox [%s %s %s %s] >>]",
+					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
+			} else if hasTableSpan {
+				ow.str(" /A ")
+				tableAttrs()
 			} else if hasBBox {
 				ow.printf(" /A << /O /Layout /BBox [%s %s %s %s] >>",
 					fl(node.el.bbox[0]), fl(node.el.bbox[1]), fl(node.el.bbox[2]), fl(node.el.bbox[3]))
@@ -2041,6 +2069,33 @@ func subsetTag(name string, gids []uint16) string {
 	return string(tag)
 }
 
+// toUnicodeRunes returns the text a glyph drawn for r reads as. An Arabic
+// presentation form (the contextual shape a shaper picked, U+FB50..U+FEFF)
+// reads as the letter it shapes: otherwise shaped Arabic extracted as
+// presentation forms that no search for the word, and no copy into another
+// program, could match. A lam-alef ligature reads as its two letters in
+// visual order, alef then lam, like the glyph run it sits in: extractors
+// reverse a right-to-left run character by character, which gives lam-alef.
+func toUnicodeRunes(r rune) []rune {
+	if lam, alef, ok := lamAlefLigatureLetters(r); ok {
+		return []rune{alef, lam}
+	}
+	if base, ok := arabicFormToBase[r]; ok {
+		return []rune{base}
+	}
+	return []rune{r}
+}
+
+// lamAlefLigatureLetters splits a lam-alef ligature into its letters.
+func lamAlefLigatureLetters(r rune) (lam, alef rune, ok bool) {
+	for a, ligs := range lamAlefLigatures {
+		if r == ligs[0] || r == ligs[1] {
+			return 0x0644, a, true
+		}
+	}
+	return 0, 0, false
+}
+
 // buildToUnicode builds a ToUnicode CMap so text in an embedded font can be
 // extracted, searched and copied.
 func buildToUnicode(usage map[uint16]rune, gids []uint16) []byte {
@@ -2069,7 +2124,7 @@ endcodespacerange
 		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
 		for _, gid := range mapped[start:end] {
 			fmt.Fprintf(&b, "<%04X> <", gid)
-			for _, u := range utf16.Encode([]rune{usage[gid]}) {
+			for _, u := range utf16.Encode(toUnicodeRunes(usage[gid])) {
 				fmt.Fprintf(&b, "%04X", u)
 			}
 			b.WriteString(">\n")

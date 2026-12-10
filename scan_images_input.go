@@ -284,8 +284,15 @@ func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*i
 							batchResults[k] = res
 						}
 					} else {
-						batchResults[k] = processAcquiredPageContext(ctx, outIdx+1, pw.spreadHalf, pw.info, pw.img, pw.effDPI,
-							false, false, nil, opts)
+						// A panic in the OCR engine is returned as the page's
+						// error instead of ending the process.
+						if perr := safeRecoverError(fmt.Sprintf("converting image %d", pw.srcPage+1), func() error {
+							batchResults[k] = processAcquiredPageContext(ctx, outIdx+1, pw.spreadHalf, pw.info, pw.img, pw.effDPI,
+								false, false, nil, opts)
+							return nil
+						}); perr != nil {
+							batchResults[k] = convertedPageData{index: outIdx, info: pw.info, err: perr}
+						}
 					}
 					work[k].img = nil
 					if opts.Progress != nil {
@@ -348,7 +355,7 @@ func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*i
 		}
 	}
 
-	report, err := assembleConvertedDocument(doc, nil, fm, results, outSrcPages, outSpreadHalves, spreadsSplit, nil, opts)
+	report, err := assembleConvertedDocument(ctx, doc, nil, fm, results, outSrcPages, outSpreadHalves, spreadsSplit, nil, opts)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -375,7 +382,7 @@ func ConvertScannedImageBytesContext(ctx context.Context, imgData []byte, opts S
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	pages, dpis, err := decodeAnyScanImagePages(imgData)
+	pages, dpis, err := decodeAnyScanImagePagesBounded(imgData, scanPageBound{maxSide: defaultMaxScanSide, defDPI: opts.normalized().DPI})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -385,7 +392,7 @@ func ConvertScannedImageBytesContext(ctx context.Context, imgData []byte, opts S
 	}
 	defer func() { _ = doc.Close() }()
 
-	out, rep, err := finalizeConvertedPDFBytes(doc, report, opts)
+	out, rep, err := finalizeConvertedPDFBytes(ctx, doc, report, opts)
 	if err != nil {
 		return out, rep, err
 	}
@@ -418,7 +425,7 @@ func ConvertScannedImageFilesContext(ctx context.Context, inPaths []string, outP
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		imgs, dpis, err := decodeAnyScanImageFilePages(p)
+		imgs, dpis, err := decodeAnyScanImageFilePagesBounded(p, scanPageBound{maxSide: defaultMaxScanSide, defDPI: opts.normalized().DPI})
 		if err != nil {
 			return nil, fmt.Errorf("gopdf: reading %s: %w", p, err)
 		}
@@ -431,7 +438,7 @@ func ConvertScannedImageFilesContext(ctx context.Context, inPaths []string, outP
 	}
 	defer func() { _ = doc.Close() }()
 
-	rep, err := finalizeConvertedPDFToFile(doc, outPath, report, opts)
+	rep, err := finalizeConvertedPDFToFile(ctx, doc, outPath, report, opts)
 	if err != nil {
 		return rep, err
 	}

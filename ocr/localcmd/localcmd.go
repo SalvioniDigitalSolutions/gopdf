@@ -1886,3 +1886,9 @@ for item in res:
     out.append({"box": [[float(p[0]), float(p[1])] for p in box], "text": txt, "score": sc})
 sys.stdout.write(json.dumps(out, ensure_ascii=False))
 `
+
+// OCRConfigFingerprint describes the command or endpoint and languages the
+// engine reads with, for resumable conversions (gopdf.OCRConfigFingerprinter).
+func (e *Engine) OCRConfigFingerprint() string {
+	return fmt.Sprintf("localcmd|cmd=%q|preset=%q|endpoint=%q|l=%q", e.command, e.opts.Preset, e.endpoint, e.opts.Languages)
+}

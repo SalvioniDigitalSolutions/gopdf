@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
@@ -25,7 +26,7 @@ import (
 const (
 	tiffMaxPages    = 10000
 	tiffMaxDim      = 65536
-	tiffMaxPix      = 1 << 28 // ~268 megapixels cap per page
+	tiffMaxPix      = 1 << 27 // ~134 megapixels cap per page (A3 at 600 DPI is 70)
 	tiffMaxTotalPix = 1 << 29 // ~536 megapixels cumulative cap across all pages
 )
 
@@ -318,6 +319,35 @@ func tiffExtractDPI(entries map[uint16]tiffIFDEntry, bo binary.ByteOrder) float6
 // Uncompressed/CCITT 1D/CCITT G3/CCITT G4/LZW/JPEG/Deflate/PackBits), returning
 // each page as a 0-origin *image.NRGBA along with its extracted DPI (0 if absent).
 func decodeTIFFPages(data []byte) ([]*image.NRGBA, []float64, error) {
+	return decodeTIFFPagesBounded(data, scanPageBound{})
+}
+
+// scanPageBound, when maxSide > 0, has each decoded page cut down to at most
+// maxSide pixels a side as soon as it is decoded, its DPI lowered to match
+// (a page without one gets defDPI first, so its physical size is kept).
+// The converter does this to every page anyway; doing it per page while
+// decoding holds one full-size page at a time instead of all of them: a
+// 65 KB two-page TIFF decoded to 5 GB before.
+type scanPageBound struct {
+	maxSide int
+	defDPI  float64
+}
+
+func (pb scanPageBound) apply(img *image.NRGBA, dpi float64) (*image.NRGBA, float64) {
+	if pb.maxSide <= 0 || img == nil {
+		return img, dpi
+	}
+	capped, scale := capScanDimensions(img, pb.maxSide)
+	if scale >= 1 {
+		return img, dpi
+	}
+	if !(dpi >= 36 && dpi <= 2400) {
+		dpi = pb.defDPI
+	}
+	return capped, dpi * scale
+}
+
+func decodeTIFFPagesBounded(data []byte, pb scanPageBound) ([]*image.NRGBA, []float64, error) {
 	if len(data) < 8 {
 		return nil, nil, errors.New("tiff: input too short")
 	}
@@ -398,6 +428,7 @@ func decodeTIFFPages(data []byte) ([]*image.NRGBA, []float64, error) {
 		if err != nil {
 			return nil, nil, fmt.Errorf("tiff page %d: %w", len(pages)+1, err)
 		}
+		img, dpi = pb.apply(img, dpi)
 		totalPix += uint64(img.Bounds().Dx()) * uint64(img.Bounds().Dy())
 		pages = append(pages, img)
 		dpis = append(dpis, dpi)
@@ -1548,13 +1579,39 @@ func applyTIFFOrientation(src *image.NRGBA, orient uint32) *image.NRGBA {
 // PNG, or JPEG (applying EXIF Orientation 1..8 automatically) and decodes all
 // pages into *image.NRGBA slices along with per-page DPIs (0 if metadata absent).
 func decodeImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
+	return decodeImagePagesBounded(data, scanPageBound{})
+}
+
+// decodedBytesPerPixel is what the standard decoders allocate per pixel for
+// an image of color model m.
+func decodedBytesPerPixel(m color.Model) uint64 {
+	switch m {
+	case color.GrayModel, color.AlphaModel:
+		return 1
+	case color.Gray16Model, color.Alpha16Model:
+		return 2
+	case color.RGBA64Model, color.NRGBA64Model:
+		return 8
+	}
+	if _, ok := m.(color.Palette); ok {
+		return 1
+	}
+	return 4
+}
+
+// maxDecodedImageBytes bounds what one page may decode to before the
+// converter reduces it: a 2 KB truncated 16-bit PNG made the decoder
+// allocate 2 GiB.
+const maxDecodedImageBytes = 1 << 29
+
+func decodeImagePagesBounded(data []byte, pb scanPageBound) ([]*image.NRGBA, []float64, error) {
 	if len(data) < 4 {
 		return nil, nil, errors.New("image: input too short")
 	}
 	// Classic TIFF or BigTIFF little-endian / big-endian magic.
 	if (data[0] == 'I' && data[1] == 'I' && (data[2] == 0x2A || data[2] == 0x2B) && data[3] == 0x00) ||
 		(data[0] == 'M' && data[1] == 'M' && data[2] == 0x00 && (data[3] == 0x2A || data[3] == 0x2B)) {
-		return decodeTIFFPages(data)
+		return decodeTIFFPagesBounded(data, pb)
 	}
 	// PNG magic: \x89PNG\r\n\x1a\n
 	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
@@ -1563,14 +1620,16 @@ func decodeImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
 			return nil, nil, fmt.Errorf("png decode: %w", err)
 		}
 		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > tiffMaxDim || cfg.Height > tiffMaxDim ||
-			uint64(cfg.Width)*uint64(cfg.Height) > tiffMaxPix {
+			uint64(cfg.Width)*uint64(cfg.Height) > tiffMaxPix ||
+			uint64(cfg.Width)*uint64(cfg.Height)*decodedBytesPerPixel(cfg.ColorModel) > maxDecodedImageBytes {
 			return nil, nil, fmt.Errorf("png decode: image dimensions %dx%d exceed safety limit", cfg.Width, cfg.Height)
 		}
 		img, err := png.Decode(bytes.NewReader(data))
 		if err != nil {
 			return nil, nil, fmt.Errorf("png decode: %w", err)
 		}
-		return []*image.NRGBA{toNRGBA(img)}, []float64{extractPNGDPI(data)}, nil
+		page, dpi := pb.apply(toNRGBA(img), extractPNGDPI(data))
+		return []*image.NRGBA{page}, []float64{dpi}, nil
 	}
 	// JPEG magic: FF D8 FF
 	if data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
@@ -1587,7 +1646,7 @@ func decodeImagePages(data []byte) ([]*image.NRGBA, []float64, error) {
 			return nil, nil, fmt.Errorf("jpeg decode: %w", err)
 		}
 		dpi, orient := extractJPEGMetadata(data)
-		nrgba := applyTIFFOrientation(toNRGBA(img), orient)
+		nrgba, dpi := pb.apply(applyTIFFOrientation(toNRGBA(img), orient), dpi)
 		return []*image.NRGBA{nrgba}, []float64{dpi}, nil
 	}
 	return nil, nil, errors.New("image: unsupported or unrecognized image format (expected TIFF, PNG, or JPEG)")

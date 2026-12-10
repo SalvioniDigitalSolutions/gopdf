@@ -313,7 +313,7 @@ func TestAuditHybridMRCAndFallbackNoDigitalLoss(t *testing.T) {
 		pageH:             info.pageH,
 		report:            PageConvertReport{Page: 0, Kind: PageHybrid},
 	}
-	asmRep, err := assembleConvertedDocument(doc, r, fm, []convertedPageData{res}, []int{0}, []int{0}, 0, nil, ScanConvertOptions{
+	asmRep, err := assembleConvertedDocument(context.Background(), doc, r, fm, []convertedPageData{res}, []int{0}, []int{0}, 0, nil, ScanConvertOptions{
 		Mode:         ConvertEditable,
 		NoEmbedFonts: true,
 	})
@@ -633,7 +633,7 @@ func TestAuditStreamMediaAtomicSave(t *testing.T) {
 		PDFA:       PDFA2u,
 		Pages:      []PageConvertReport{{Page: 0}},
 	}
-	_, err := finalizeConvertedPDFToFile(doc, outPath, rep, ScanConvertOptions{
+	_, err := finalizeConvertedPDFToFile(context.Background(), doc, outPath, rep, ScanConvertOptions{
 		StreamMedia: true,
 		PDFA:        PDFA2u,
 		NoVerify:    false,
@@ -655,7 +655,7 @@ func TestAuditStreamMediaAtomicSave(t *testing.T) {
 		TotalPages: 1,
 		Pages:      []PageConvertReport{{Page: 0}},
 	}
-	if _, err := finalizeConvertedPDFToFile(doc, outPath, repOK, ScanConvertOptions{
+	if _, err := finalizeConvertedPDFToFile(context.Background(), doc, outPath, repOK, ScanConvertOptions{
 		StreamMedia: true,
 		NoVerify:    false,
 	}); err != nil {

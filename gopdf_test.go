@@ -194,8 +194,8 @@ func TestDocumentStructure(t *testing.T) {
 	}
 
 	// Expected: catalog, pages, info, 2 fonts, images (2 + 1 smask),
-	// 2 pages * 2 objects.
-	wantObjs := 3 + 2 + 3 + 4
+	// 2 pages * 2 objects, and the resource dictionary the pages share.
+	wantObjs := 3 + 2 + 3 + 4 + 1
 	if got := verifyXref(t, out); got != wantObjs {
 		t.Errorf("object count = %d, want %d", got, wantObjs)
 	}

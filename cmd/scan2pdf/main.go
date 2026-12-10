@@ -408,7 +408,9 @@ func runContext(ctx context.Context, args []string) int {
 	autoLang := hasAutoLang(langs)
 	docLang := primaryBCP47(langs)
 
-	ocrEngine, ocrErr := buildOCREngine(*ocrBackend, *tessBin, *ocrPreset, *ocrCmd, *ocrEndpoint, langs, *psm, int(*dpi), *autoRotate, autoLang)
+	// -dpi is the render DPI of composite pages, not the scan's: the
+	// converter tells tesseract each page's own resolution.
+	ocrEngine, ocrErr := buildOCREngine(*ocrBackend, *tessBin, *ocrPreset, *ocrCmd, *ocrEndpoint, langs, *psm, 0, *autoRotate, autoLang)
 	if ocrEngine == nil && *ocrBackend != "tesseract" && *ocrBackend != "auto" {
 		fmt.Fprintf(os.Stderr, "error: %v\n", ocrErr)
 		return 2
