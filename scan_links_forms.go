@@ -902,6 +902,11 @@ func emitFootnoteInternalLinks(p *Page, blocks []ConvertedBlock, footnotes []Con
 		}
 
 		p.LinkPage(lx, ly, lw, lh, p, targetY)
+		if m := strings.TrimSpace(fn.Marker); m != "" {
+			p.links[len(p.links)-1].contents = "Go to footnote " + m
+		} else {
+			p.links[len(p.links)-1].contents = "Go to footnote"
+		}
 		added++
 	}
 	return added

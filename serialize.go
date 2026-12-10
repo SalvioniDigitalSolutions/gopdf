@@ -251,6 +251,23 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			structTopNums = walkStruct(d.structElems, structDocNum)
 		}
 	}
+	// Annotations of a tagged document belong to its structure tree
+	// (ISO 32000-1 §14.7.4.4, ISO 14289-1 §7.18).
+	for _, p := range d.pages {
+		for _, a := range p.annots {
+			a.structParent = 0
+		}
+	}
+	for _, f := range d.acroFields {
+		for _, w := range f.widgets {
+			w.structParent = 0
+		}
+	}
+	var annotPlan *annotTagPlan
+	if structRootNum != 0 {
+		annotPlan = d.planAnnotTags(annotNums, rawNums, flatStructNodes,
+			structDocNum, structTopNums, alloc)
+	}
 	// Packing objects requires two extra objects of its own, and is not
 	// combined with encryption: strings inside an object stream are
 	// covered by the stream's encryption, not their own.
@@ -443,6 +460,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 
 	for i, v := range d.raw {
 		beginObj(rawNums[i])
+		if t := annotPlan.rawTag(i); t != nil {
+			if ad, ok := v.(Dict); ok {
+				v = annotPlan.taggedDict(t, ad)
+			}
+		}
 		if rs, ok := v.(*rawStream); ok {
 			// Stream objects may never be placed inside an /ObjStm (ISO 32000-1 §7.5.7).
 			ow.wroteStream = true
@@ -604,7 +626,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if structRootNum != 0 && pageHasStructLeaf[i] {
 			ow.printf(" /StructParents %d", i)
 		}
-		if d.pdfua || d.pdfua2 {
+		if d.pdfua || d.pdfua2 || annotPlan.tabsS(i) {
 			ow.str(" /Tabs /S")
 		}
 		// Widgets of authored form fields belong to this page's /Annots.
@@ -626,10 +648,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.printf("%s%d 0 R", sep, num)
 				sep = " "
 			}
-			for _, a := range p.rawAnnots {
+			for k, a := range p.rawAnnots {
 				ow.str(sep)
-				writeValue(ow, a, ctx)
 				sep = " "
+				if t := annotPlan.directTag(i, k); t != nil {
+					ow.printf("%d 0 R", t.annot)
+					continue
+				}
+				writeValue(ow, a, ctx)
 			}
 			for _, num := range fieldWidgets {
 				ow.printf("%s%d 0 R", sep, num)
@@ -652,6 +678,20 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			}
 		}
 
+		// Annotation dictionaries stored in the page itself get objects of
+		// their own once tagged, so that an /OBJR can point at them.
+		for k, a := range p.rawAnnots {
+			t := annotPlan.directTag(i, k)
+			ad, ok := a.(Dict)
+			if t == nil || !ok {
+				continue
+			}
+			beginObj(t.annot)
+			writeValue(ow, annotPlan.taggedDict(t, ad), ctx)
+			ow.str("\n")
+			endObj()
+		}
+
 		for j, l := range p.links {
 			beginObj(annotNums[i][j])
 			ow.printf("<< /Type /Annot /Subtype /Link /Rect [%s %s %s %s] /Border [0 0 0]",
@@ -668,6 +708,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			} else if idx, ok := pageIndex[l.target]; ok {
 				ow.printf(" /Dest [%d 0 R /XYZ null %s null]", pageNums[idx], fl(l.target.h-l.targetY))
 			}
+			if t := annotPlan.linkTag(i, j); t != nil {
+				// ISO 14289-1 §7.18.5: a link needs an alternate description.
+				ow.printf(" /StructParent %d /Contents ", t.key)
+				ow.pdfString(linkContents(l, pageIndex))
+			} else if l.contents != "" {
+				ow.str(" /Contents ")
+				ow.pdfString(l.contents)
+			}
 			ow.str(" >>\n")
 			endObj()
 		}
@@ -682,16 +730,16 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	if structRootNum != 0 {
 		beginObj(structRootNum)
 		ow.printf("<< /Type /StructTreeRoot /K [%d 0 R] /ParentTree %d 0 R /ParentTreeNextKey %d >>\n",
-			structDocNum, structParentTreeNum, len(d.pages))
+			structDocNum, structParentTreeNum, annotPlan.nextKey)
 		endObj()
 
 		beginObj(structDocNum)
 		ow.printf("<< /Type /StructElem /S /Document /P %d 0 R /K [", structRootNum)
-		for i, num := range structTopNums {
+		for i, e := range annotPlan.top {
 			if i > 0 {
 				ow.str(" ")
 			}
-			ow.printf("%d 0 R", num)
+			ow.printf("%d 0 R", e.num)
 		}
 		ow.str("] >>\n")
 		endObj()
@@ -722,11 +770,37 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.str("]")
 			} else {
 				pIdx := node.pageIdx
-				for len(byPage[pIdx]) <= node.el.mcid {
-					byPage[pIdx] = append(byPage[pIdx], 0)
+				setParent := func(mcid, num int) {
+					for len(byPage[pIdx]) <= mcid {
+						byPage[pIdx] = append(byPage[pIdx], 0)
+					}
+					byPage[pIdx][mcid] = num
 				}
-				byPage[pIdx][node.el.mcid] = node.num
-				ow.printf(" /Pg %d 0 R /K %d", pageNums[pIdx], node.el.mcid)
+				kids := annotPlan.leafKids[node.num]
+				if len(kids) == 1 && kids[0].tag == nil && kids[0].mcid == node.el.mcid {
+					kids = nil // the common case: one marked-content sequence
+				}
+				if kids == nil {
+					setParent(node.el.mcid, node.num)
+					ow.printf(" /Pg %d 0 R /K %d", pageNums[pIdx], node.el.mcid)
+				} else {
+					ow.printf(" /Pg %d 0 R /K [", pageNums[pIdx])
+					for k, kid := range kids {
+						if k > 0 {
+							ow.str(" ")
+						}
+						if kid.tag == nil {
+							setParent(kid.mcid, node.num)
+							ow.printf("%d", kid.mcid)
+							continue
+						}
+						if kid.tag.mcid >= 0 {
+							setParent(kid.tag.mcid, kid.tag.elem)
+						}
+						ow.printf("%d 0 R", kid.tag.elem)
+					}
+					ow.str("]")
+				}
 			}
 			hasTableSpan := node.el.colSpan > 1 || node.el.rowSpan > 1
 			hasBBox := node.el.hasBBox
@@ -761,11 +835,17 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.str(" /Alt ")
 				ow.pdfString(node.el.altText)
 			}
-			if node.el.actualText != "" {
+			if node.el.actualText != "" && !annotPlan.dropActual[node.num] {
 				ow.str(" /ActualText ")
 				ow.pdfString(node.el.actualText)
 			}
 			ow.str(" >>\n")
+			endObj()
+		}
+
+		for _, t := range annotPlan.tags {
+			beginObj(t.elem)
+			t.writeElem(ow, pageNums[t.page])
 			endObj()
 		}
 
@@ -792,6 +872,14 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				}
 			}
 			ow.str("]")
+		}
+		// Annotation keys follow the page keys, so /Nums stays sorted.
+		for _, t := range annotPlan.tags {
+			if !firstEntry {
+				ow.str(" ")
+			}
+			firstEntry = false
+			ow.printf("%d %d 0 R", t.key, t.elem)
 		}
 		ow.str("] >>\n")
 		endObj()

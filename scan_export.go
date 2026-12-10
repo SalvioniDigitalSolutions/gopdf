@@ -38,6 +38,13 @@ type CrossPageLink struct {
 type detectedLink struct {
 	X, Y, W, H float64
 	URL        string
+
+	// start and end delimit the link's visible text in the line's text as
+	// the converter writes it (spans joined by single spaces); valid only
+	// when fromSpans is set, i.e. the line was measured from its spans.
+	start, end int
+	text       string
+	fromSpans  bool
 }
 
 // detectRunningHeaderFooterKeys identifies repeating running headers and
@@ -1461,11 +1468,15 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 			continue
 		}
 		out = append(out, detectedLink{
-			X:   x0,
-			Y:   boxY,
-			W:   w,
-			H:   boxH,
-			URL: m.url,
+			X:         x0,
+			Y:         boxY,
+			W:         w,
+			H:         boxH,
+			URL:       m.url,
+			start:     m.start,
+			end:       m.end,
+			text:      fullText[m.start:m.end],
+			fromSpans: len(line.spans) > 0,
 		})
 	}
 	return out

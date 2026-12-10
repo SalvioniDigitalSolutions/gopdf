@@ -85,6 +85,9 @@ type acroWidget struct {
 
 	num    int
 	apNums map[string]int
+	// structParent is the widget's /StructParent key in a tagged
+	// document, or 0 for none; assigned at write time.
+	structParent int
 }
 
 // addField registers a new field, rejecting a name already in use.

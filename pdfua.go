@@ -100,6 +100,11 @@ func (i PDFUAIssue) String() string {
 //   - Non-empty document title (XMP dc:title or Info /Title)
 //   - /Tabs /S on every /Page dictionary
 //   - Every font used on every page is embedded
+//   - Every annotation that is not a popup, hidden or outside the page is
+//     tagged (§7.18): it has a /StructParent whose /ParentTree entry is a
+//     structure element holding an /OBJR to it, a link sits in a /Link
+//     element and has /Contents, a widget sits in a /Form element, and any
+//     other annotation has /Contents or an /Alt on its element
 func CheckPDFUA(r *Reader) []PDFUAIssue {
 	var out []PDFUAIssue
 	add := func(page int, rule, msg string) {
@@ -165,7 +170,137 @@ func CheckPDFUA(r *Reader) []PDFUAIssue {
 		checkPageFontsEmbeddedPDFUA(r, page, add)
 	}
 
+	// 9. Annotations are tagged.
+	checkAnnotationTagsPDFUA(r, add)
+
 	return out
+}
+
+// checkAnnotationTagsPDFUA reports annotations missing from the structure
+// tree (ISO 14289-1 §7.18.1, ISO 32000-1 §14.7.4.4): an annotation other
+// than a popup, a printer's mark or a trap network, and not hidden or
+// entirely outside the crop box, needs a /StructParent whose /ParentTree
+// entry is the structure element that refers to it with an /OBJR. A link
+// belongs in a /Link element (§7.18.5) and needs /Contents; a widget
+// belongs in a /Form element (§7.18.4); any other annotation needs
+// /Contents or an /Alt on its element.
+func checkAnnotationTagsPDFUA(r *Reader, add func(page int, rule, msg string)) {
+	parents := map[int]any{}
+	roles := map[string]string{}
+	if root, ok := r.resolve(r.Catalog()["StructTreeRoot"]).(Dict); ok {
+		for _, e := range r.numberTree(root["ParentTree"], 0) {
+			if _, dup := parents[e.key]; !dup {
+				parents[e.key] = e.value
+			}
+		}
+		if m, ok := r.resolve(root["RoleMap"]).(Dict); ok {
+			for k, v := range m {
+				if to, ok := r.resolve(v).(Name); ok {
+					roles[string(k)] = string(to)
+				}
+			}
+		}
+	}
+	textOf := func(v any) string {
+		if s, ok := r.resolve(v).(String); ok {
+			return strings.TrimSpace(decodeTextString(s))
+		}
+		return ""
+	}
+	for page := 0; page < len(r.pages); page++ {
+		annots := arrayOf(r, r.pages[page].dict["Annots"])
+		if len(annots) == 0 {
+			continue
+		}
+		var crop Box
+		hasCrop := false
+		if pb, err := r.PageBoxes(page); err == nil {
+			crop, hasCrop = pb.EffectiveCropBox().Normalized(), true
+		}
+		for _, entry := range annots {
+			ad, ok := r.resolve(entry).(Dict)
+			if !ok {
+				continue
+			}
+			sub, _ := r.resolve(ad["Subtype"]).(Name)
+			flags, _ := toInt(r.resolve(ad["F"]))
+			if annotSkipTagging(sub, flags) {
+				continue
+			}
+			if hasCrop {
+				rc := rectOf(r, ad["Rect"])
+				x0, x1 := minF(rc[0], rc[2]), maxF(rc[0], rc[2])
+				y0, y1 := minF(rc[1], rc[3]), maxF(rc[1], rc[3])
+				if x1 <= crop.LLX || x0 >= crop.URX || y1 <= crop.LLY || y0 >= crop.URY {
+					continue // outside the page: not visible, need not be tagged
+				}
+			}
+			ref, isRef := entry.(Ref)
+			what := fmt.Sprintf("/%s annotation", sub)
+			if isRef {
+				what = fmt.Sprintf("/%s annotation (object %d)", sub, ref.Num)
+			}
+
+			var elem Dict
+			if key, ok := toInt(r.resolve(ad["StructParent"])); !ok {
+				add(page, "Annot", what+" is not tagged: it has no /StructParent entry")
+			} else if v, ok := parents[key]; !ok {
+				add(page, "Annot", fmt.Sprintf("%s has /StructParent %d, which the /ParentTree does not map to a structure element", what, key))
+			} else if el, ok := r.resolve(v).(Dict); !ok || el["S"] == nil {
+				add(page, "Annot", fmt.Sprintf("%s has /StructParent %d, whose /ParentTree entry is not a single structure element", what, key))
+			} else if !isRef || !structElemRefersTo(r, el, ref.Num) {
+				add(page, "Annot", fmt.Sprintf("%s: the structure element for /StructParent %d has no /OBJR referring to it", what, key))
+			} else {
+				elem = el
+			}
+
+			role := ""
+			if elem != nil {
+				if s, ok := r.resolve(elem["S"]).(Name); ok {
+					role = string(s)
+					if mapped, ok := roles[role]; ok {
+						role = mapped
+					}
+				}
+			}
+			switch sub {
+			case "Link":
+				if elem != nil && role != "Link" {
+					add(page, "Link", fmt.Sprintf("%s is nested in a /%s structure element, not /Link", what, role))
+				}
+				if textOf(ad["Contents"]) == "" {
+					add(page, "Link", what+" is missing a /Contents alternate description")
+				}
+			case "Widget":
+				if elem != nil && role != "Form" {
+					add(page, "Form", fmt.Sprintf("%s is nested in a /%s structure element, not /Form", what, role))
+				}
+			default:
+				if textOf(ad["Contents"]) == "" && (elem == nil || textOf(elem["Alt"]) == "") {
+					add(page, "Annot", what+" has neither /Contents nor an /Alt alternate description")
+				}
+			}
+		}
+	}
+}
+
+// structElemRefersTo reports whether a structure element's /K holds an
+// object reference (/OBJR) to object num.
+func structElemRefersTo(r *Reader, el Dict, num int) bool {
+	kids := []any{el["K"]}
+	if arr, ok := r.resolve(el["K"]).(Array); ok {
+		kids = arr
+	}
+	for _, k := range kids {
+		kd, ok := r.resolve(k).(Dict)
+		if !ok || r.resolve(kd["Type"]) != Name("OBJR") {
+			continue
+		}
+		if obj, ok := kd["Obj"].(Ref); ok && obj.Num == num {
+			return true
+		}
+	}
+	return false
 }
 
 // checkPageFontsEmbeddedPDFUA verifies that every font in page's /Resources

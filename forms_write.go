@@ -162,6 +162,9 @@ func (d *Document) writeWidgetEntries(ow *offsetWriter, f *acroField, w *acroWid
 	} else {
 		ow.printf(" /AP << /N %d 0 R >>", w.apNums[""])
 	}
+	if w.structParent > 0 {
+		ow.printf(" /StructParent %d", w.structParent)
+	}
 }
 
 // fontObjNum is filled in by the serializer so appearance streams can

@@ -1434,16 +1434,25 @@ func assembleConvertedDocument(
 			if pi < len(paraMCID) {
 				mcid = paraMCID[pi]
 			}
-			emitConvertedParagraphFull(doc, p, fm, para, invisible, !opts.NoTagPDF, !opts.NoTextDecorations, !opts.NoBiDiShaping, mcid)
-
+			// Detected links get marked content of their own inside the
+			// paragraph, so their /Link structure elements can hold the
+			// link text next to the annotation (ISO 32000-1 §14.8.4.4.2).
+			var paraLinks [][]lineLinkRange
 			if !opts.NoDetectLinks {
-				for _, line := range para.lines {
+				paraLinks = make([][]lineLinkRange, len(para.lines))
+				for li, line := range para.lines {
 					for _, lk := range detectLinksInConvertedLine(line, fm.fontFor, para.fontSizePt) {
 						p.LinkURL(lk.X, lk.Y, lk.W, lk.H, lk.URL)
+						p.links[len(p.links)-1].contents = detectedLinkContents(lk)
 						rep.LinksDetected++
+						paraLinks[li] = append(paraLinks[li], lineLinkRange{
+							start: lk.start, end: lk.end, text: lk.text,
+							fromSpans: lk.fromSpans, link: len(p.links) - 1,
+						})
 					}
 				}
 			}
+			emitConvertedParagraphLinked(doc, p, fm, para, invisible, !opts.NoTagPDF, !opts.NoTextDecorations, !opts.NoBiDiShaping, mcid, paraLinks)
 		}
 
 		// 3. Emit recognized sideways (90°/270°) vertical margin labels and
@@ -1566,7 +1575,11 @@ func assembleConvertedDocument(
 				}
 				for _, e := range entries {
 					if e.TargetPage >= 0 && e.TargetPage < len(outPages) && outPages[e.TargetPage] != nil {
-						outPages[pIdx].LinkPage(e.X, e.Y, e.W, e.H, outPages[e.TargetPage], 0)
+						src := outPages[pIdx]
+						src.LinkPage(e.X, e.Y, e.W, e.H, outPages[e.TargetPage], 0)
+						if title := strings.TrimSpace(e.Title); title != "" {
+							src.links[len(src.links)-1].contents = title
+						}
 						report.Pages[pIdx].InternalLinks++
 						report.TotalInternalLinks++
 					}
@@ -3698,9 +3711,27 @@ func emitConvertedParagraphWithMCID(doc *Document, p *Page, fm *scanFontManager,
 
 func emitConvertedParagraphFull(doc *Document, p *Page, fm *scanFontManager,
 	para convParagraph, invisible, tagPDF, emitDecorations, shapeBiDi bool, mcid int) {
+	emitConvertedParagraphLinked(doc, p, fm, para, invisible, tagPDF, emitDecorations, shapeBiDi, mcid, nil)
+}
+
+// emitConvertedParagraphLinked is emitConvertedParagraphFull for a paragraph
+// whose lines carry detected links (links[i] for line i). In a tagged
+// paragraph, each link's text becomes a marked-content sequence of its own
+// and the paragraph's structure leaf lists its pieces in order through
+// Page.tagKids.
+func emitConvertedParagraphLinked(doc *Document, p *Page, fm *scanFontManager,
+	para convParagraph, invisible, tagPDF, emitDecorations, shapeBiDi bool, mcid int,
+	links [][]lineLinkRange) {
 
 	if len(para.lines) == 0 {
 		return
+	}
+	if tagPDF && mcid >= 0 {
+		recordTagRect(p, mcid, para)
+		if hasLineLinks(links) {
+			emitParagraphWithLinkTags(doc, p, fm, para, invisible, emitDecorations, shapeBiDi, mcid, links)
+			return
+		}
 	}
 	if tagPDF {
 		if mcid >= 0 {
@@ -3750,9 +3781,20 @@ func emitConvertedLineStyled(doc *Document, p *Page, fm *scanFontManager,
 
 func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 	line convLine, fontSize float64, invisible, emitDecorations, shapeBiDi bool) {
+	emitConvertedLineTagged(doc, p, fm, line, fontSize, invisible, emitDecorations, shapeBiDi, nil)
+}
+
+// emitConvertedLineTagged emits one line. With split set, the line's link
+// text gets marked content of its own (see emitParagraphWithLinkTags); it
+// reports whether that happened. When it cannot (the glyphs were reordered
+// or rebuilt from words), the line goes into the paragraph's current
+// marked content as a whole.
+func emitConvertedLineTagged(doc *Document, p *Page, fm *scanFontManager,
+	line convLine, fontSize float64, invisible, emitDecorations, shapeBiDi bool,
+	split *lineLinkSplit) bool {
 
 	if len(line.spans) == 0 || fontSize <= 0 {
-		return
+		return false
 	}
 
 	// Detect any superscript/subscript offsets attached to individual words.
@@ -3785,6 +3827,7 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 	}
 	var segs []seg
 	naturalW := 0.0
+	plainSpans := false // segs spell the spans in logical order
 
 	fontHasGlyph := func(style fontStyleKey) func(rune) bool {
 		primary := fm.fontFor(style)
@@ -3890,6 +3933,7 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 			}
 		}
 	} else if len(segs) == 0 {
+		plainSpans = true
 		for si, sp := range line.spans {
 			txt := sp.text
 			if si > 0 {
@@ -3905,7 +3949,21 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 		}
 	}
 	if len(segs) == 0 {
-		return
+		return false
+	}
+
+	// Link text can only be cut out of the glyph runs when they spell the
+	// line in logical order, as the link detector measured it.
+	var cuts []lineLinkRange
+	if split != nil {
+		var joined strings.Builder
+		for _, s := range segs {
+			joined.WriteString(s.text)
+		}
+		cuts = split.cutsFor(plainSpans, joined.String())
+		if cuts == nil {
+			split.ts.open()
+		}
 	}
 
 	// Compute subtle Tz scaling so the line matches the scan's exact width.
@@ -3938,7 +3996,11 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 	var lastColor Color
 	hasColor := false
 
+	inline := inlineTagger{ts: splitTagger(split), cuts: cuts}
 	for _, s := range segs {
+		if cuts != nil {
+			inline.boundary(&b)
+		}
 		if s.font != lastFont || math.Abs(s.fontSize-lastSize) > 0.05 {
 			fIdx := doc.addFont(s.font)
 			fmt.Fprintf(&b, " /%s %s Tf", p.resName("F", fIdx+1), fl(s.fontSize))
@@ -3954,8 +4016,13 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 			lastColor = s.color
 			hasColor = true
 		}
+		if cuts != nil {
+			inline.write(&b, doc, s.font, s.text)
+			continue
+		}
 		fmt.Fprintf(&b, " %s", encodeCleanTj(doc, s.font, s.text))
 	}
+	inline.close(&b)
 	if math.Abs(lastRise) > 0.05 {
 		b.WriteString(" 0 Ts")
 	}
@@ -3967,11 +4034,15 @@ func emitConvertedLineFull(doc *Document, p *Page, fm *scanFontManager,
 	}
 	b.WriteString(" ET")
 	p.op("%s", b.String())
+	if cuts != nil && !invisible && emitDecorations && len(line.decorations) > 0 {
+		split.ts.open() // the strokes belong to the paragraph
+	}
 
 	// Emit crisp vector underlines & strikethrough strokes when visible.
 	if !invisible && emitDecorations && len(line.decorations) > 0 {
 		emitLineDecorations(p, line.decorations)
 	}
+	return cuts != nil
 }
 
 // encodeCleanTj encodes text as a single clean Tj operation (hex GIDs for

@@ -150,6 +150,9 @@ type pendingAnnot struct {
 	apResources Dict
 
 	num, apNum int // assigned at write time
+	// structParent is the annotation's /StructParent key in a tagged
+	// document, or 0 for none; assigned at write time.
+	structParent int
 }
 
 // annotBase builds the entries every annotation shares.
@@ -323,6 +326,15 @@ func writeAnnotation(ow *offsetWriter, ctx *writeCtx, a *pendingAnnot,
 		writeName(ow, k)
 		ow.str(" ")
 		writeValue(ow, a.dict[k], ctx)
+	}
+	if a.structParent > 0 {
+		ow.printf(" /StructParent %d", a.structParent)
+		if _, ok := a.dict["Contents"]; !ok {
+			// ISO 14289-1 §7.18.1: a tagged annotation needs an alternate
+			// description.
+			ow.str(" /Contents ")
+			ow.pdfString(annotFallbackContents(a.dict))
+		}
 	}
 	if a.ap != nil {
 		ow.printf(" /AP << /N %d 0 R >>", a.apNum)

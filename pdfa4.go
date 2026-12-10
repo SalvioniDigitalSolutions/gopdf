@@ -871,6 +871,7 @@ func checkPDFA4Rules(r *Reader, wantConf string, add func(page int, rule, detail
 //   - Every font used on every page is embedded
 //   - Non-empty /Alt alternate description on every /Figure and /Formula
 //     element in the structure tree
+//   - Every visible annotation is tagged, as CheckPDFUA describes
 func CheckPDFUA2(r *Reader) []PDFUAIssue {
 	var out []PDFUAIssue
 	add := func(page int, rule, msg string) {
@@ -976,6 +977,9 @@ func CheckPDFUA2(r *Reader) []PDFUAIssue {
 		}
 	}
 	walkStruct(r.Structure(), 0)
+
+	// 10. Annotations are tagged; PDF/UA-2 keeps the PDF/UA-1 rules.
+	checkAnnotationTagsPDFUA(r, add)
 
 	return out
 }
