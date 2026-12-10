@@ -275,7 +275,7 @@ report, err := gopdf.ConvertScannedFileContext(ctx, "scanned.pdf", "editable.pdf
 		PDFUA2:                 true,         // accessible PDF/UA-2 (or PDFUA for PDF/UA-1)
 		Linearize:              true,         // ISO 32000-1 Annex F Fast Web View byte layout
 		MRC:                    true,         // 3-layer Mixed Raster Content backdrop compression
-		JBIG2:                  true,         // pure-Go JBIG2 MMR 1-bit compression
+		JBIG2:                  true,         // pure-Go JBIG2 1-bit compression
 		EmbedStructuredData:    true,         // attach report.json (scrubbed if RedactPII active) as /AF
 		ExtractFigures:         true,         // crop visual figures for DOCX, HTML5 & EPUB 3 embedding
 		DropBlankPages:         true,         // omit empty & pixel-blank duplex ADF back pages

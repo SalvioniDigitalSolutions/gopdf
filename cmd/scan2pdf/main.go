@@ -137,7 +137,7 @@ func runContext(ctx context.Context, args []string) int {
 	pdfua2 := fs.Bool("pdfua2", false, "emit accessible PDF/UA-2 (PDF 2.0) conformance")
 	linearize := fs.Bool("linearize", false, "optimize output PDF into ISO 32000-1 Annex F Fast Web View byte layout")
 	mrc := fs.Bool("mrc", false, "compress complex/color backdrops using 3-layer Mixed Raster Content (MRC)")
-	jbig2 := fs.Bool("jbig2", false, "compress 1-bit bitonal backdrops & MRC masks using pure-Go JBIG2 MMR coding")
+	jbig2 := fs.Bool("jbig2", false, "compress 1-bit bitonal backdrops & MRC masks using pure-Go JBIG2 arithmetic coding")
 	embedJSON := fs.Bool("embed-json", false, "attach structured report.json inside the output PDF as a PDF/A-3 Associated File (/AF)")
 	extractFigures := fs.Bool("extract-figures", false, "crop non-text visual figures (logos, charts, diagrams) for embedding inside -docx, -html, and -epub")
 	mergeImages := fs.Bool("merge-images", false, "when -in is a directory of scanned images, merge all images in natural order into one multi-page editable PDF")

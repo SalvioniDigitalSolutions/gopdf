@@ -12,20 +12,30 @@ import (
 	"github.com/SalvioniDigitalSolutions/gopdf/internal/ccitt"
 )
 
-// Pure-Go JBIG2 generic-region MMR encoder (ITU-T T.88 / ISO 32000-1 §7.4.7)
+// Pure-Go JBIG2 generic-region encoder (ITU-T T.88 / ISO 32000-1 §7.4.7)
 // and 3-layer Mixed Raster Content (MRC, ISO 32000-1 §8.9.6.3) backdrop
 // compositor.
 
-// encodeJBIG2GenericMMR encodes a 1-byte-per-pixel binary mask (0 = white,
-// non-zero = black; len >= w*h) into a spec-compliant embedded-PDF JBIG2 stream
-// consisting of:
+// jbig2MaskAT is the adaptive template the masks are coded with: the
+// nominal template-0 positions of ITU-T T.88 §6.2.5, which every
+// decoder handles.
+var jbig2MaskAT = [][2]int{{3, -1}, {-3, -1}, {2, -2}, {-2, -2}}
+
+// encodeJBIG2Generic encodes a 1-byte-per-pixel binary mask (0 = white,
+// non-zero = black; len >= w*h) into an embedded-PDF JBIG2 stream of two
+// segments:
 //   - Segment 0: Page Information (type 48, 19 bytes, default pixel = white)
-//   - Segment 1: Immediate Lossless Generic Region (type 39, MMR-coded via T.6)
-//   - Segment 2: End of Page (type 49)
-//   - Segment 3: End of File (type 51)
+//   - Segment 1: Immediate Lossless Generic Region (type 39), MQ arithmetic
+//     coded with template 0, the nominal AT pixels and typical prediction
+//     (TPGDON)
+//
+// The region is arithmetic-coded rather than MMR-coded: Poppler's JBIG2
+// decoder mis-renders MMR generic regions that its CCITT decoder, libtiff
+// and gopdf all read correctly, so MMR masks showed the wrong ink in
+// Poppler-based viewers.
 //
 // Every emitted stream decodes pixel-identically via decodeJBIG2(out, nil, w, h).
-func encodeJBIG2GenericMMR(mask []byte, w, h int) ([]byte, error) {
+func encodeJBIG2Generic(mask []byte, w, h int) ([]byte, error) {
 	if w <= 0 || h <= 0 {
 		return nil, errors.New("gopdf: JBIG2 encode requires positive width and height")
 	}
@@ -37,18 +47,17 @@ func encodeJBIG2GenericMMR(mask []byte, w, h int) ([]byte, error) {
 		return nil, fmt.Errorf("gopdf: JBIG2 mask too short (%d bytes, need %d)", len(mask), nPix)
 	}
 
-	// Normalize to strict 0/1 pixels as required by ccitt.EncodeMMR.
-	pix := make([]byte, nPix)
+	// Normalize to strict 0/1 pixels, which the context builder relies on.
+	bm := newBitmap(w, h)
 	for i := 0; i < nPix; i++ {
 		if mask[i] != 0 {
-			pix[i] = 1
+			bm.pix[i] = 1
 		}
 	}
-
-	mmrData := ccitt.EncodeMMR(pix, w, h, true)
+	coded := encodeGenericRegionTPGDON(bm, jbig2MaskAT)
 
 	var out bytes.Buffer
-	out.Grow(64 + len(mmrData))
+	out.Grow(64 + len(coded))
 
 	// Segment 0: Page Information Segment (type 48, ITU-T T.88 §7.4.8).
 	var pageInfo [19]byte
@@ -61,15 +70,18 @@ func encodeJBIG2GenericMMR(mask []byte, w, h int) ([]byte, error) {
 	writeJBIG2Segment(&out, 0, 48, 1, pageInfo[:])
 
 	// Segment 1: Immediate Lossless Generic Region Segment (type 39, §7.4.6).
-	regPayload := make([]byte, 18+len(mmrData))
+	regPayload := make([]byte, 18, 18+2*len(jbig2MaskAT)+len(coded))
 	binary.BigEndian.PutUint32(regPayload[0:4], uint32(w))
 	binary.BigEndian.PutUint32(regPayload[4:8], uint32(h))
 	// Bytes 8..15: X=0, Y=0.
 	// Byte 16: external combination operator = 0 (OR).
 	regPayload[16] = 0x00
-	// Byte 17: generic region flags: bit 0 = 1 (MMR coding).
-	regPayload[17] = 0x01
-	copy(regPayload[18:], mmrData)
+	// Byte 17: generic region flags: MMR = 0, GBTEMPLATE = 0, TPGDON = 1.
+	regPayload[17] = 0x08
+	for _, a := range jbig2MaskAT {
+		regPayload = append(regPayload, byte(int8(a[0])), byte(int8(a[1])))
+	}
+	regPayload = append(regPayload, coded...)
 	writeJBIG2Segment(&out, 1, 39, 1, regPayload)
 
 	// No end-of-page or end-of-file segment: ISO 32000-1 §7.4.7 says they
@@ -77,6 +89,40 @@ func encodeJBIG2GenericMMR(mask []byte, w, h int) ([]byte, error) {
 	// them as unknown segments).
 
 	return out.Bytes(), nil
+}
+
+// encodeGenericRegionTPGDON is the encoder's side of the generic region
+// decoding procedure (ITU-T T.88 §6.2.5) for template 0 with typical
+// prediction: each row first codes whether it repeats the row above (a
+// row above the region counts as white), and a repeated row codes nothing
+// more.
+func encodeGenericRegionTPGDON(bm *bitmap, at [][2]int) []byte {
+	w := bm.w
+	enc := newMQEncoder()
+	cx := make([]mqContext, 1<<16)
+	ltp := false
+	for y := 0; y < bm.h; y++ {
+		row := bm.pix[y*w : (y+1)*w]
+		var same bool
+		if y == 0 {
+			same = bytes.IndexByte(row, 1) < 0
+		} else {
+			same = bytes.Equal(row, bm.pix[(y-1)*w:y*w])
+		}
+		bit := 0
+		if same != ltp {
+			bit = 1
+		}
+		enc.encode(&cx[tpgdonContext(0)], bit)
+		ltp = same
+		if ltp {
+			continue
+		}
+		for x := 0; x < w; x++ {
+			enc.encode(&cx[genericContext(bm, x, y, 0, at)], int(row[x]))
+		}
+	}
+	return enc.flush()
 }
 
 // writeJBIG2Segment appends one JBIG2 segment header (1-byte page association,
@@ -95,7 +141,7 @@ func writeJBIG2Segment(dst *bytes.Buffer, segNum uint32, kind byte, pageAssoc by
 }
 
 // addJBIG2MaskImage encodes mask (1 byte per pixel: 0 = white, non-zero = black)
-// using encodeJBIG2GenericMMR and embeds it into doc as a 1-bit
+// using encodeJBIG2Generic and embeds it into doc as a 1-bit
 // /Filter /JBIG2Decode /ColorSpace /DeviceGray /BitsPerComponent 1 Image
 // XObject. It integrates seamlessly with MediaSpool when enabled and returns an
 // Image ready for Page.DrawImage.
@@ -103,7 +149,7 @@ func addJBIG2MaskImage(doc *Document, mask []byte, w, h int) (Image, error) {
 	if doc == nil {
 		return Image{}, errors.New("gopdf: nil document")
 	}
-	encoded, err := encodeJBIG2GenericMMR(mask, w, h)
+	encoded, err := encodeJBIG2Generic(mask, w, h)
 	if err != nil {
 		return Image{}, err
 	}
@@ -256,7 +302,7 @@ func encodeMRCBackdrop(doc *Document, img *image.NRGBA, bg [3]uint8, bgDPI, fgDP
 		maskCodec   string
 	)
 	if useJBIG2 {
-		maskEncoded, err = encodeJBIG2GenericMMR(mask, w, h)
+		maskEncoded, err = encodeJBIG2Generic(mask, w, h)
 		if err != nil {
 			return nil, err
 		}

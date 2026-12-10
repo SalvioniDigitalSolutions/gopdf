@@ -28,7 +28,7 @@ moves to `yes` with the test that shows it.
 | --- | --- | --- | --- | --- |
 | 7.2–7.3 Lexical conventions, objects | yes | yes | – | |
 | 7.4 Filters: Flate, LZW, ASCII85, ASCIIHex, RunLength, Crypt | yes | part | – | Written streams are Flate or plain |
-| 7.4 Filters: DCT, CCITTFax, JBIG2 | yes | yes | yes | JPEG, CCITT Group 4, and JBIG2 MMR are written. The JBIG2 extended template of the later amendment is not decoded |
+| 7.4 Filters: DCT, CCITTFax, JBIG2 | yes | yes | yes | JPEG, CCITT Group 4, and JBIG2 (arithmetic-coded generic regions) are written. The JBIG2 extended template of the later amendment is not decoded |
 | 7.4.9 JPXDecode (JPEG 2000) | yes | no | yes | Part 1 of the JPEG 2000 standard is decoded whole: both wavelets, tiles, precincts, layers, the five packet orders and changes between them, every code-block style, regions of interest, packet headers kept apart, subsampled components. Not its Part 2 extensions; and where the file gives its colour as an ICC profile the profile is not applied |
 | 7.5 File structure: cross-reference tables and streams, object streams, hybrid files, incremental updates | yes | yes | – | |
 | 7.5 Repair of damaged files | yes | – | – | |

@@ -10,6 +10,9 @@ import (
 	"testing"
 )
 
+// TestJBIG2EncodeRoundTripPixelIdentical encodes masks with the scan
+// converter's JBIG2 encoder and requires gopdf's decoder to give every
+// pixel back, and the generic region to be arithmetic-coded.
 func TestJBIG2EncodeRoundTripPixelIdentical(t *testing.T) {
 	makeMask := func(w, h int, fn func(x, y int) byte) []byte {
 		m := make([]byte, w*h)
@@ -91,9 +94,9 @@ func TestJBIG2EncodeRoundTripPixelIdentical(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			encoded, err := encodeJBIG2GenericMMR(tc.mask, tc.w, tc.h)
+			encoded, err := encodeJBIG2Generic(tc.mask, tc.w, tc.h)
 			if err != nil {
-				t.Fatalf("encodeJBIG2GenericMMR: %v", err)
+				t.Fatalf("encodeJBIG2Generic: %v", err)
 			}
 
 			// Verify exact segment structure: 48 (PageInfo), 39 (Immediate Lossless Generic).
@@ -112,6 +115,7 @@ func TestJBIG2EncodeRoundTripPixelIdentical(t *testing.T) {
 					t.Errorf("segment[%d].kind = %d, want %d", i, segs[i].kind, wk)
 				}
 			}
+			checkJBIG2MaskRegionIsMQ(t, segs[1].data)
 
 			// Verify pixel-identical decoding through gopdf's own JBIG2 decoder.
 			decoded, err := decodeJBIG2(encoded, nil, tc.w, tc.h)
@@ -134,10 +138,10 @@ func TestJBIG2EncodeRoundTripPixelIdentical(t *testing.T) {
 	}
 
 	// Error cases.
-	if _, err := encodeJBIG2GenericMMR(nil, 0, 10); err == nil {
+	if _, err := encodeJBIG2Generic(nil, 0, 10); err == nil {
 		t.Error("expected error for w=0")
 	}
-	if _, err := encodeJBIG2GenericMMR([]byte{1, 0}, 4, 4); err == nil {
+	if _, err := encodeJBIG2Generic([]byte{1, 0}, 4, 4); err == nil {
 		t.Error("expected error for short mask")
 	}
 }

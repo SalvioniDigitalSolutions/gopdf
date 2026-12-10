@@ -134,7 +134,8 @@ type ScanConvertOptions struct {
 	MRC bool
 
 	// JBIG2 compresses 1-bit bitonal backdrops and MRC foreground masks using
-	// pure-Go JBIG2 MMR coding (/Filter /JBIG2Decode) instead of CCITT Group 4.
+	// pure-Go JBIG2 arithmetic (MQ) coding (/Filter /JBIG2Decode) instead of
+	// CCITT Group 4.
 	JBIG2 bool
 
 	// DropBlankPages omits empty PDF pages and pixel-blank duplex ADF back-side
@@ -2824,7 +2825,7 @@ func registerPageMediaOnDoc(doc *Document, res *convertedPageData, opts ScanConv
 
 // packBitonalMaskNRGBA thresholds img into a 1-byte-per-pixel binary mask
 // (1 = ink where lum < threshold, 0 = white paper, length w*h) matching
-// encodeJBIG2GenericMMR's contract.
+// encodeJBIG2Generic's contract.
 func packBitonalMaskNRGBA(img *image.NRGBA, threshold uint8) ([]byte, int, int) {
 	if img == nil {
 		return nil, 0, 0
