@@ -89,25 +89,7 @@ func detectVerticalMarginBands(img *image.NRGBA, bg [3]uint8, sl *structuralLine
 
 		// Mark pixels already covered by existing OCR words (2px pad) or
 		// structural rules so body text and borders never trigger false bands.
-		excluded := make([]bool, sw*h)
-		for _, ew := range existing {
-			if ew.W <= 0 || ew.H <= 0 {
-				continue
-			}
-			ex0 := max(sx0, ew.X-2)
-			ex1 := min(sx1, ew.X+ew.W+2)
-			if ex0 >= ex1 {
-				continue
-			}
-			ey0 := max(0, ew.Y-2)
-			ey1 := min(h, ew.Y+ew.H+2)
-			for y := ey0; y < ey1; y++ {
-				row := y * sw
-				for x := ex0; x < ex1; x++ {
-					excluded[row+(x-sx0)] = true
-				}
-			}
-		}
+		excluded, _ := marginExclusionMask(existing, sx0, sx1, h)
 		if sl != nil && sl.w == w && sl.h == h && len(sl.mask) == w*h {
 			for y := 0; y < h; y++ {
 				sRow := y * w
@@ -361,6 +343,56 @@ func detectVerticalMarginBands(img *image.NRGBA, bg [3]uint8, sl *structuralLine
 		bands = bands[:4]
 	}
 	return bands
+}
+
+// marginExclusionMask marks the pixels of the strip [sx0,sx1) x [0,h) that
+// lie within 2px of an existing OCR word box. The word rectangles go into a
+// 2D difference array (O(1) per word plus one prefix-sum pass) rather than
+// filling every covered pixel per word, which cost words x strip area on
+// pages where the engine reports many large overlapping boxes. It also
+// returns the number of array cells it touched.
+func marginExclusionMask(existing []OCRLayoutWord, sx0, sx1, h int) ([]bool, int) {
+	sw := sx1 - sx0
+	if sw <= 0 || h <= 0 {
+		return nil, 0
+	}
+	work := 0
+	excluded := make([]bool, sw*h)
+	diff := make([]int32, (sw+1)*(h+1))
+	for _, ew := range existing {
+		if ew.W <= 0 || ew.H <= 0 {
+			continue
+		}
+		ex0 := max(sx0, ew.X-2)
+		ex1 := min(sx1, ew.X+ew.W+2)
+		if ex0 >= ex1 {
+			continue
+		}
+		ey0 := max(0, ew.Y-2)
+		ey1 := min(h, ew.Y+ew.H+2)
+		if ey0 >= ey1 {
+			continue
+		}
+		lx0, lx1 := ex0-sx0, ex1-sx0
+		diff[ey0*(sw+1)+lx0]++
+		diff[ey0*(sw+1)+lx1]--
+		diff[ey1*(sw+1)+lx0]--
+		diff[ey1*(sw+1)+lx1]++
+		work += 4
+	}
+	colAcc := make([]int32, sw)
+	for y := 0; y < h; y++ {
+		var rowAcc int32
+		dRow := y * (sw + 1)
+		for lx := 0; lx < sw; lx++ {
+			rowAcc += diff[dRow+lx]
+			colAcc[lx] += rowAcc
+			if colAcc[lx] > 0 {
+				excluded[y*sw+lx] = true
+			}
+		}
+	}
+	return excluded, work + sw*h
 }
 
 // recognizeVerticalMarginBands locates candidate sideways margin bands,
@@ -1118,47 +1150,7 @@ func separateVerticalMarginRawWords(img *image.NRGBA, rawWords []OCRLayoutWord) 
 		return rawWords, nil
 	}
 
-	changed := true
-	for changed {
-		changed = false
-		for i, wd := range rawWords {
-			if isVert[i] {
-				continue
-			}
-			side := inMargin(wd)
-			if side == 0 {
-				continue
-			}
-			if wd.Block > 0 && vertBlocks[wd.Block] == side {
-				isVert[i] = true
-				changed = true
-				continue
-			}
-			cx := wd.X + wd.W/2
-			for j, sw := range rawWords {
-				if !isVert[j] || inMargin(sw) != side {
-					continue
-				}
-				scx := sw.X + sw.W/2
-				tolX := max(12, max(wd.W, sw.W))
-				if absInt(cx-scx) > tolX {
-					continue
-				}
-				gapY := 0
-				if wd.Y > sw.Y+sw.H {
-					gapY = wd.Y - (sw.Y + sw.H)
-				} else if sw.Y > wd.Y+wd.H {
-					gapY = sw.Y - (wd.Y + wd.H)
-				}
-				maxGapY := max(80, 4*max(wd.W, sw.W))
-				if gapY <= maxGapY {
-					isVert[i] = true
-					changed = true
-					break
-				}
-			}
-		}
-	}
+	propagateVerticalMarginWords(rawWords, isVert, vertBlocks, inMargin)
 
 	horiz = make([]OCRLayoutWord, 0, len(rawWords))
 	for i, wd := range rawWords {
@@ -1169,6 +1161,64 @@ func separateVerticalMarginRawWords(img *image.NRGBA, rawWords []OCRLayoutWord) 
 		}
 	}
 	return horiz, vert
+}
+
+// propagateVerticalMarginWords marks as vertical every margin-strip word that
+// shares a seed's OCR block or is (transitively) stacked next to a vertical
+// word on the same side. It visits each newly marked word once (worklist), so
+// the work is O(margin words x vertical words) instead of re-scanning the
+// whole page until no change, which was cubic on long margin chains. It
+// returns the number of neighbour comparisons made.
+func propagateVerticalMarginWords(rawWords []OCRLayoutWord, isVert []bool, vertBlocks map[int]int, inMargin func(OCRLayoutWord) int) int {
+	side := make([]int, len(rawWords))
+	var pending, queue []int // pending: margin words not (yet) vertical
+	for i, wd := range rawWords {
+		side[i] = inMargin(wd)
+		if side[i] == 0 {
+			continue
+		}
+		if !isVert[i] && wd.Block > 0 && vertBlocks[wd.Block] == side[i] {
+			isVert[i] = true
+		}
+		if isVert[i] {
+			queue = append(queue, i)
+		} else {
+			pending = append(pending, i)
+		}
+	}
+	comparisons := 0
+	for len(queue) > 0 && len(pending) > 0 {
+		j := queue[0]
+		queue = queue[1:]
+		sw := &rawWords[j]
+		scx := sw.X + sw.W/2
+		kept := pending[:0]
+		for _, i := range pending {
+			if side[i] != side[j] {
+				kept = append(kept, i)
+				continue
+			}
+			comparisons++
+			wd := &rawWords[i]
+			cx := wd.X + wd.W/2
+			tolX := max(12, max(wd.W, sw.W))
+			gapY := 0
+			if wd.Y > sw.Y+sw.H {
+				gapY = wd.Y - (sw.Y + sw.H)
+			} else if sw.Y > wd.Y+wd.H {
+				gapY = sw.Y - (wd.Y + wd.H)
+			}
+			maxGapY := max(80, 4*max(wd.W, sw.W))
+			if absInt(cx-scx) <= tolX && gapY <= maxGapY {
+				isVert[i] = true
+				queue = append(queue, i)
+				continue
+			}
+			kept = append(kept, i)
+		}
+		pending = kept
+	}
+	return comparisons
 }
 
 // restoreUncoveredVerticalWords returns any separated vertical margin words not

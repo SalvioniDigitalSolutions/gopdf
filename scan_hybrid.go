@@ -162,44 +162,74 @@ func rectUnionArea(rects []rect) float64 {
 	if len(rects) == 1 {
 		return math.Max(0, rects[0].x1-rects[0].x0) * math.Max(0, rects[0].y1-rects[0].y0)
 	}
-	xs := make([]float64, 0, len(rects)*2)
-	for _, r := range rects {
-		xs = append(xs, r.x0, r.x1)
+	// Sweep along X over open/close events while a segment tree over the
+	// compressed Y coordinates tracks the covered Y length, so the cost is
+	// O(n log n) rather than re-merging every rectangle in every X slab
+	// (O(n^2 log n)), which a page with thousands of tiny digital text
+	// fragments under one OCR word could otherwise turn into a stall.
+	type event struct {
+		x      float64
+		y0, y1 float64
+		delta  int
 	}
-	sort.Float64s(xs)
-	type span struct{ lo, hi float64 }
-	ys := make([]span, 0, len(rects))
+	events := make([]event, 0, len(rects)*2)
+	ys := make([]float64, 0, len(rects)*2)
+	for _, r := range rects {
+		if !(r.x1 > r.x0) || !(r.y1 > r.y0) {
+			continue
+		}
+		events = append(events, event{r.x0, r.y0, r.y1, 1}, event{r.x1, r.y0, r.y1, -1})
+		ys = append(ys, r.y0, r.y1)
+	}
+	if len(events) == 0 {
+		return 0
+	}
+	sort.Float64s(ys)
+	uniq := ys[:1]
+	for _, y := range ys[1:] {
+		if y != uniq[len(uniq)-1] {
+			uniq = append(uniq, y)
+		}
+	}
+	ys = uniq
+	nSeg := len(ys) - 1
+	if nSeg <= 0 {
+		return 0
+	}
+	cnt := make([]int, 4*nSeg)
+	cov := make([]float64, 4*nSeg)
+	var update func(node, lo, hi, a, b, delta int)
+	update = func(node, lo, hi, a, b, delta int) {
+		if b <= lo || hi <= a {
+			return
+		}
+		if a <= lo && hi <= b {
+			cnt[node] += delta
+		} else {
+			mid := (lo + hi) / 2
+			update(2*node, lo, mid, a, b, delta)
+			update(2*node+1, mid, hi, a, b, delta)
+		}
+		switch {
+		case cnt[node] > 0:
+			cov[node] = ys[hi] - ys[lo]
+		case hi-lo == 1:
+			cov[node] = 0
+		default:
+			cov[node] = cov[2*node] + cov[2*node+1]
+		}
+	}
+	sort.Slice(events, func(i, j int) bool { return events[i].x < events[j].x })
 	area := 0.0
-	for i := 0; i+1 < len(xs); i++ {
-		dx := xs[i+1] - xs[i]
-		if dx <= 0 {
-			continue
+	prevX := events[0].x
+	for _, ev := range events {
+		if dx := ev.x - prevX; dx > 0 {
+			area += dx * cov[1]
 		}
-		mid := 0.5 * (xs[i] + xs[i+1])
-		ys = ys[:0]
-		for _, r := range rects {
-			if r.x0 <= mid && r.x1 >= mid && r.y1 > r.y0 {
-				ys = append(ys, span{lo: r.y0, hi: r.y1})
-			}
-		}
-		if len(ys) == 0 {
-			continue
-		}
-		sort.Slice(ys, func(a, b int) bool { return ys[a].lo < ys[b].lo })
-		curLo, curHi := ys[0].lo, ys[0].hi
-		covY := 0.0
-		for _, s := range ys[1:] {
-			if s.lo <= curHi {
-				if s.hi > curHi {
-					curHi = s.hi
-				}
-			} else {
-				covY += curHi - curLo
-				curLo, curHi = s.lo, s.hi
-			}
-		}
-		covY += curHi - curLo
-		area += dx * covY
+		prevX = ev.x
+		a := sort.SearchFloat64s(ys, ev.y0)
+		b := sort.SearchFloat64s(ys, ev.y1)
+		update(1, 0, nSeg, a, b, ev.delta)
 	}
 	return area
 }
