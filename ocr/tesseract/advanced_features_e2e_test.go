@@ -172,8 +172,20 @@ func TestAdvancedFeaturesRealTesseractE2E(t *testing.T) {
 		if !rep.Pages[0].HybridPreserved {
 			t.Errorf("expected HybridPreserved == true, got false: %+v", rep.Pages[0])
 		}
-		if rep.TotalLinks < 2 {
-			t.Errorf("expected >= 2 auto-detected links, got %d", rep.TotalLinks)
+		// The email link can only be found if tesseract read the address;
+		// whether it does depends on the runner's tesseract build and the
+		// rasteriser's Helvetica substitute, so that part is required only
+		// when the address is in the recognised text. The URL is always
+		// required.
+		emailRead := strings.Contains(vr.pageTexts[0], "team@gopdf.dev")
+		wantLinks := 1
+		if emailRead {
+			wantLinks = 2
+		} else {
+			t.Logf("tesseract did not read the email address; page text:\n%s", vr.pageTexts[0])
+		}
+		if rep.TotalLinks < wantLinks {
+			t.Errorf("expected >= %d auto-detected links, got %d", wantLinks, rep.TotalLinks)
 		}
 		if rep.TotalVerticalMargins < 1 {
 			t.Errorf("expected >= 1 detected sideways vertical margin label, got %d", rep.TotalVerticalMargins)
@@ -206,6 +218,9 @@ func TestAdvancedFeaturesRealTesseractE2E(t *testing.T) {
 			"https://gopdf.dev/docs",
 			"mailto:team@gopdf.dev",
 		} {
+			if want == "mailto:team@gopdf.dev" && !emailRead {
+				continue
+			}
 			if !urls[want] {
 				t.Errorf("missing expected clickable link %q; found=%v", want, urls)
 			}

@@ -211,7 +211,9 @@ func TestReviewScanLayoutMissingGlyphsKeepTheirText(t *testing.T) {
 		if err := os.WriteFile(fn, out, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		got, err := exec.Command(bin, fn, "-").Output()
+		// Ask for UTF-8: some pdftotext builds (Windows ones among them)
+		// default to Latin-1 and drop every character outside it.
+		got, err := exec.Command(bin, "-enc", "UTF-8", fn, "-").Output()
 		if err != nil {
 			t.Fatal(err)
 		}

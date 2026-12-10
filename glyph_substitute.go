@@ -200,6 +200,21 @@ type fontCandidate struct {
 	namedFamily bool
 }
 
+// shortStyleSuffix reads the style suffix Windows gives a face's file
+// name after the family (arial + "bd", verdana + "z"), and reports false
+// for anything else.
+func shortStyleSuffix(s string) (bold, italic, ok bool) {
+	switch s {
+	case "b", "bd":
+		return true, false, true
+	case "i", "it":
+		return false, true, true
+	case "bi", "bdi", "bdit", "z":
+		return true, true, true
+	}
+	return false, false, false
+}
+
 func rankFonts(index []string, req FontRequest) []fontCandidate {
 	family := strings.ReplaceAll(strings.ToLower(familyOf(req.BaseFont)), " ", "")
 	type scored struct {
@@ -218,10 +233,18 @@ func rankFonts(index []string, req FontRequest) []fontCandidate {
 		// out, or "Arial Black" scores the same as "Arial" for a request
 		// that asked for neither — and comes first in the directory.
 		byName := false
+		// Windows names its faces with short suffixes rather than words:
+		// arialbd, ariali, arialbi, verdanaz. Without reading those, a
+		// request for bold Arial scored the regular arial.ttf, whose stem
+		// matched exactly, above arialbd.ttf, and got it.
+		var sfxBold, sfxItalic, sfxStyled bool
+		if len(family) >= 4 && strings.HasPrefix(flat, family) {
+			sfxBold, sfxItalic, sfxStyled = shortStyleSuffix(flat[len(family):])
+		}
 		if family != "" {
 			stem := stripStyleWords(flat)
 			switch {
-			case stem == family:
+			case stem == family || sfxStyled:
 				score += 20
 				byName = true
 			case strings.Contains(flat, family):
@@ -235,8 +258,8 @@ func rankFonts(index []string, req FontRequest) []fontCandidate {
 				byName = true
 			}
 		}
-		bold := strings.Contains(flat, "bold")
-		italic := strings.Contains(flat, "italic") || strings.Contains(flat, "oblique")
+		bold := strings.Contains(flat, "bold") || sfxBold
+		italic := strings.Contains(flat, "italic") || strings.Contains(flat, "oblique") || sfxItalic
 		if bold == req.Bold {
 			score += 4
 		}

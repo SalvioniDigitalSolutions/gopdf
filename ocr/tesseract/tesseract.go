@@ -158,7 +158,7 @@ func (e *Engine) installedLanguagesContext(ctx context.Context) ([]string, error
 	runCtx, cancel := e.withTimeout(ctx)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, e.opts.Binary, "--list-langs")
+	cmd := e.command(runCtx, "--list-langs")
 	cmd.WaitDelay = 250 * time.Millisecond
 	outBuf := newLimitedBuffer(maxStderrBytes)
 	cmd.Stdout = outBuf
@@ -332,6 +332,21 @@ func writeTempPNG(img image.Image) (string, func(), error) {
 	return safeInputPath(in), cleanup, nil
 }
 
+// command builds a tesseract invocation. Unless the caller's environment
+// already sets OMP_THREAD_LIMIT, each process is held to one OpenMP thread:
+// pages are recognised in parallel (ConvertOptions.Workers), and several
+// tesseract processes each spinning up a thread per core oversubscribe the
+// machine so badly that a page which takes seconds alone can run into the
+// timeout. Tesseract's own documentation gives the same advice for running
+// more than one instance at a time.
+func (e *Engine) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, e.opts.Binary, args...)
+	if _, set := os.LookupEnv("OMP_THREAD_LIMIT"); !set {
+		cmd.Env = append(os.Environ(), "OMP_THREAD_LIMIT=1")
+	}
+	return cmd
+}
+
 func (e *Engine) withTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
 	if e.opts.Timeout > 0 {
 		return context.WithTimeout(ctx, e.opts.Timeout)
@@ -491,7 +506,7 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
 	}
 	args = append(args, "tsv")
-	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := newLimitedBuffer(maxStdoutBytes)
 	errBuf := newLimitedBuffer(maxStderrBytes)
@@ -600,7 +615,7 @@ func (e *Engine) detectScriptFile(ctx context.Context, in string) (gopdf.OCRScri
 	if e.opts.DPI > 0 {
 		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
 	}
-	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := newLimitedBuffer(maxStdoutBytes)
 	errBuf := newLimitedBuffer(maxStderrBytes)
@@ -659,7 +674,7 @@ func (e *Engine) DetectOrientationScript(ctx context.Context, img image.Image) (
 	if e.opts.DPI > 0 {
 		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
 	}
-	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := newLimitedBuffer(maxStdoutBytes)
 	errBuf := newLimitedBuffer(maxStderrBytes)
@@ -763,7 +778,7 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 		args = append(args, "--dpi", strconv.Itoa(e.opts.DPI))
 	}
 	args = append(args, "tsv")
-	cmd := exec.CommandContext(runCtx, e.opts.Binary, args...)
+	cmd := e.command(runCtx, args...)
 	cmd.WaitDelay = 250 * time.Millisecond
 	out := newLimitedBuffer(maxStdoutBytes)
 	errBuf := newLimitedBuffer(maxStderrBytes)
