@@ -1045,5 +1045,8 @@ func parseTSVLayout(r io.Reader) ([]gopdf.OCRLayoutWord, error) {
 			WordNum:   wordNum,
 		})
 	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("tesseract: reading TSV output: %w", err)
+	}
 	return out, nil
 }

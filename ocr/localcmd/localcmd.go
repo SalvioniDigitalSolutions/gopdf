@@ -445,8 +445,18 @@ func presetCommand(preset string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return []string{py, "-c", script, "{image}", "{lang}"}, nil
+	return []string{py, "-c", presetSysPathGuard + script, "{image}", "{lang}"}, nil
 }
+
+// presetSysPathGuard runs before every preset bridge script. "python -c"
+// puts the current working directory first on sys.path, so a json.py or
+// paddleocr.py lying in the directory scan2pdf is run from (often a folder of
+// downloaded documents) would be imported and executed in place of the real
+// module. sys is built in and cannot itself be shadowed.
+const presetSysPathGuard = `import sys
+if sys.path and sys.path[0] in ("", "."):
+    del sys.path[0]
+`
 
 func presetScript(preset string) (string, error) {
 	switch preset {

@@ -582,7 +582,7 @@ func mergeConsensusLayouts(primary, secondary gopdf.OCRPageLayout, opts Options)
 	}
 
 	if len(recovered) == 0 {
-		out.Words = ensureLayoutHierarchy(accepted)
+		out.Words = ensureLayoutHierarchy(dropPartialLayoutIDs(accepted))
 		return out
 	}
 
@@ -590,7 +590,30 @@ func mergeConsensusLayouts(primary, secondary gopdf.OCRPageLayout, opts Options)
 	// reading-order blocks so Block/Paragraph/Line hierarchy stays clean.
 	primaryCount := len(accepted) - len(recovered)
 	base := accepted[:primaryCount]
-	out.Words = integrateRecoveredWords(base, recovered)
+	out.Words = ensureLayoutHierarchy(dropPartialLayoutIDs(integrateRecoveredWords(base, recovered)))
+	return out
+}
+
+// dropPartialLayoutIDs clears Block/Paragraph/Line/WordNum on every word when
+// only some words carry them, as happens when a primary engine without layout
+// hierarchy is merged with a secondary that has one. Consumers group by those
+// IDs as soon as any word has them, which would put every ID-less word on the
+// page into one line; with none set they rebuild lines from geometry instead.
+func dropPartialLayoutIDs(words []gopdf.OCRLayoutWord) []gopdf.OCRLayoutWord {
+	with := 0
+	for _, w := range words {
+		if hasLayoutID(w) {
+			with++
+		}
+	}
+	if with == 0 || with == len(words) {
+		return words
+	}
+	out := make([]gopdf.OCRLayoutWord, len(words))
+	for i, w := range words {
+		w.Block, w.Paragraph, w.Line, w.WordNum = 0, 0, 0, 0
+		out[i] = w
+	}
 	return out
 }
 

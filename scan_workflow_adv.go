@@ -2199,7 +2199,17 @@ func buildSafeSplitPartFilename(index int, sepVal, outPrefix string, used map[st
 	key := strings.ToLower(base)
 	used[key]++
 	if used[key] > 1 {
-		base = fmt.Sprintf("%s_%d", base, used[key])
+		// The suffixed name may itself be another separator's value (barcodes
+		// "INV", "INV", "INV 2"): keep counting until it is unclaimed, or the
+		// later part's file silently replaces the earlier one on disk.
+		for n := used[key]; ; n++ {
+			cand := fmt.Sprintf("%s_%d", base, n)
+			if used[strings.ToLower(cand)] == 0 {
+				used[strings.ToLower(cand)] = 1
+				base = cand
+				break
+			}
+		}
 	}
 	return base + ".pdf"
 }

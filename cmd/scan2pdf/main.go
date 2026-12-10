@@ -649,7 +649,18 @@ func moveProcessedInput(src, targetDir string) error {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return fmt.Errorf("creating directory %s: %w", targetDir, err)
 	}
-	dst := filepath.Join(targetDir, filepath.Base(src))
+	// os.Rename replaces an existing file, so a later input with the same
+	// name (routine in -watch hot folders) would destroy the archived
+	// original of the earlier one. Pick the first free name instead.
+	base := filepath.Base(src)
+	ext := filepath.Ext(base)
+	dst := filepath.Join(targetDir, base)
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(dst); os.IsNotExist(err) {
+			break
+		}
+		dst = filepath.Join(targetDir, fmt.Sprintf("%s_%d%s", strings.TrimSuffix(base, ext), n, ext))
+	}
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
@@ -1045,13 +1056,13 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 
 	switch strings.ToLower(strings.TrimSpace(backend)) {
 	case "", "tesseract":
-		return newTess()
+		return ocrEngineOrNil(newTess())
 	case "vision":
-		return newVis()
+		return ocrEngineOrNil(newVis())
 	case "winocr":
-		return newWin()
+		return ocrEngineOrNil(newWin())
 	case "localcmd":
-		return newLocalCmd()
+		return ocrEngineOrNil(newLocalCmd())
 	case "consensus":
 		tEng, tErr := newTess()
 		var sec gopdf.OCREngine
@@ -1116,6 +1127,17 @@ func buildOCREngine(backend, tessBin, preset, cmdStr, endpoint string, langs []s
 	default:
 		return nil, fmt.Errorf("unknown -ocr backend %q (want tesseract, vision, winocr, localcmd, consensus, or auto)", backend)
 	}
+}
+
+// ocrEngineOrNil converts a constructor's (*T, error) result into an
+// OCREngine that is a true nil interface on failure. Returning the typed nil
+// pointer directly yields a non-nil interface, which callers treat as a usable
+// engine and then dereference.
+func ocrEngineOrNil[T gopdf.OCREngine](eng T, err error) (gopdf.OCREngine, error) {
+	if err != nil {
+		return nil, err
+	}
+	return eng, nil
 }
 
 func splitCommandArgs(s string) ([]string, error) {
@@ -1275,6 +1297,14 @@ func makeProgressReporter() func(idx, total int, rep gopdf.PageConvertReport) {
 
 func convertOne(ctx context.Context, inPath, outPath, password string, opts gopdf.ScanConvertOptions,
 	ocrErr error, exp exportTargets, quiet bool) error {
+
+	// The conversion writes outPath atomically over whatever is there, so an
+	// output naming the input itself would silently replace the original scan.
+	if inFi, ierr := os.Stat(inPath); ierr == nil {
+		if outFi, oerr := os.Stat(outPath); oerr == nil && os.SameFile(inFi, outFi) {
+			return fmt.Errorf("output %s is the input file; refusing to overwrite it", outPath)
+		}
+	}
 
 	start := time.Now()
 	pageOpts := opts
