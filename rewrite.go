@@ -52,6 +52,30 @@ func (rw *rewriter) object(num int) (any, error) {
 	return rw.r.object(num)
 }
 
+// refIsLive reports whether ref points to an active object that should be kept
+// during rewriting: matching the source xref's in-use entry and generation
+// number per ISO 32000-1 §7.3.10, or targeting a newly created gen-0 object in
+// rw.replace.
+func (rw *rewriter) refIsLive(ref Ref) bool {
+	if ref.Num <= 0 || rw.drop[ref.Num] {
+		return false
+	}
+	if rw.r != nil {
+		if entry, exists := rw.r.xref[ref.Num]; exists {
+			if entry.inObjStm {
+				return ref.Gen == 0
+			}
+			if entry.offset >= 0 {
+				return ref.Gen == entry.gen
+			}
+			_, replaced := rw.replace[ref.Num]
+			return replaced && ref.Gen == 0
+		}
+	}
+	_, replaced := rw.replace[ref.Num]
+	return replaced && ref.Gen == 0
+}
+
 // reachable collects every object number the document still refers to,
 // starting from the catalog. Substitutions are followed rather than the
 // originals, so a reference a redaction removed does not keep its target
@@ -70,7 +94,7 @@ func (rw *rewriter) reachable(roots []any) (map[int]bool, error) {
 		}
 		switch t := v.(type) {
 		case Ref:
-			if seen[t.Num] || rw.drop[t.Num] {
+			if !rw.refIsLive(t) || seen[t.Num] {
 				return nil
 			}
 			seen[t.Num] = true
@@ -144,7 +168,12 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 	// A comment of high bytes marks the file as binary for transfer tools.
 	ow.Write([]byte{'%', 0xE2, 0xE3, 0xCF, 0xD3, '\n'})
 
-	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
+	ctx := &writeCtx{
+		refsAreLiteral: true,
+		exactReals:     true,
+		zeroRefGen:     true,
+		refValid:       rw.refIsLive,
+	}
 	offsets := make(map[int]int64, len(nums)+1)
 	for _, num := range nums {
 		obj, err := rw.object(num)
@@ -166,7 +195,7 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 	newInfoNum := 0
 	if rw.info != nil {
 		newInfoNum = infoRef.Num
-		if !hasInfo || live[infoRef.Num] {
+		if !hasInfo || !rw.refIsLive(infoRef) || live[infoRef.Num] {
 			newInfoNum = maxInt(rw.r.maxObjectNumber(), maxOf(nums)) + 1
 		}
 		offsets[newInfoNum] = ow.n
@@ -207,8 +236,9 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 // lower than the source claimed.
 func (rw *rewriter) version() string {
 	v := "1.7"
-	if len(rw.r.data) >= 8 {
-		if got := string(rw.r.data[5:8]); got >= "1.0" && got <= "2.9" {
+	hdr := rw.r.headBytes(16)
+	if len(hdr) >= 8 {
+		if got := string(hdr[5:8]); got >= "1.0" && got <= "2.9" {
 			v = got
 		}
 	}

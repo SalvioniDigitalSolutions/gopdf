@@ -1,6 +1,7 @@
 package gopdf
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sort"
@@ -23,6 +24,39 @@ import (
 // the catalog, and a file attachment annotation puts one on a page — the
 // paperclip a reader clicks. Both are read here.
 
+// RelatedFile is a secondary stream paired with an embedded file through its
+// file specification's /RF (related files) dictionary (ISO 32000-1 §7.11.4.2).
+type RelatedFile struct {
+	Name string
+
+	r      *Reader
+	stream *rawStream
+}
+
+// Data returns the related file's decoded and decrypted bytes.
+func (rf RelatedFile) Data() ([]byte, error) {
+	if rf.stream == nil {
+		return nil, errors.New("gopdf: related file carries no data")
+	}
+	return rf.r.decodeStream(rf.stream.dict, rf.stream.data)
+}
+
+// RelatedFileInput describes a related file to embed alongside an attachment.
+type RelatedFileInput struct {
+	Name     string
+	MIMEType string
+	Data     []byte
+}
+
+// AttachmentOptions configures metadata, related files (/RF), and portfolio
+// collection item fields (/CI, ISO 32000-1 §12.3.5.3) for an attachment.
+type AttachmentOptions struct {
+	Description    string
+	MIMEType       string
+	RelatedFiles   []RelatedFileInput
+	CollectionItem map[string]any // values: string, int/int64, float64, or time.Time
+}
+
 // Attachment is a file carried inside a document.
 type Attachment struct {
 	// Name is what the document calls the file.
@@ -39,6 +73,12 @@ type Attachment struct {
 	// Page is the page a file attachment annotation sits on, or -1 for
 	// one listed in the document's own collection.
 	Page int
+	// RelatedFiles lists any files attached through the specification's /RF
+	// related-files dictionary (ISO 32000-1 §7.11.4.2).
+	RelatedFiles []RelatedFile
+	// CollectionItem holds typed metadata fields from the specification's /CI
+	// collection item dictionary (ISO 32000-1 §12.3.5.3).
+	CollectionItem map[string]any
 
 	r      *Reader
 	stream *rawStream
@@ -154,6 +194,58 @@ func (r *Reader) attachment(v any, page int) (Attachment, bool) {
 			a.Size = n
 		}
 	}
+	if rfDict, ok := r.resolve(spec["RF"]).(Dict); ok {
+		for _, key := range []Name{"UF", "F", "DOS", "Mac", "Unix"} {
+			arr, ok := r.resolve(rfDict[key]).(Array)
+			if !ok {
+				continue
+			}
+			for i := 0; i+1 < len(arr); i += 2 {
+				name, _ := r.resolve(arr[i]).(String)
+				rs, ok := r.resolve(arr[i+1]).(*rawStream)
+				if !ok {
+					continue
+				}
+				a.RelatedFiles = append(a.RelatedFiles, RelatedFile{
+					Name:   decodeTextString(name),
+					r:      r,
+					stream: rs,
+				})
+			}
+			break
+		}
+	}
+	if ciDict, ok := r.resolve(spec["CI"]).(Dict); ok && len(ciDict) > 0 {
+		ci := make(map[string]any)
+		for _, k := range sortedKeys(ciDict) {
+			if k == "Type" {
+				continue
+			}
+			v := r.resolve(ciDict[k])
+			// Subitem dictionary << /Type /CollectionSubitem /D ... /P ... >>
+			if sub, isDict := v.(Dict); isDict {
+				if dVal, hasD := sub["D"]; hasD {
+					v = r.resolve(dVal)
+				}
+			}
+			switch tv := v.(type) {
+			case String:
+				s := decodeTextString(tv)
+				if t := parsePDFDate(string(tv)); !t.IsZero() && len(tv) >= 6 && string(tv[:2]) == "D:" {
+					ci[string(k)] = t
+				} else {
+					ci[string(k)] = s
+				}
+			case int64:
+				ci[string(k)] = tv
+			case float64:
+				ci[string(k)] = tv
+			}
+		}
+		if len(ci) > 0 {
+			a.CollectionItem = ci
+		}
+	}
 	return a, true
 }
 
@@ -182,6 +274,12 @@ type nameTreeEntry struct {
 	value any
 }
 
+const (
+	maxNameTreeDepth   = 32
+	maxNameTreeNodes   = 4096
+	maxNameTreeEntries = 65536
+)
+
 // nameTree flattens a name tree into its entries, in order.
 //
 // A name tree is a balanced tree of /Kids with the leaves holding /Names
@@ -189,24 +287,106 @@ type nameTreeEntry struct {
 // finds the attachments of a small document and misses every one of a
 // large document, which is the kind of difference that shows up late.
 func (r *Reader) nameTree(v any, depth int) []nameTreeEntry {
-	if depth > 32 {
-		return nil
+	return r.nameTreeResolve(v, depth, r.resolve)
+}
+
+func (r *Reader) nameTreeResolve(v any, depth int, resolve func(any) any) []nameTreeEntry {
+	out, _ := r.nameTreeResolveChecked(v, depth, resolve)
+	return out
+}
+
+// nameTreeWalkState carries the budgets of one name-tree walk. The limits
+// are sized to the file: every node and every /Names array is visited at
+// most once, so a genuine tree never exceeds them, and complete reports
+// whether the walk stopped short.
+type nameTreeWalkState struct {
+	resolve    func(any) any
+	seen       map[Ref]bool
+	nodes      int
+	maxNodes   int
+	maxEntries int
+	complete   bool
+	out        []nameTreeEntry
+}
+
+// nameTreeResolveChecked flattens a name tree and reports whether every
+// entry was read; a caller that rewrites the tree must not proceed on a
+// partial read, or the entries it missed are dropped from the document.
+func (r *Reader) nameTreeResolveChecked(v any, depth int, resolve func(any) any) ([]nameTreeEntry, bool) {
+	if r == nil || resolve == nil {
+		return nil, true
 	}
-	node, ok := r.resolve(v).(Dict)
+	st := &nameTreeWalkState{
+		resolve:    resolve,
+		seen:       make(map[Ref]bool),
+		maxNodes:   max(maxNameTreeNodes, len(r.data)/4),
+		maxEntries: max(maxNameTreeEntries, len(r.data)/2),
+		complete:   true,
+	}
+	r.nameTreeWalk(v, depth, st)
+	return st.out, st.complete
+}
+
+func (r *Reader) nameTreeWalk(v any, depth int, st *nameTreeWalkState) {
+	if depth > maxNameTreeDepth || st.nodes >= st.maxNodes || len(st.out) >= st.maxEntries {
+		st.complete = false
+		return
+	}
+	if ref, ok := v.(Ref); ok {
+		if st.seen[ref] {
+			return
+		}
+		st.seen[ref] = true
+	}
+	st.nodes++
+	node, ok := st.resolve(v).(Dict)
 	if !ok {
-		return nil
+		return
 	}
-	var out []nameTreeEntry
-	if arr, ok := r.resolve(node["Names"]).(Array); ok {
-		for i := 0; i+1 < len(arr); i += 2 {
-			key, _ := r.resolve(arr[i]).(String)
-			out = append(out, nameTreeEntry{key: decodeTextString(key), value: arr[i+1]})
+	// A /Names or /Kids array shared by several nodes is read once, so a
+	// crafted tree cannot multiply the work of walking it.
+	if ref, ok := node["Names"].(Ref); !ok || !st.seen[ref] {
+		if ok {
+			st.seen[ref] = true
+		}
+		if arr, ok := st.resolve(node["Names"]).(Array); ok {
+			for i := 0; i+1 < len(arr); i += 2 {
+				if len(st.out) >= st.maxEntries {
+					st.complete = false
+					return
+				}
+				key, _ := st.resolve(arr[i]).(String)
+				st.out = append(st.out, nameTreeEntry{key: decodeTextString(key), value: arr[i+1]})
+			}
 		}
 	}
-	for _, kid := range arrayOf(r, node["Kids"]) {
-		out = append(out, r.nameTree(kid, depth+1)...)
+	if ref, ok := node["Kids"].(Ref); ok {
+		if st.seen[ref] {
+			return
+		}
+		st.seen[ref] = true
 	}
-	return out
+	if kids, ok := st.resolve(node["Kids"]).(Array); ok {
+		for _, kid := range kids {
+			if st.nodes >= st.maxNodes || len(st.out) >= st.maxEntries {
+				st.complete = false
+				return
+			}
+			r.nameTreeWalk(kid, depth+1, st)
+		}
+	}
+}
+
+// nameTree flattens a name tree in the context of pending incremental updates,
+// consulting u.changed before falling back to u.r. It fails rather than
+// return a partial list, since every caller writes the list back as the
+// whole tree.
+func (u *Updater) nameTree(v any) ([]nameTreeEntry, error) {
+	out, complete := u.r.nameTreeResolveChecked(v, 0, u.resolveForEdit)
+	if !complete {
+		return nil, errors.New("gopdf: name tree exceeds the limits for reading it; rewriting it would drop entries")
+	}
+	return out, nil
 }
 
 // --- writing ---
@@ -214,9 +394,12 @@ func (r *Reader) nameTree(v any, depth int) []nameTreeEntry {
 // pendingAttachment is a file waiting to be written into a document
 // being built.
 type pendingAttachment struct {
-	name        string
-	description string
-	data        []byte
+	name           string
+	description    string
+	mimeType       string
+	data           []byte
+	relatedFiles   []RelatedFileInput
+	collectionItem map[string]any
 }
 
 // Attach adds a file to a document being built. The name is what a
@@ -228,13 +411,65 @@ func (d *Document) Attach(name string, data []byte) error {
 // AttachWithDescription adds a file to a document being built, along
 // with the note that goes with it.
 func (d *Document) AttachWithDescription(name, description string, data []byte) error {
+	return d.AttachWithOptions(name, data, AttachmentOptions{Description: description})
+}
+
+// AttachWithOptions adds a file to a document being built with optional
+// MIME type, related files (/RF), and collection item metadata (/CI).
+func (d *Document) AttachWithOptions(name string, data []byte, opts AttachmentOptions) error {
 	if name == "" {
 		return errors.New("gopdf: an attachment needs a name")
 	}
-	d.attachments = append(d.attachments, pendingAttachment{
-		name: name, description: description, data: append([]byte(nil), data...),
-	})
+	pa := pendingAttachment{
+		name:        name,
+		description: opts.Description,
+		mimeType:    opts.MIMEType,
+		data:        append([]byte(nil), data...),
+	}
+	for _, rf := range opts.RelatedFiles {
+		if rf.Name != "" {
+			pa.relatedFiles = append(pa.relatedFiles, RelatedFileInput{
+				Name:     rf.Name,
+				MIMEType: rf.MIMEType,
+				Data:     append([]byte(nil), rf.Data...),
+			})
+		}
+	}
+	if len(opts.CollectionItem) > 0 {
+		pa.collectionItem = make(map[string]any, len(opts.CollectionItem))
+		for k, v := range opts.CollectionItem {
+			pa.collectionItem[k] = v
+		}
+	}
+	d.attachments = append(d.attachments, pa)
 	return nil
+}
+
+func collectionItemToDict(ci map[string]any) Dict {
+	if len(ci) == 0 {
+		return nil
+	}
+	out := Dict{"Type": Name("CollectionItem")}
+	keys := make([]string, 0, len(ci))
+	for k := range ci {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		switch v := ci[k].(type) {
+		case string:
+			out[Name(k)] = String(textStringBytes(v))
+		case int:
+			out[Name(k)] = int64(v)
+		case int64:
+			out[Name(k)] = v
+		case float64:
+			out[Name(k)] = v
+		case time.Time:
+			out[Name(k)] = String(v.UTC().Format("D:20060102150405+00'00'"))
+		}
+	}
+	return out
 }
 
 // buildAttachments turns the pending files into objects and returns the
@@ -246,31 +481,70 @@ func (d *Document) buildAttachments() any {
 	if len(d.attachments) == 0 {
 		return nil
 	}
-	files := append([]pendingAttachment(nil), d.attachments...)
-	sort.SliceStable(files, func(i, j int) bool { return files[i].name < files[j].name })
+	type encodedAttach struct {
+		keyBytes []byte
+		pa       pendingAttachment
+	}
+	dedup := make(map[string]int, len(d.attachments))
+	items := make([]encodedAttach, 0, len(d.attachments))
+	for _, f := range d.attachments {
+		kb := textStringBytes(f.name)
+		ks := string(kb)
+		if idx, exists := dedup[ks]; exists {
+			items[idx].pa = f
+			continue
+		}
+		dedup[ks] = len(items)
+		items = append(items, encodedAttach{keyBytes: kb, pa: f})
+	}
+	sort.Slice(items, func(i, j int) bool { return bytes.Compare(items[i].keyBytes, items[j].keyBytes) < 0 })
 
-	flat := make(Array, 0, len(files)*2)
-	for _, f := range files {
+	flat := make(Array, 0, len(items)*2)
+	for _, it := range items {
+		f := it.pa
+		stmDict := Dict{
+			"Type":   Name("EmbeddedFile"),
+			"Params": Dict{"Size": int64(len(f.data))},
+		}
+		if f.mimeType != "" {
+			stmDict["Subtype"] = Name(f.mimeType)
+		}
 		stream := rawRef(len(d.raw))
 		d.raw = append(d.raw, &rawStream{
-			dict: Dict{
-				"Type":   Name("EmbeddedFile"),
-				"Params": Dict{"Size": int64(len(f.data))},
-			},
+			dict: stmDict,
 			data: f.data,
 		})
 		spec := Dict{
 			"Type": Name("Filespec"),
-			"F":    String(textStringBytes(f.name)),
-			"UF":   String(textStringBytes(f.name)),
-			"EF":   Dict{"F": stream},
+			"F":    String(it.keyBytes),
+			"UF":   String(it.keyBytes),
+			"EF":   Dict{"F": stream, "UF": stream},
 		}
 		if f.description != "" {
 			spec["Desc"] = String(textStringBytes(f.description))
 		}
+		if len(f.relatedFiles) > 0 {
+			rfArr := make(Array, 0, len(f.relatedFiles)*2)
+			for _, rf := range f.relatedFiles {
+				rfDict := Dict{
+					"Type":   Name("EmbeddedFile"),
+					"Params": Dict{"Size": int64(len(rf.Data))},
+				}
+				if rf.MIMEType != "" {
+					rfDict["Subtype"] = Name(rf.MIMEType)
+				}
+				rfRef := rawRef(len(d.raw))
+				d.raw = append(d.raw, &rawStream{dict: rfDict, data: rf.Data})
+				rfArr = append(rfArr, String(textStringBytes(rf.Name)), rfRef)
+			}
+			spec["RF"] = Dict{"F": rfArr, "UF": rfArr}
+		}
+		if ci := collectionItemToDict(f.collectionItem); ci != nil {
+			spec["CI"] = ci
+		}
 		specRef := rawRef(len(d.raw))
 		d.raw = append(d.raw, spec)
-		flat = append(flat, String(textStringBytes(f.name)), specRef)
+		flat = append(flat, String(it.keyBytes), specRef)
 	}
 	tree := rawRef(len(d.raw))
 	d.raw = append(d.raw, Dict{"Names": flat})
@@ -284,19 +558,44 @@ func (u *Updater) Attach(name string, data []byte) error {
 
 // AttachWithDescription adds a file and its note to an existing document.
 func (u *Updater) AttachWithDescription(name, description string, data []byte) error {
+	return u.AttachWithOptions(name, data, AttachmentOptions{Description: description})
+}
+
+// AttachWithOptions adds a file with optional MIME type, related files (/RF),
+// and collection item metadata (/CI) to an existing document incrementally.
+func (u *Updater) AttachWithOptions(name string, data []byte, opts AttachmentOptions) error {
 	if name == "" {
 		return errors.New("gopdf: an attachment needs a name")
 	}
-	spec := u.buildFilespec(name, description, data)
 
-	// The collection is a name tree, and its entries are sorted by name.
-	entries := u.currentAttachmentNames()
+	// The collection is a name tree, and its entries are sorted by encoded key bytes.
+	entries, err := u.currentAttachmentNames()
+	if err != nil {
+		return err
+	}
+	spec := u.buildFilespecOpts(name, data, opts)
 	entries = append(entries, nameTreeEntry{key: name, value: spec})
-	sort.SliceStable(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
-
-	flat := make(Array, 0, len(entries)*2)
+	type encodedEntry struct {
+		keyBytes []byte
+		value    any
+	}
+	dedup := make(map[string]int, len(entries))
+	sorted := make([]encodedEntry, 0, len(entries))
 	for _, e := range entries {
-		flat = append(flat, String(textStringBytes(e.key)), e.value)
+		kb := textStringBytes(e.key)
+		ks := string(kb)
+		if idx, exists := dedup[ks]; exists {
+			sorted[idx].value = e.value
+			continue
+		}
+		dedup[ks] = len(sorted)
+		sorted = append(sorted, encodedEntry{keyBytes: kb, value: e.value})
+	}
+	sort.Slice(sorted, func(i, j int) bool { return bytes.Compare(sorted[i].keyBytes, sorted[j].keyBytes) < 0 })
+
+	flat := make(Array, 0, len(sorted)*2)
+	for _, e := range sorted {
+		flat = append(flat, String(e.keyBytes), e.value)
 	}
 	tree := u.AddObject(Dict{"Names": flat})
 
@@ -311,8 +610,8 @@ func (u *Updater) AttachWithDescription(name, description string, data []byte) e
 // finds nothing and the second Attach replaces the first — which is the
 // kind of bug that looks like the tree is fine and the writing is
 // broken.
-func (u *Updater) currentAttachmentNames() []nameTreeEntry {
-	return u.r.nameTree(u.pendingValue(u.attachmentTreeRef()), 0)
+func (u *Updater) currentAttachmentNames() ([]nameTreeEntry, error) {
+	return u.nameTree(u.attachmentTreeRef())
 }
 
 // attachmentTreeRef finds the embedded-file tree, preferring the version
@@ -342,20 +641,46 @@ func (u *Updater) pendingValue(v any) any {
 	return v
 }
 
-// buildFilespec writes the stream and the specification that names it.
-func (u *Updater) buildFilespec(name, description string, data []byte) Ref {
+// buildFilespecOpts writes the stream, optional related files (/RF), optional
+// collection item (/CI), and the file specification dictionary.
+func (u *Updater) buildFilespecOpts(name string, data []byte, opts AttachmentOptions) Ref {
 	params := Dict{"Size": int64(len(data))}
-	stream := u.AddObject(NewStream(Dict{
-		"Type": Name("EmbeddedFile"), "Params": params,
-	}, data))
+	stmDict := Dict{"Type": Name("EmbeddedFile"), "Params": params}
+	if opts.MIMEType != "" {
+		stmDict["Subtype"] = Name(opts.MIMEType)
+	}
+	stream := u.AddObject(NewStream(stmDict, data))
 	spec := Dict{
 		"Type": Name("Filespec"),
 		"F":    String(textStringBytes(name)),
 		"UF":   String(textStringBytes(name)),
-		"EF":   Dict{"F": stream},
+		"EF":   Dict{"F": stream, "UF": stream},
 	}
-	if description != "" {
-		spec["Desc"] = String(textStringBytes(description))
+	if opts.Description != "" {
+		spec["Desc"] = String(textStringBytes(opts.Description))
+	}
+	if len(opts.RelatedFiles) > 0 {
+		rfArr := make(Array, 0, len(opts.RelatedFiles)*2)
+		for _, rf := range opts.RelatedFiles {
+			if rf.Name == "" {
+				continue
+			}
+			rfDict := Dict{
+				"Type":   Name("EmbeddedFile"),
+				"Params": Dict{"Size": int64(len(rf.Data))},
+			}
+			if rf.MIMEType != "" {
+				rfDict["Subtype"] = Name(rf.MIMEType)
+			}
+			rfRef := u.AddObject(NewStream(rfDict, rf.Data))
+			rfArr = append(rfArr, String(textStringBytes(rf.Name)), rfRef)
+		}
+		if len(rfArr) > 0 {
+			spec["RF"] = Dict{"F": rfArr, "UF": rfArr}
+		}
+	}
+	if ci := collectionItemToDict(opts.CollectionItem); ci != nil {
+		spec["CI"] = ci
 	}
 	return u.AddObject(spec)
 }
@@ -376,7 +701,11 @@ func (u *Updater) RemoveAttachments(drop func(Attachment) bool) (int, error) {
 	kept := make([]nameTreeEntry, 0, len(list))
 	dropped := make(map[int]bool)
 
-	for _, e := range u.r.nameTree(u.pendingValue(u.attachmentTreeRef()), 0) {
+	entries, err := u.nameTree(u.attachmentTreeRef())
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range entries {
 		a, ok := u.r.attachment(e.value, -1)
 		if !ok {
 			kept = append(kept, e)
@@ -432,9 +761,18 @@ func (u *Updater) RemoveAttachments(drop func(Attachment) bool) (int, error) {
 			return removed, fmt.Errorf("gopdf: removing attachment %d: %w", num, err)
 		}
 	}
-	flat := make(Array, 0, len(kept)*2)
+	type encodedKept struct {
+		keyBytes []byte
+		value    any
+	}
+	sortedKept := make([]encodedKept, 0, len(kept))
 	for _, e := range kept {
-		flat = append(flat, String(textStringBytes(e.key)), e.value)
+		sortedKept = append(sortedKept, encodedKept{keyBytes: textStringBytes(e.key), value: e.value})
+	}
+	sort.Slice(sortedKept, func(i, j int) bool { return bytes.Compare(sortedKept[i].keyBytes, sortedKept[j].keyBytes) < 0 })
+	flat := make(Array, 0, len(sortedKept)*2)
+	for _, e := range sortedKept {
+		flat = append(flat, String(e.keyBytes), e.value)
 	}
 	var tree any
 	if len(flat) > 0 {

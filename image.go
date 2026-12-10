@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"os"
 
 	_ "image/gif"  // register formats for AddImageReader
@@ -16,6 +17,7 @@ import (
 // Image is an image registered with a Document, ready to be placed on any
 // of its pages with Page.DrawImage.
 type Image struct {
+	doc    *Document
 	index  int
 	width  int
 	height int
@@ -33,9 +35,38 @@ type imageData struct {
 	height     int
 	colorSpace string // DeviceRGB, DeviceGray or DeviceCMYK
 	dct        bool   // data is raw JPEG (DCTDecode)
+	ccittG4    bool   // data is raw CCITT Group 4 fax (CCITTFaxDecode, K=-1, 1 bpc)
+	jbig2      bool   // data is raw JBIG2 stream (JBIG2Decode, 1 bpc)
+	jpx        bool   // data is raw JP2 file (JPXDecode, 8 bpc)
 	invert     bool   // Adobe CMYK JPEG: samples are stored inverted
-	data       []byte // JPEG file bytes, or raw samples row by row
+	data       []byte // JPEG/CCITT/JBIG2/JP2 bytes, or raw samples row by row
 	smask      []byte // optional 8-bit alpha samples
+	alternates []imageAlternate
+	opi        *OPIDict
+}
+
+// AddCCITTFaxImage registers a bi-level image compressed with CCITT Group 4
+// (ISO 32000-1 §7.4.6, K=-1). pix has length width*height where 0 is white and
+// any non-zero byte is black.
+func (d *Document) AddCCITTFaxImage(pix []byte, width, height int) (*Image, error) {
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("gopdf: CCITT image dimensions must be positive (%dx%d)", width, height)
+	}
+	if width > 1<<16 || height > 1<<20 || width > math.MaxInt/height || int64(width)*int64(height) > 1<<28 {
+		return nil, fmt.Errorf("gopdf: CCITT image dimensions out of range (%dx%d)", width, height)
+	}
+	n := width * height
+	if len(pix) < n {
+		return nil, fmt.Errorf("gopdf: CCITT image expects %d pixels, got %d", n, len(pix))
+	}
+	encoded := EncodeCCITTFaxG4(pix[:n], width, height)
+	return d.addImageData(&imageData{
+		width:      width,
+		height:     height,
+		colorSpace: "DeviceGray",
+		ccittG4:    true,
+		data:       encoded,
+	}), nil
 }
 
 // AddImageFile registers an image file (JPEG, PNG or GIF) with the
@@ -200,6 +231,7 @@ func jpegIsAdobe(raw []byte) bool {
 func (d *Document) addImageData(data *imageData) *Image {
 	d.images = append(d.images, data)
 	return &Image{
+		doc:    d,
 		index:  len(d.images) - 1,
 		width:  data.width,
 		height: data.height,

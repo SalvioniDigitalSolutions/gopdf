@@ -25,21 +25,32 @@ type ttfFont struct {
 	numGlyphs int
 	advances  []uint16 // advance width per glyph ID
 	cmap      map[rune]uint16
+	varCmap   map[[2]rune]uint16 // cmap format 14 Unicode Variation Sequences
 	// symbolCmap marks a character map that is a symbol font's own
 	// (3,0) table, whose codes are conventionally offset to F000.
 	symbolCmap bool
 	// glyphNames maps a glyph name from the post table to its index,
 	// which is how a simple font's /Differences addresses a glyph.
 	glyphNames map[string]uint16
-	kern       map[uint32]int16 // leftGID<<16|rightGID -> adjustment
-	loca       []uint32         // numGlyphs+1 offsets into glyf
-	glyf       []byte
-	psName     string
+	kern       map[uint32]int16 // leftGID<<16|rightGID -> adjustment, from a legacy kern table
+	// gposKern holds the GPOS 'kern' feature's PairPos lookups as views
+	// over the table, in lookup order; when present it takes the place of
+	// the legacy table, as in every shaping engine.
+	gposKern    []gposKernLookup
+	layout      *otLayout         // GSUB ligatures & positional forms
+	varData     *otVarData        // OpenType fvar/avar/gvar variable font state
+	colorData   *otColorData      // OpenType COLR v0/v1 / CPAL color glyph tables
+	cblcIndex   *otCBLCIndex      // Indexed OpenType CBLC strikes for O(log N) lookup
+	bitmapCache *colorBitmapCache // Cached decoded sbix/CBDT colour bitmaps
+	loca        []uint32          // numGlyphs+1 offsets into glyf
+	glyf        []byte
+	psName      string
 
 	// CFF-based OpenType fonts carry PostScript outlines in a single
 	// table. They are embedded whole rather than subset, so program
 	// holds the original file bytes.
 	cff     bool
+	cff2    bool
 	program []byte
 }
 
@@ -107,20 +118,25 @@ func parseTTF(data []byte) (*ttfFont, error) {
 		return nil, err
 	}
 	if cff {
-		// CFF outlines live in a single table rather than glyf/loca.
-		// The whole font program is embedded as-is; there is no
-		// charstring subsetter yet.
-		if f.tables["CFF "] == nil {
+		// CFF / CFF2 outlines live in a single table rather than glyf/loca.
+		if f.tables["CFF "] != nil {
+			f.cff = true
+			f.program = data
+		} else if f.tables["CFF2"] != nil {
+			f.cff = true
+			f.cff2 = true
+			f.program = data
+		} else {
 			return nil, errors.New("gopdf: OpenType font has no CFF outlines")
 		}
-		f.cff = true
-		f.program = data
 	} else if err := f.parseGlyfLoca(); err != nil {
 		return nil, err
 	}
 	f.parseOS2Post()
 	f.parseName()
 	f.parseKern()
+	f.parseOpenTypeLayout()
+	f.parseVariationAndColorTables()
 	return f, nil
 }
 
@@ -166,7 +182,25 @@ func (f *ttfFont) parseKern() {
 
 // kerning returns the kern adjustment between two glyphs in font units;
 // negative values pull the pair closer together.
+//
+// GPOS kerning is looked up in the table itself rather than expanded into
+// pairs: class-based kerning names every glyph of one class against every
+// glyph of another, and a font of ordinary size expands to millions of
+// pairs. Each lookup of the feature contributes the first of its
+// subtables that applies, and the lookups' contributions add up.
 func (f *ttfFont) kerning(left, right uint16) int {
+	if len(f.gposKern) > 0 {
+		total := 0
+		for _, lk := range f.gposKern {
+			for i := range lk {
+				if v, ok := lk[i].adjust(left, right); ok {
+					total += v
+					break
+				}
+			}
+		}
+		return total
+	}
 	if f.kern == nil {
 		return 0
 	}
@@ -266,9 +300,15 @@ func (f *ttfFont) parseCmap() error {
 		return errTTF
 	}
 	best, bestScore := -1, -1
+	var14Off := -1
 	for i := 0; i < numSub; i++ {
 		platform := be16(cmap, 4+i*8)
 		encoding := be16(cmap, 4+i*8+2)
+		subOff := int(be32(cmap, 4+i*8+4))
+		if platform == 0 && encoding == 5 && subOff+10 <= len(cmap) && be16(cmap, subOff) == 14 {
+			var14Off = subOff
+			continue
+		}
 		score := -1
 		switch {
 		case platform == 3 && encoding == 10: // Windows, full Unicode
@@ -299,18 +339,30 @@ func (f *ttfFont) parseCmap() error {
 	// characters in a few bytes; the budget bounds total work. Real fonts
 	// use a small fraction of it.
 	budget := 1 << 22
+	var err error
 	switch format := be16(cmap, off); format {
 	case 0:
-		return f.parseCmap0(cmap[off:])
+		err = f.parseCmap0(cmap[off:])
 	case 4:
-		return f.parseCmap4(cmap[off:], &budget)
+		err = f.parseCmap4(cmap[off:], &budget)
 	case 6:
-		return f.parseCmap6(cmap[off:])
+		err = f.parseCmap6(cmap[off:])
+	case 10:
+		err = f.parseCmap10(cmap[off:], &budget)
 	case 12:
-		return f.parseCmap12(cmap[off:], &budget)
+		err = f.parseCmap12(cmap[off:], &budget)
+	case 13:
+		err = f.parseCmap13(cmap[off:], &budget)
 	default:
 		return fmt.Errorf("gopdf: unsupported cmap subtable format %d", format)
 	}
+	if err != nil {
+		return err
+	}
+	if var14Off >= 0 {
+		f.parseCmap14(cmap[var14Off:])
+	}
+	return nil
 }
 
 // parseCmap0 reads the oldest form: a flat table of 256 glyph indices,
@@ -320,7 +372,7 @@ func (f *ttfFont) parseCmap0(t []byte) error {
 		return errTTF
 	}
 	for code := 0; code < 256; code++ {
-		if gid := uint16(t[6+code]); gid != 0 {
+		if gid := uint16(t[6+code]); gid != 0 && (f.numGlyphs <= 0 || int(gid) < f.numGlyphs) {
 			f.cmap[rune(code)] = gid
 		}
 	}
@@ -338,7 +390,7 @@ func (f *ttfFont) parseCmap6(t []byte) error {
 		return errTTF
 	}
 	for i := 0; i < count; i++ {
-		if gid := be16(t, 10+i*2); gid != 0 {
+		if gid := be16(t, 10+i*2); gid != 0 && (f.numGlyphs <= 0 || int(gid) < f.numGlyphs) {
 			f.cmap[rune(first+i)] = gid
 		}
 	}
@@ -414,6 +466,108 @@ func (f *ttfFont) parseCmap12(t []byte, budget *int) error {
 		}
 	}
 	return nil
+}
+
+// parseCmap10 reads a format 10 trimmed 32-bit character array.
+func (f *ttfFont) parseCmap10(t []byte, budget *int) error {
+	if len(t) < 20 {
+		return errTTF
+	}
+	start := rune(be32(t, 12))
+	count := int(be32(t, 16))
+	if count < 0 || 20+count*2 > len(t) {
+		return errTTF
+	}
+	for i := 0; i < count; i++ {
+		if *budget--; *budget < 0 {
+			return nil
+		}
+		if gid := be16(t, 20+i*2); gid != 0 && int(gid) < f.numGlyphs {
+			f.cmap[start+rune(i)] = gid
+		}
+	}
+	return nil
+}
+
+// parseCmap13 reads a format 13 many-to-one range mapping (used by fallback/last-resort fonts).
+func (f *ttfFont) parseCmap13(t []byte, budget *int) error {
+	if len(t) < 16 {
+		return errTTF
+	}
+	nGroups := int(be32(t, 12))
+	if nGroups < 0 || 16+nGroups*12 > len(t) {
+		return errTTF
+	}
+	for g := 0; g < nGroups; g++ {
+		off := 16 + g*12
+		start := rune(be32(t, off))
+		end := rune(be32(t, off+4))
+		gid := uint16(be32(t, off+8))
+		if end < start || end-start > 0x10FFFF || gid == 0 || int(gid) >= f.numGlyphs {
+			continue
+		}
+		for c := start; c <= end; c++ {
+			if *budget--; *budget < 0 {
+				return nil
+			}
+			f.cmap[c] = gid
+		}
+	}
+	return nil
+}
+
+// maxVarCmapEntries bounds total cmap format 14 Unicode Variation Sequence
+// mappings parsed for a single font, preventing O(nRecs * nMappings) memory
+// and CPU amplification from aliased NonDefaultUVS tables.
+const maxVarCmapEntries = 65536
+
+// parseCmap14 reads Unicode Variation Sequence non-default mappings from cmap format 14.
+func (f *ttfFont) parseCmap14(t []byte) {
+	if len(t) < 10 {
+		return
+	}
+	nRecs := int(be32(t, 6))
+	if nRecs <= 0 || nRecs > 4096 || (len(t)-10)/11 < nRecs {
+		return
+	}
+	budget := maxVarCmapEntries
+	seenVS := make(map[rune]bool)
+	for i := 0; i < nRecs && budget > 0; i++ {
+		budget--
+		rec := 10 + i*11
+		vs := rune(uint32(t[rec])<<16 | uint32(t[rec+1])<<8 | uint32(t[rec+2]))
+		if seenVS[vs] {
+			continue
+		}
+		seenVS[vs] = true
+		nonDefOff := int(be32(t, rec+7))
+		if nonDefOff == 0 || nonDefOff+4 > len(t) {
+			continue
+		}
+		nMappings := int(be32(t, nonDefOff))
+		if nMappings <= 0 || (len(t)-nonDefOff-4)/5 < nMappings {
+			continue
+		}
+		if f.varCmap == nil {
+			capHint := nMappings
+			if capHint > budget {
+				capHint = budget
+			}
+			f.varCmap = make(map[[2]rune]uint16, capHint)
+		}
+		for m := 0; m < nMappings; m++ {
+			if budget <= 0 {
+				return
+			}
+			budget--
+			mo := nonDefOff + 4 + m*5
+			u := rune(uint32(t[mo])<<16 | uint32(t[mo+1])<<8 | uint32(t[mo+2]))
+			gid := be16(t, mo+3)
+			if gid != 0 && int(gid) < f.numGlyphs {
+				f.varCmap[[2]rune{u, vs}] = gid
+			}
+		}
+	}
 }
 
 func (f *ttfFont) parseOS2Post() {
@@ -591,15 +745,60 @@ func (f *ttfFont) subset(used map[uint16]bool) ([]byte, error) {
 		}
 	}
 	f.addComponents(glyphs)
+	f.addColorGlyphComponents(glyphs)
+
+	bakeVar := f.hasActiveVariations() && f.tables["gvar"] != nil
 
 	// Rebuild glyf/loca with long (32-bit) offsets, keeping glyph data
-	// 4-byte aligned.
+	// 4-byte aligned. When variable font coordinates are active, bake the
+	// gvar-instantiated outlines and horizontal advance widths directly into
+	// glyf and hmtx so every external PDF viewer renders the exact instance.
 	newLoca := make([]uint32, f.numGlyphs+1)
 	var newGlyf []byte
+	var bakedLSBs []int16
+	if bakeVar {
+		bakedLSBs = make([]int16, f.numGlyphs)
+	}
+	var maxPts, maxContours int
+	var gXMin, gYMin, gXMax, gYMax int16
+	haveBBox := false
 	for gid := 0; gid < f.numGlyphs; gid++ {
 		newLoca[gid] = uint32(len(newGlyf))
 		if glyphs[uint16(gid)] {
-			data := f.glyphData(uint16(gid))
+			var data []byte
+			if bakeVar {
+				if ol := f.outline(uint16(gid)); ol != nil && len(ol.contours) > 0 {
+					var bb [4]int16
+					var pts, cnts int
+					data, bb, pts, cnts = encodeSimpleGlyph(ol)
+					bakedLSBs[gid] = bb[0]
+					if pts > maxPts {
+						maxPts = pts
+					}
+					if cnts > maxContours {
+						maxContours = cnts
+					}
+					if !haveBBox {
+						gXMin, gYMin, gXMax, gYMax = bb[0], bb[1], bb[2], bb[3]
+						haveBBox = true
+					} else {
+						if bb[0] < gXMin {
+							gXMin = bb[0]
+						}
+						if bb[1] < gYMin {
+							gYMin = bb[1]
+						}
+						if bb[2] > gXMax {
+							gXMax = bb[2]
+						}
+						if bb[3] > gYMax {
+							gYMax = bb[3]
+						}
+					}
+				}
+			} else {
+				data = f.glyphData(uint16(gid))
+			}
 			newGlyf = append(newGlyf, data...)
 			for len(newGlyf)%4 != 0 {
 				newGlyf = append(newGlyf, 0)
@@ -616,22 +815,62 @@ func (f *ttfFont) subset(used map[uint16]bool) ([]byte, error) {
 	binary.BigEndian.PutUint32(head[8:], 0)  // checkSumAdjustment, patched below
 	binary.BigEndian.PutUint16(head[50:], 1) // indexToLocFormat: long
 
+	hhea := f.tables["hhea"]
+	hmtx := f.tables["hmtx"]
+	maxp := f.tables["maxp"]
+	if bakeVar {
+		if haveBBox && len(head) >= 44 {
+			binary.BigEndian.PutUint16(head[36:], uint16(gXMin))
+			binary.BigEndian.PutUint16(head[38:], uint16(gYMin))
+			binary.BigEndian.PutUint16(head[40:], uint16(gXMax))
+			binary.BigEndian.PutUint16(head[42:], uint16(gYMax))
+		}
+		if len(hhea) >= 36 && len(f.advances) >= f.numGlyphs {
+			hheaCopy := append([]byte(nil), hhea...)
+			binary.BigEndian.PutUint16(hheaCopy[34:], uint16(f.numGlyphs))
+			hhea = hheaCopy
+			hmtxBuf := make([]byte, f.numGlyphs*4)
+			for gid := 0; gid < f.numGlyphs; gid++ {
+				binary.BigEndian.PutUint16(hmtxBuf[gid*4:], f.advances[gid])
+				binary.BigEndian.PutUint16(hmtxBuf[gid*4+2:], uint16(bakedLSBs[gid]))
+			}
+			hmtx = hmtxBuf
+		}
+		if len(maxp) >= 14 {
+			maxpCopy := append([]byte(nil), maxp...)
+			if maxPts > int(be16(maxpCopy, 6)) {
+				binary.BigEndian.PutUint16(maxpCopy[6:], uint16(maxPts))
+			}
+			if maxContours > int(be16(maxpCopy, 8)) {
+				binary.BigEndian.PutUint16(maxpCopy[8:], uint16(maxContours))
+			}
+			maxp = maxpCopy
+		}
+	}
+
 	include := [][2]interface{}{}
 	add := func(tag string, data []byte) {
 		if data != nil {
 			include = append(include, [2]interface{}{tag, data})
 		}
 	}
+	add("CBDT", f.tables["CBDT"])
+	add("CBLC", f.tables["CBLC"])
+	add("COLR", f.tables["COLR"])
+	add("CPAL", f.tables["CPAL"])
 	add("cmap", f.tables["cmap"])
-	add("cvt ", f.tables["cvt "])
-	add("fpgm", f.tables["fpgm"])
+	if !bakeVar {
+		add("cvt ", f.tables["cvt "])
+		add("fpgm", f.tables["fpgm"])
+		add("prep", f.tables["prep"])
+	}
 	add("glyf", newGlyf)
 	add("head", head)
-	add("hhea", f.tables["hhea"])
-	add("hmtx", f.tables["hmtx"])
+	add("hhea", hhea)
+	add("hmtx", hmtx)
 	add("loca", locaBytes)
-	add("maxp", f.tables["maxp"])
-	add("prep", f.tables["prep"])
+	add("maxp", maxp)
+	add("sbix", f.tables["sbix"])
 	sort.Slice(include, func(i, j int) bool {
 		return include[i][0].(string) < include[j][0].(string)
 	})
@@ -639,26 +878,207 @@ func (f *ttfFont) subset(used map[uint16]bool) ([]byte, error) {
 	return buildSfnt(0x00010000, include), nil
 }
 
+// encodeSimpleGlyph encodes a glyphOutline into a TrueType glyf simple glyph
+// record (ISO/IEC 14496-22 §5.1.1), returning the record bytes, bounding box
+// [xMin, yMin, xMax, yMax], total point count, and contour count.
+func encodeSimpleGlyph(ol *glyphOutline) ([]byte, [4]int16, int, int) {
+	var validContours []glyphContour
+	totalPts := 0
+	for _, c := range ol.contours {
+		if len(c.pts) > 0 {
+			validContours = append(validContours, c)
+			totalPts += len(c.pts)
+		}
+	}
+	nCont := len(validContours)
+	if nCont == 0 || totalPts == 0 {
+		return nil, [4]int16{}, 0, 0
+	}
+
+	clampI16 := func(v float64) int16 {
+		r := math.Round(v)
+		if r < -32768 {
+			return -32768
+		}
+		if r > 32767 {
+			return 32767
+		}
+		return int16(r)
+	}
+
+	xs := make([]int16, 0, totalPts)
+	ys := make([]int16, 0, totalPts)
+	ons := make([]bool, 0, totalPts)
+	ends := make([]uint16, 0, nCont)
+	var xMin, yMin, xMax, yMax int16
+	first := true
+	idx := 0
+	for _, c := range validContours {
+		for _, pt := range c.pts {
+			x, y := clampI16(pt.x), clampI16(pt.y)
+			if first {
+				xMin, yMin, xMax, yMax = x, y, x, y
+				first = false
+			} else {
+				if x < xMin {
+					xMin = x
+				}
+				if y < yMin {
+					yMin = y
+				}
+				if x > xMax {
+					xMax = x
+				}
+				if y > yMax {
+					yMax = y
+				}
+			}
+			xs = append(xs, x)
+			ys = append(ys, y)
+			ons = append(ons, pt.on)
+			idx++
+		}
+		ends = append(ends, uint16(idx-1))
+	}
+
+	flags := make([]byte, totalPts)
+	var xBuf, yBuf []byte
+	var prevX, prevY int16
+	for i := 0; i < totalPts; i++ {
+		var fl byte
+		if ons[i] {
+			fl |= 0x01 // ON_CURVE_POINT
+		}
+		dx := int32(xs[i]) - int32(prevX)
+		prevX = xs[i]
+		switch {
+		case dx == 0:
+			fl |= 0x10 // X_IS_SAME
+		case dx >= -255 && dx <= 255:
+			fl |= 0x02 // X_SHORT_VECTOR
+			if dx > 0 {
+				fl |= 0x10 // POSITIVE_X_SHORT_VECTOR
+				xBuf = append(xBuf, byte(dx))
+			} else {
+				xBuf = append(xBuf, byte(-dx))
+			}
+		default:
+			xBuf = binary.BigEndian.AppendUint16(xBuf, uint16(int16(dx)))
+		}
+		dy := int32(ys[i]) - int32(prevY)
+		prevY = ys[i]
+		switch {
+		case dy == 0:
+			fl |= 0x20 // Y_IS_SAME
+		case dy >= -255 && dy <= 255:
+			fl |= 0x04 // Y_SHORT_VECTOR
+			if dy > 0 {
+				fl |= 0x20 // POSITIVE_Y_SHORT_VECTOR
+				yBuf = append(yBuf, byte(dy))
+			} else {
+				yBuf = append(yBuf, byte(-dy))
+			}
+		default:
+			yBuf = binary.BigEndian.AppendUint16(yBuf, uint16(int16(dy)))
+		}
+		flags[i] = fl
+	}
+
+	out := make([]byte, 0, 10+nCont*2+2+len(flags)+len(xBuf)+len(yBuf))
+	out = binary.BigEndian.AppendUint16(out, uint16(int16(nCont)))
+	out = binary.BigEndian.AppendUint16(out, uint16(xMin))
+	out = binary.BigEndian.AppendUint16(out, uint16(yMin))
+	out = binary.BigEndian.AppendUint16(out, uint16(xMax))
+	out = binary.BigEndian.AppendUint16(out, uint16(yMax))
+	for _, end := range ends {
+		out = binary.BigEndian.AppendUint16(out, end)
+	}
+	out = binary.BigEndian.AppendUint16(out, 0) // instructionLength = 0
+	out = append(out, flags...)
+	out = append(out, xBuf...)
+	out = append(out, yBuf...)
+	return out, [4]int16{xMin, yMin, xMax, yMax}, totalPts, nCont
+}
+
 // subsetCFFProgram rebuilds an OpenType font around a reduced CFF table.
-// If anything about the font is beyond the subsetter, the original
-// program is returned unchanged, which is always correct.
+// For CFF2 variable fonts with active variation coordinates, varied outlines
+// are baked into a static CFF1 subset program so external PDF viewers render
+// the exact instantiated variable font.
 func (f *ttfFont) subsetCFFProgram(used map[uint16]bool) []byte {
-	cff := f.tables["CFF "]
-	if cff == nil {
-		return f.program
+	glyphs := make(map[uint16]bool, len(used)+1)
+	glyphs[0] = true
+	for gid := range used {
+		if int(gid) < f.numGlyphs {
+			glyphs[gid] = true
+		}
 	}
-	reduced, err := subsetCFF(cff, used, f.numGlyphs)
-	if err != nil {
-		return f.program
+	f.addColorGlyphComponents(glyphs)
+
+	var reduced []byte
+	bakedCFF2 := false
+	if f.cff2 && f.tables["CFF2"] != nil && f.hasActiveVariations() {
+		cff2, err := parseCFF2Outlines(f.tables["CFF2"], f.varData.varCoords)
+		if err != nil {
+			return f.program
+		}
+		psName := f.psName
+		if psName == "" {
+			psName = "BakedCFF2"
+		}
+		reduced = buildStaticCFF1FromOutlines(cff2, glyphs, f.numGlyphs, psName)
+		bakedCFF2 = true
+	} else {
+		cff := f.tables["CFF "]
+		if cff == nil {
+			return f.program
+		}
+		var err error
+		reduced, err = subsetCFF(cff, glyphs, f.numGlyphs)
+		if err != nil {
+			return f.program
+		}
 	}
+
+	hhea := f.tables["hhea"]
+	hmtx := f.tables["hmtx"]
+	if bakedCFF2 && len(hhea) >= 36 && len(f.advances) >= f.numGlyphs {
+		origNumHMetrics := int(be16(hhea, 34))
+		origHmtx := hmtx
+		hheaCopy := append([]byte(nil), hhea...)
+		binary.BigEndian.PutUint16(hheaCopy[34:], uint16(f.numGlyphs))
+		hhea = hheaCopy
+		hmtxBuf := make([]byte, f.numGlyphs*4)
+		for gid := 0; gid < f.numGlyphs; gid++ {
+			binary.BigEndian.PutUint16(hmtxBuf[gid*4:], f.advances[gid])
+			var lsb uint16
+			if gid < origNumHMetrics && gid*4+4 <= len(origHmtx) {
+				lsb = be16(origHmtx, gid*4+2)
+			} else if origNumHMetrics > 0 && gid >= origNumHMetrics {
+				lsbOff := origNumHMetrics*4 + (gid-origNumHMetrics)*2
+				if lsbOff+2 <= len(origHmtx) {
+					lsb = be16(origHmtx, lsbOff)
+				}
+			}
+			binary.BigEndian.PutUint16(hmtxBuf[gid*4+2:], lsb)
+		}
+		hmtx = hmtxBuf
+	}
+
 	var include [][2]interface{}
 	add := func(tag string, data []byte) {
 		if data != nil {
 			include = append(include, [2]interface{}{tag, data})
 		}
 	}
+	add("CBDT", f.tables["CBDT"])
+	add("CBLC", f.tables["CBLC"])
 	add("CFF ", reduced)
-	for _, tag := range []string{"cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post"} {
+	add("COLR", f.tables["COLR"])
+	add("CPAL", f.tables["CPAL"])
+	add("hhea", hhea)
+	add("hmtx", hmtx)
+	add("sbix", f.tables["sbix"])
+	for _, tag := range []string{"cmap", "head", "maxp", "name", "OS/2", "post"} {
 		add(tag, f.tables[tag])
 	}
 	sort.Slice(include, func(i, j int) bool {

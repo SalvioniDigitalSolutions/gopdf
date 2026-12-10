@@ -264,17 +264,64 @@ func TestPAdESCertifyTimestampAndDSSOffline(t *testing.T) {
 		t.Error("expected signing after DocMDP P=1 certification to be refused")
 	}
 
-	// Cross-check the PAdES+Timestamp signature with Poppler pdfsig if installed.
-	if pdfsig, err := exec.LookPath("pdfsig"); err == nil {
-		tmp := t.TempDir()
-		pdfPath := filepath.Join(tmp, "pades.pdf")
-		if err := os.WriteFile(pdfPath, signed1.Bytes(), 0o600); err != nil {
-			t.Fatal(err)
+	// Cross-check the PAdES+Timestamp signature with Poppler pdfsig.
+	t.Run("pdfsig", func(t *testing.T) {
+		verifyPDFSigBlocks(t, signed1.Bytes(), []string{"Signature1"}, nil, false)
+	})
+}
+
+// verifyPDFSigBlocks cross-checks signed PDF bytes with Poppler's `pdfsig -nocert`
+// per signature block, asserting every named CMS signature reports "Signature is Valid."
+// and no signature block reports failure or invalid digest. In CI (`CI != ""`), a
+// missing `pdfsig` binary fails the subtest rather than silently skipping.
+func verifyPDFSigBlocks(t *testing.T, pdfBytes []byte, wantValidFields, wantPresentFields []string, allowUnverifiedDocTS bool) string {
+	t.Helper()
+	pdfsig, err := exec.LookPath("pdfsig")
+	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("pdfsig not found in CI environment: %v", err)
 		}
-		out, _ := exec.Command(pdfsig, "-nocert", pdfPath).CombinedOutput()
-		txt := string(out)
-		if !strings.Contains(txt, "Signature is Valid") {
-			t.Errorf("pdfsig did not report valid signature:\n%s", txt)
+		t.Skip("pdfsig not installed")
+	}
+	tmp := t.TempDir()
+	pdfPath := filepath.Join(tmp, "signed.pdf")
+	if err := os.WriteFile(pdfPath, pdfBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, cmdErr := exec.Command(pdfsig, "-nocert", pdfPath).CombinedOutput()
+	sOut := string(out)
+	if !allowUnverifiedDocTS && cmdErr != nil {
+		t.Fatalf("pdfsig -nocert failed (%v):\n%s", cmdErr, sOut)
+	}
+	blocks := strings.Split(sOut, "Signature #")
+	fieldBlock := make(map[string]string)
+	for _, blk := range blocks[1:] {
+		if strings.Contains(blk, "Signature is Invalid") ||
+			strings.Contains(blk, "Digest Mismatch") ||
+			strings.Contains(blk, "Signature Validation: Failed") {
+			t.Errorf("pdfsig reported invalid signature block:\nSignature #%s", blk)
+		}
+		for _, line := range strings.Split(blk, "\n") {
+			if idx := strings.Index(line, "Signature Field Name:"); idx >= 0 {
+				name := strings.TrimSpace(line[idx+len("Signature Field Name:"):])
+				fieldBlock[name] = blk
+			}
 		}
 	}
+	for _, want := range wantValidFields {
+		blk, ok := fieldBlock[want]
+		if !ok {
+			t.Errorf("pdfsig did not report field %q:\n%s", want, sOut)
+			continue
+		}
+		if !strings.Contains(blk, "Signature is Valid.") {
+			t.Errorf("pdfsig did not validate field %q:\nSignature #%s", want, blk)
+		}
+	}
+	for _, want := range wantPresentFields {
+		if _, ok := fieldBlock[want]; !ok {
+			t.Errorf("pdfsig did not report field %q:\n%s", want, sOut)
+		}
+	}
+	return sOut
 }

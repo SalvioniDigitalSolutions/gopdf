@@ -133,7 +133,11 @@ func Pseudonymize(r *Reader, w io.Writer, subs []Pseudonym) (PseudonymizeResult,
 	// through the first time is never made this way; a copy that does not
 	// go through the second time is refused as before, for what the first
 	// try left.
-	fresh, ferr := NewReader(r.data)
+	raw, merr := r.materialize()
+	if merr != nil {
+		return res, err
+	}
+	fresh, ferr := NewReader(raw)
 	if ferr != nil {
 		return res, err
 	}

@@ -1,5 +1,7 @@
 package gopdf
 
+import "math"
+
 // Mesh shadings.
 //
 // The four kinds a gradient cannot express: triangles with a colour at
@@ -48,25 +50,26 @@ func (rn *renderer) shadeMesh(gs *renderState, d Dict, stm *rawStream,
 	if fn == nil {
 		m.nCompIn = space.components()
 	}
-	if m.coord <= 0 || m.comp <= 0 || len(m.decode) < 4+2*m.nCompIn {
+	if m.coord <= 0 || m.coord > 32 || m.comp <= 0 || m.comp > 32 ||
+		m.nCompIn <= 0 || len(m.decode) < 4+2*m.nCompIn {
 		return false
 	}
 
 	var tris [][3]meshVertex
 	switch kind {
 	case 4:
-		if m.flag <= 0 {
+		if m.flag <= 0 || m.flag > 32 {
 			return false
 		}
 		tris = m.freeTriangles()
 	case 5:
 		perRow := intOr(rn.r, d["VerticesPerRow"], 0)
-		if perRow < 2 {
+		if perRow < 2 || perRow > maxMeshTriangles {
 			return false
 		}
 		tris = m.latticeTriangles(perRow)
 	case 6, 7:
-		if m.flag <= 0 {
+		if m.flag <= 0 || m.flag > 32 {
 			return false
 		}
 		tris = m.patches(kind)
@@ -75,6 +78,9 @@ func (rn *renderer) shadeMesh(gs *renderState, d Dict, stm *rawStream,
 	}
 	if len(tris) == 0 {
 		return false
+	}
+	if !rn.chargePattern(len(tris)) {
+		return true
 	}
 	for _, t := range tris {
 		rn.fillTriangle(gs, t)
@@ -194,9 +200,30 @@ func (m *meshReader) freeTriangles() [][3]meshVertex {
 // latticeTriangles reads a type 5 mesh: rows of vertices of a fixed
 // length, each pair of rows making a strip of triangles.
 func (m *meshReader) latticeTriangles(perRow int) [][3]meshVertex {
+	if perRow < 2 || perRow > maxMeshTriangles {
+		return nil
+	}
+	// A lattice strip requires at least two full rows of vertices; reject any
+	// VerticesPerRow that cannot fit in the decoded bitstream before allocating.
+	bitsPerVertex := uint64(2*m.coord) + uint64(m.nCompIn)*uint64(m.comp)
+	if bitsPerVertex == 0 {
+		return nil
+	}
+	maxVertices := (uint64(len(m.bits.data)) * 8) / bitsPerVertex
+	if uint64(perRow) > maxVertices/2 {
+		return nil
+	}
+	maxRows := maxMeshTriangles / perRow
+	if maxRows < 2 {
+		return nil
+	}
+	initCap := perRow
+	if initCap > 1024 {
+		initCap = 1024
+	}
 	var rows [][]meshVertex
-	for !m.done && len(rows)*perRow < maxMeshTriangles {
-		row := make([]meshVertex, 0, perRow)
+	for !m.done && len(rows) < maxRows {
+		row := make([]meshVertex, 0, initCap)
 		for i := 0; i < perRow; i++ {
 			v := m.vertex()
 			if m.done {
@@ -210,8 +237,8 @@ func (m *meshReader) latticeTriangles(perRow int) [][3]meshVertex {
 		rows = append(rows, row)
 	}
 	var out [][3]meshVertex
-	for r := 1; r < len(rows); r++ {
-		for c := 1; c < perRow; c++ {
+	for r := 1; r < len(rows) && len(out) < maxMeshTriangles; r++ {
+		for c := 1; c < perRow && len(out) < maxMeshTriangles; c++ {
 			a, b := rows[r-1][c-1], rows[r-1][c]
 			d, e := rows[r][c-1], rows[r][c]
 			out = append(out, [3]meshVertex{a, b, d}, [3]meshVertex{b, e, d})
@@ -279,8 +306,66 @@ func (m *meshReader) patches(kind int) [][3]meshVertex {
 			c[0], c[1] = ec[0], ec[1]
 			c[2], c[3] = cols[0], cols[1]
 		}
-		out = append(out, patchTriangles(p, c)...)
+		if kind == 7 {
+			// ISO 32000-1 §8.7.4.5.8: exact bicubic tensor-product Bézier
+			// surface using all 16 control points (12 boundary + 4 interior).
+			var p16 [16]meshVertex
+			copy(p16[:12], p[:])
+			if f == 0 {
+				copy(p16[12:], pts[12:16])
+			} else {
+				copy(p16[12:], pts[8:12])
+			}
+			out = append(out, tensorPatchTriangles(p16, c)...)
+		} else {
+			out = append(out, patchTriangles(p, c)...)
+		}
 		prev, prevCol, first = p, c, false
+	}
+	return out
+}
+
+// tensorPatchTriangles evaluates an exact Type 7 bicubic tensor-product patch
+// (ISO 32000-1 §8.7.4.5.8, Table 84) on a grid and triangulates it.
+func tensorPatchTriangles(p [16]meshVertex, c [4][3]float64) [][3]meshVertex {
+	// Map the 16 PDF control points into the 4x4 grid G[uIdx][vIdx]:
+	// boundary p[0..11] around perimeter, interior p[12..15] = (1,1),(1,2),(2,2),(2,1).
+	g := [4][4]meshVertex{
+		{p[0], p[1], p[2], p[3]},
+		{p[11], p[12], p[13], p[4]},
+		{p[10], p[15], p[14], p[5]},
+		{p[9], p[8], p[7], p[6]},
+	}
+	bernstein := func(t float64) [4]float64 {
+		s := 1 - t
+		return [4]float64{s * s * s, 3 * s * s * t, 3 * s * t * t, t * t * t}
+	}
+	const n = 8
+	var grid [n + 1][n + 1]meshVertex
+	for i := 0; i <= n; i++ {
+		bu := bernstein(float64(i) / n)
+		u := float64(i) / n
+		for j := 0; j <= n; j++ {
+			bv := bernstein(float64(j) / n)
+			v := float64(j) / n
+			var x, y float64
+			for ui := 0; ui < 4; ui++ {
+				for vj := 0; vj < 4; vj++ {
+					w := bu[ui] * bv[vj]
+					x += w * g[ui][vj].x
+					y += w * g[ui][vj].y
+				}
+			}
+			grid[i][j] = meshVertex{x: x, y: y, rgb: bilinear(c, u, v)}
+		}
+	}
+	out := make([][3]meshVertex, 0, n*n*2)
+	for i := 0; i < n; i++ {
+		for j := 0; j < n; j++ {
+			a, b := grid[i][j], grid[i+1][j]
+			d, e := grid[i][j+1], grid[i+1][j+1]
+			out = append(out, [3]meshVertex{a, b, d}, [3]meshVertex{b, e, d})
+		}
 	}
 	return out
 }
@@ -372,19 +457,15 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 		minX, maxX = minF(minX, v.x), maxF(maxX, v.x)
 		minY, maxY = minF(minY, v.y), maxF(maxY, v.y)
 	}
-	x0, y0 := int(minX)-1, int(minY)-1
-	x1, y1 := int(maxX)+2, int(maxY)+2
-	if x0 < 0 {
-		x0 = 0
+	if !isFinite(minX) || !isFinite(minY) || !isFinite(maxX) || !isFinite(maxY) {
+		return
 	}
-	if y0 < 0 {
-		y0 = 0
-	}
-	if x1 > rn.w {
-		x1 = rn.w
-	}
-	if y1 > rn.h {
-		y1 = rn.h
+	x0 := clampFloor(minX-1, 0, rn.w)
+	y0 := clampFloor(minY-1, 0, rn.h)
+	x1 := clampFloor(maxX+2, 0, rn.w)
+	y1 := clampFloor(maxY+2, 0, rn.h)
+	if x0 >= x1 || y0 >= y1 {
+		return
 	}
 
 	// The barycentric coordinates of a pixel say both whether it is
@@ -393,7 +474,7 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 	bx, by := dev[1].x, dev[1].y
 	cx, cy := dev[2].x, dev[2].y
 	den := (by-cy)*(ax-cx) + (cx-bx)*(ay-cy)
-	if den == 0 {
+	if den == 0 || math.IsNaN(den) || math.IsInf(den, 0) {
 		return // a degenerate triangle covers nothing
 	}
 	for y := y0; y < y1; y++ {
@@ -408,8 +489,8 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 			if l0 < eps || l1 < eps || l2 < eps {
 				continue
 			}
-			a := gs.clip.at(x, y) * gs.fillAlpha
-			if a <= 0 {
+			f, q := rn.shapeOpacity(1, gs.fillAlpha, gs.clip, gs.softMask, gs.alphaIsShape, x, y)
+			if f <= 0 || (rn.knockoutBase == nil && q <= 0) {
 				continue
 			}
 			var col [3]float64
@@ -418,7 +499,7 @@ func (rn *renderer) fillTriangle(gs *renderState, t [3]meshVertex) {
 			}
 			rn.blended(x, y, uint8(clamp01(col[0])*255+0.5),
 				uint8(clamp01(col[1])*255+0.5), uint8(clamp01(col[2])*255+0.5),
-				a, gs.mode)
+				f, q, gs.mode)
 		}
 	}
 }

@@ -15,11 +15,14 @@ import (
 // fontRefs holds the object numbers backing one registered font. Standard
 // fonts use a single object; embedded TrueType fonts use five.
 type fontRefs struct {
-	font       int // Type1 dict, or Type0 dict for embedded fonts
+	font       int // Type1 dict, Type3 dict, or Type0 dict for embedded fonts
 	cid        int
 	descriptor int
 	fontFile   int
 	toUnicode  int
+	cmapStream int   // optional embedded /Type /CMap encoding stream
+	notdefProc int   // Type 3 /.notdef glyph stream object number
+	charProcs  []int // Type 3 glyph stream object numbers
 }
 
 // flatOutline is an outline tree node with its object-number wiring.
@@ -34,13 +37,20 @@ type flatOutline struct {
 
 // WriteTo serializes the document as a complete PDF file.
 func (d *Document) WriteTo(w io.Writer) (int64, error) {
+	// WriteTo serializes the document as a complete PDF file.
+	if d.Linearize {
+		return d.writeLinearized(w)
+	}
 	if len(d.pages) == 0 {
 		return 0, errors.New("gopdf: document has no pages")
 	}
-	// A document that asked for the archival profile is checked before
+	// A document that asked for the archival or prepress profile is checked before
 	// anything is written, so it cannot end up claiming a conformance it
 	// does not meet.
 	if err := d.pdfaCheck(); err != nil {
+		return 0, err
+	}
+	if err := d.pdfxCheck(); err != nil {
 		return 0, err
 	}
 	// Materialize pending text edits before anything is serialized.
@@ -64,11 +74,23 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	var crypt *stdCrypt
 	encryptNum := 0
 	if d.encryptSetup != nil {
+		setup := *d.encryptSetup
+		if d.encryptMAC != MACNone {
+			setup.macAlg = d.encryptMAC
+		}
 		var err error
-		if crypt, err = d.encryptSetup.build(docID); err != nil {
+		if crypt, err = setup.build(docID); err != nil {
 			return 0, err
 		}
+		d.lastCrypt = crypt
 		encryptNum = alloc()
+	}
+	// When ISO/TS 32004 MAC protection is enabled, buffer serialization so the
+	// /AuthCode /ByteRange and /MAC token can be patched in place cleanly.
+	var macBuf bytes.Buffer
+	finalOut := w
+	if crypt != nil && crypt.macAlg != MACNone {
+		w = &macBuf
 	}
 
 	rs := d.allocResources(alloc)
@@ -77,10 +99,79 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	// Attachments become objects before the numbers are handed out,
 	// since they go into the same pool as everything else copied in.
 	attachTree := d.buildAttachments()
+	renditionsTree := d.buildRenditionsTree()
+	altPresTree := d.buildAltPresentationsTree()
+	webCaptureRef, webIDSTree, webURLSTree := d.buildWebCapture()
+	catAFRefs := d.buildAFSpecs(d.associatedFiles)
+	// Include catalog Associated Files in /Names /EmbeddedFiles reusing the
+	// exact same indirect Filespec rawRefs shared with catalog /AF, sorted by
+	// encoded PDF key bytes per ISO 32000-1 §7.9.6 & ISO 32000-2 §7.6.7.
+	if len(catAFRefs) > 0 {
+		type efEntry struct {
+			key []byte
+			ref any
+		}
+		var combined []efEntry
+		seenKey := make(map[string]int)
+		addEF := func(k []byte, ref any) {
+			ks := string(k)
+			if idx, dup := seenKey[ks]; dup {
+				combined[idx].ref = ref
+				return
+			}
+			seenKey[ks] = len(combined)
+			combined = append(combined, efEntry{key: k, ref: ref})
+		}
+		if rr, ok := attachTree.(rawRef); ok && int(rr) < len(d.raw) {
+			if td, ok := d.raw[rr].(Dict); ok {
+				if flat, ok := td["Names"].(Array); ok {
+					for i := 0; i+1 < len(flat); i += 2 {
+						if ks, ok := flat[i].(String); ok {
+							addEF([]byte(ks), flat[i+1])
+						}
+					}
+				}
+			}
+		}
+		for i, afRef := range catAFRefs {
+			addEF(textStringBytes(d.associatedFiles[i].name), afRef)
+		}
+		sort.Slice(combined, func(i, j int) bool {
+			return bytes.Compare(combined[i].key, combined[j].key) < 0
+		})
+		mergedFlat := make(Array, 0, len(combined)*2)
+		for _, e := range combined {
+			mergedFlat = append(mergedFlat, String(e.key), e.ref)
+		}
+		if rr, ok := attachTree.(rawRef); ok && int(rr) < len(d.raw) {
+			d.raw[rr] = Dict{"Names": mergedFlat}
+		} else {
+			treeRef := rawRef(len(d.raw))
+			d.raw = append(d.raw, Dict{"Names": mergedFlat})
+			attachTree = treeRef
+		}
+	}
+	d.buildStructAFSpecs()
+	catIntentRefs := d.buildOutputIntentRefs(d.outputIntents)
+	pageAFRefs := make([][]rawRef, len(d.pages))
+	pageMCAFRefs := make([][]rawRef, len(d.pages))
+	pageIntentRefs := make([][]rawRef, len(d.pages))
+	for i, p := range d.pages {
+		pageAFRefs[i] = d.buildAFSpecs(p.associatedFiles)
+		pageMCAFRefs[i] = d.buildMarkedContentAFProps(p.mcAFProps)
+		pageIntentRefs[i] = d.buildOutputIntentRefs(p.outputIntents)
+	}
+	for _, xo := range d.xobjects {
+		xo.mcAFRefs = d.buildMarkedContentAFProps(xo.mcAFProps)
+	}
+	for _, pat := range d.patterns {
+		pat.mcAFRefs = d.buildMarkedContentAFProps(pat.mcAFProps)
+	}
 	labelTree := d.buildPageLabels()
 	layerProps := d.buildLayers()
 	xmpRef := d.buildXMP()
 	intentRef := d.buildPDFAExtras()
+	pdfxIntentRef := d.buildPDFXOutputIntent()
 
 	rawNums := make([]int, len(d.raw))
 	for i := range d.raw {
@@ -97,8 +188,11 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	var flatOutlines []*flatOutline
 	if len(d.outlines) > 0 {
 		outlineRootNum = alloc()
-		var walk func(items []*Outline, parentNum int) (first, last, total int)
+		var walk func(items []*Outline, parentNum int) (first, last, visible int)
 		walk = func(items []*Outline, parentNum int) (int, int, int) {
+			if len(items) == 0 {
+				return 0, 0, 0
+			}
 			nums := make([]int, len(items))
 			entries := make([]*flatOutline, len(items))
 			for i := range items {
@@ -115,20 +209,25 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				entries[i] = e
 				flatOutlines = append(flatOutlines, e)
 			}
-			total := len(items)
+			visible := 0
 			for i, o := range items {
-				f, l, t := walk(o.children, nums[i])
-				entries[i].first, entries[i].last, entries[i].count = f, l, t
-				total += t
+				f, l, openDesc := walk(o.children, nums[i])
+				entries[i].first, entries[i].last = f, l
+				if o.closed && openDesc > 0 {
+					entries[i].count = -openDesc
+				} else {
+					entries[i].count = openDesc
+				}
+				visible++
+				if !o.closed {
+					visible += openDesc
+				}
 			}
-			if len(nums) == 0 {
-				return 0, 0, 0
-			}
-			return nums[0], nums[len(nums)-1], total
+			return nums[0], nums[len(nums)-1], visible
 		}
-		first, last, total := walk(d.outlines, outlineRootNum)
+		first, last, visible := walk(d.outlines, outlineRootNum)
 		// Stash the root's wiring in a sentinel entry written specially.
-		flatOutlines = append([]*flatOutline{{num: outlineRootNum, first: first, last: last, count: total}}, flatOutlines...)
+		flatOutlines = append([]*flatOutline{{num: outlineRootNum, first: first, last: last, count: visible}}, flatOutlines...)
 	}
 
 	// Authored form fields: one object per field, plus a separate object
@@ -149,11 +248,15 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 
 	pageNums := make([]int, len(d.pages))
 	contentNums := make([]int, len(d.pages))
+	thumbNums := make([]int, len(d.pages))
 	annotNums := make([][]int, len(d.pages))
 	pageIndex := make(map[*Page]int, len(d.pages))
 	for i, p := range d.pages {
 		pageNums[i] = alloc()
 		contentNums[i] = alloc()
+		if p.thumb != nil {
+			thumbNums[i] = alloc()
+		}
 		annotNums[i] = make([]int, len(p.links))
 		for j := range p.links {
 			annotNums[i][j] = alloc()
@@ -166,10 +269,49 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		pageIndex[p] = i
 	}
-	// Packing objects requires two extra objects of its own, and is not
-	// combined with encryption: strings inside an object stream are
-	// covered by the stream's encryption, not their own.
-	useObjStm := d.CompressObjects && crypt == nil
+	// Named destinations leaf tree object, when present.
+	destsTreeNum := 0
+	if len(d.namedDests) > 0 {
+		destsTreeNum = alloc()
+	}
+	// Article threads & circularly-linked beads.
+	type articleAlloc struct {
+		threadNum int
+		beadNums  []int
+	}
+	var artAllocs []articleAlloc
+	for _, art := range d.articles {
+		if len(art.Beads) == 0 {
+			continue
+		}
+		aa := articleAlloc{
+			threadNum: alloc(),
+			beadNums:  make([]int, len(art.Beads)),
+		}
+		for j := range art.Beads {
+			aa.beadNums[j] = alloc()
+		}
+		artAllocs = append(artAllocs, aa)
+	}
+	// Tagged PDF structure tree objects, when tagging is enabled.
+	structTree := d.allocStructTree(alloc)
+	// PDF 2.0 Document Parts tree, when present.
+	dpartsTree := d.allocDParts(alloc)
+	// Sub-page presentation navigation node chains (/PresSteps, §12.4.4.2).
+	presStepNums := make([][]int, len(d.pages))
+	for i, p := range d.pages {
+		if len(p.presSteps) > 0 {
+			presStepNums[i] = make([]int, len(p.presSteps))
+			for j := range p.presSteps {
+				presStepNums[i][j] = alloc()
+			}
+		}
+	}
+	// Packing objects requires two extra objects of its own (ObjStm + XRef).
+	// Per ISO 32000-1 §7.5.7 & §7.6.1, /ObjStm works with encryption: strings
+	// inside packed objects are left unencrypted and covered once by encrypting
+	// the /ObjStm stream itself, while /Encrypt and /XRef stay top-level unencrypted.
+	useObjStm := d.CompressObjects
 	objStmNum, xrefStmNum := 0, 0
 	if useObjStm {
 		objStmNum = alloc()
@@ -177,10 +319,13 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	}
 	totalObjs := next - 1
 
-	ow := &offsetWriter{w: w, crypt: crypt}
+	ow := &offsetWriter{w: w, crypt: crypt, utf8Strings: d.UseUTF8Strings}
 	version := "1.4"
 	if useObjStm {
 		version = "1.5" // object and cross-reference streams
+	}
+	if d.pdfVersion != "" {
+		version = d.pdfVersion
 	}
 	if crypt != nil && crypt.r >= 6 {
 		version = "2.0" // AES-256 requires PDF 2.0
@@ -199,6 +344,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.obj = num
 		if useObjStm {
 			capture.Reset()
+			ow.skipStrEncrypt = true
 			ow.beginCapture(&capture)
 			return
 		}
@@ -211,6 +357,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			return
 		}
 		ow.endCapture()
+		ow.skipStrEncrypt = false
 		body := append([]byte(nil), capture.Bytes()...)
 		if ow.wroteStream {
 			// Streams stay in the file body; only their offset is recorded.
@@ -239,31 +386,110 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	}
 	if crypt != nil {
 		ctx.encrypt = func(b []byte) []byte {
+			if ow.skipStrEncrypt {
+				return b
+			}
 			return ow.encryptBytes(b, ow.strMethod())
 		}
 
-		// The /Encrypt dictionary is never itself encrypted.
-		beginObj(encryptNum)
+		// The /Encrypt dictionary is never encrypted and never placed in an /ObjStm.
+		offsets[encryptNum] = ow.n
+		ow.obj = encryptNum
+		ow.printf("%d 0 obj\n", encryptNum)
 		saved := ow.crypt
 		ow.crypt = nil
 		writeValue(ow, crypt.encDict, &writeCtx{})
 		ow.crypt = saved
-		ow.str("\n")
-		endObj()
+		ow.str("\nendobj\n")
+	}
+
+	pageRefFn := func(idx int) any {
+		if idx >= 0 && idx < len(pageNums) {
+			return Ref{Num: pageNums[idx]}
+		}
+		return nil
+	}
+	pageNumFn := func(idx int) int {
+		if idx >= 0 && idx < len(pageNums) {
+			return pageNums[idx]
+		}
+		return 0
 	}
 
 	beginObj(catalogNum)
 	ow.printf("<< /Type /Catalog /Pages %d 0 R", pagesNum)
 	if outlineRootNum != 0 {
-		ow.printf(" /Outlines %d 0 R /PageMode /UseOutlines", outlineRootNum)
+		ow.printf(" /Outlines %d 0 R", outlineRootNum)
+		if d.pageMode == "" {
+			ow.str(" /PageMode /UseOutlines")
+		}
+	}
+	if d.pageMode != "" {
+		ow.str(" /PageMode ")
+		writeName(ow, Name(d.pageMode))
+	}
+	if d.pageLayout != "" {
+		ow.str(" /PageLayout ")
+		writeName(ow, Name(d.pageLayout))
+	}
+	if d.viewerPrefs != nil && !d.viewerPrefs.isEmpty() {
+		ow.str(" /ViewerPreferences ")
+		writeValue(ow, d.viewerPrefs.toDict(), ctx)
+	}
+	litCtx := *ctx
+	litCtx.refsAreLiteral = true
+
+	if d.openAction != nil {
+		ow.str(" /OpenAction ")
+		writeValue(ow, d.openAction.toDict(pageRefFn), &litCtx)
+	}
+	if !d.catalogActions.isEmpty() {
+		ow.str(" /AA ")
+		writeValue(ow, d.catalogActions.toDict(pageRefFn), &litCtx)
+	}
+	if d.collection != nil {
+		ow.str(" /Collection ")
+		writeValue(ow, d.collection.toDict(), ctx)
+	}
+	if len(artAllocs) > 0 {
+		ow.str(" /Threads [")
+		for i, aa := range artAllocs {
+			if i > 0 {
+				ow.str(" ")
+			}
+			ow.printf("%d 0 R", aa.threadNum)
+		}
+		ow.str("]")
 	}
 	if d.acroForm != nil || len(d.acroFields) > 0 {
 		ow.str(" /AcroForm ")
 		d.writeAcroForm(ow, ctx, fontNums)
 	}
-	if attachTree != nil {
-		ow.str(" /Names << /EmbeddedFiles ")
-		writeValue(ow, attachTree, ctx)
+	if attachTree != nil || destsTreeNum != 0 || renditionsTree != nil || altPresTree != nil || webIDSTree != nil || webURLSTree != nil {
+		ow.str(" /Names <<")
+		if attachTree != nil {
+			ow.str(" /EmbeddedFiles ")
+			writeValue(ow, attachTree, ctx)
+		}
+		if destsTreeNum != 0 {
+			ow.printf(" /Dests %d 0 R", destsTreeNum)
+		}
+		if renditionsTree != nil {
+			ow.str(" /Renditions ")
+			writeValue(ow, renditionsTree, ctx)
+		}
+		if altPresTree != nil {
+			ow.str(" /AlternatePresentations ")
+			writeValue(ow, altPresTree, ctx)
+		}
+		if webIDSTree != nil {
+			ow.str(" /IDS ")
+			writeValue(ow, webIDSTree, ctx)
+		}
+		if webURLSTree != nil {
+			ow.str(" /URLS ")
+			writeValue(ow, webURLSTree, ctx)
+		}
 		ow.str(" >>")
 	}
 	if labelTree != nil {
@@ -274,13 +500,90 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		ow.str(" /OCProperties ")
 		writeValue(ow, layerProps, ctx)
 	}
+	if structTree != nil {
+		if structTree.hasUserProps {
+			ow.printf(" /StructTreeRoot %d 0 R /MarkInfo << /Marked true /UserProperties true >>", structTree.rootNum)
+		} else {
+			ow.printf(" /StructTreeRoot %d 0 R /MarkInfo << /Marked true >>", structTree.rootNum)
+		}
+	}
+	if dpartsTree != nil {
+		ow.printf(" /DPartRoot %d 0 R", dpartsTree.rootNum)
+	}
+	if len(catAFRefs) > 0 {
+		ow.str(" /AF [")
+		for i, ref := range catAFRefs {
+			if i > 0 {
+				ow.str(" ")
+			}
+			writeValue(ow, ref, ctx)
+		}
+		ow.str("]")
+	}
+	extDict := d.buildExtensionsDict()
+	if crypt != nil && (crypt.stmF == cryptAESGCM || crypt.strF == cryptAESGCM || crypt.eff == cryptAESGCM) {
+		catTmp := Dict{}
+		if len(extDict) > 0 {
+			catTmp["Extensions"] = extDict
+		}
+		addISOExtension(nil, catTmp, 32003)
+		extDict, _ = catTmp["Extensions"].(Dict)
+	}
+	if crypt != nil && crypt.macAlg != MACNone {
+		catTmp := Dict{}
+		if len(extDict) > 0 {
+			catTmp["Extensions"] = extDict
+		}
+		addISOExtension(nil, catTmp, 32004)
+		extDict, _ = catTmp["Extensions"].(Dict)
+	}
+	if len(extDict) > 0 {
+		ow.str(" /Extensions ")
+		writeValue(ow, extDict, ctx)
+	}
+	if reqArr := d.buildRequirementsArray(); len(reqArr) > 0 {
+		ow.str(" /Requirements ")
+		writeValue(ow, reqArr, ctx)
+	}
+	if piDict := buildPieceInfoDict(d.pieceInfo); len(piDict) > 0 {
+		ow.str(" /PieceInfo ")
+		writeValue(ow, piDict, ctx)
+	}
+	if webCaptureRef != nil {
+		ow.str(" /SpiderInfo ")
+		writeValue(ow, webCaptureRef, ctx)
+	}
+	if d.legal != nil {
+		if ld := d.legal.toDict(); len(ld) > 0 {
+			ow.str(" /Legal ")
+			writeValue(ow, ld, ctx)
+		}
+	}
+	if d.lang != "" {
+		ow.str(" /Lang ")
+		ow.pdfString(d.lang)
+	}
 	if xmpRef != nil {
 		ow.str(" /Metadata ")
 		writeValue(ow, xmpRef, ctx)
 	}
-	if intentRef != nil {
+	if intentRef != nil || pdfxIntentRef != nil || len(catIntentRefs) > 0 {
 		ow.str(" /OutputIntents [")
-		writeValue(ow, intentRef, ctx)
+		sep := ""
+		if intentRef != nil {
+			writeValue(ow, intentRef, ctx)
+			sep = " "
+		}
+		if pdfxIntentRef != nil {
+			ow.str(sep)
+			writeValue(ow, pdfxIntentRef, ctx)
+			sep = " "
+		}
+		for _, ref := range catIntentRefs {
+			ow.str(sep)
+			writeValue(ow, ref, ctx)
+			sep = " "
+		}
 		ow.str("]")
 	}
 	ow.str(" >>\n")
@@ -306,7 +609,32 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	writeInfoEntry(ow, "Creator", d.info.Creator)
 	writeInfoEntry(ow, "Producer", d.info.Producer)
 	if !d.CreationDate.IsZero() {
-		ow.printf(" /CreationDate %s", pdfDate(d.CreationDate))
+		dateStr := strings.Trim(pdfDate(d.CreationDate), "()")
+		ow.str(" /CreationDate ")
+		ow.pdfString(dateStr)
+		if d.pdfx != "" {
+			ow.str(" /ModDate ")
+			ow.pdfString(dateStr)
+		}
+	}
+	if d.pdfx != "" {
+		ow.str(" /GTS_PDFXVersion ")
+		ow.pdfString(string(d.pdfx))
+		if d.pdfx == PDFX1a {
+			ow.str(" /GTS_PDFXConformance ")
+			ow.pdfString("PDF/X-1a:2001")
+		}
+		if d.info.Trapped == "" {
+			ow.str(" /Trapped /False")
+		}
+	}
+	if d.pdfvt != "" {
+		ow.str(" /GTS_PDFVTVersion ")
+		ow.pdfString(string(d.pdfvt))
+	}
+	if d.info.Trapped != "" {
+		ow.str(" /Trapped ")
+		writeName(ow, Name(d.info.Trapped))
 	}
 	ow.str(" >>\n")
 	endObj()
@@ -318,6 +646,10 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	for i, v := range d.raw {
 		beginObj(rawNums[i])
 		if rs, ok := v.(*rawStream); ok {
+			// Streams stay top-level (never packed into /ObjStm), so their
+			// dictionary strings use normal per-object encryption.
+			ow.skipStrEncrypt = false
+			ow.wroteStream = true
 			// Copied streams keep their original encoding; only the
 			// length is recomputed.
 			ow.str("<<")
@@ -327,9 +659,20 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.str(" ")
 				writeValue(ow, rs.dict[k], ctx)
 			}
-			// Imported streams keep their original encoding; only the
-			// length is recomputed (and encryption re-applied).
-			data := ow.encryptBytes(rs.data, ow.stmMethod())
+			// Imported/embedded streams keep their original encoding; only the
+			// length is recomputed (and encryption re-applied per /EFF / /EncryptMetadata).
+			method := ow.stmMethod()
+			if ow.crypt != nil {
+				switch rs.dict["Type"] {
+				case Name("EmbeddedFile"):
+					method = ow.crypt.eff
+				case Name("Metadata"):
+					if !ow.crypt.encryptMetadata {
+						method = cryptNone
+					}
+				}
+			}
+			data := ow.encryptBytes(rs.data, method)
 			ow.printf(" /Length %d >>\nstream\n", len(data))
 			ow.Write(data)
 			ow.str("\nendstream\n")
@@ -359,7 +702,23 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if e.first != 0 {
 			ow.printf(" /First %d 0 R /Last %d 0 R /Count %d", e.first, e.last, e.count)
 		}
-		if idx, ok := pageIndex[e.o.page]; ok {
+		if e.o.color != nil {
+			ow.printf(" /C [%s]", e.o.color.components())
+		}
+		flags := 0
+		if e.o.italic {
+			flags |= 1
+		}
+		if e.o.bold {
+			flags |= 2
+		}
+		if flags != 0 {
+			ow.printf(" /F %d", flags)
+		}
+		if e.o.action != nil {
+			ow.str(" /A ")
+			writeValue(ow, e.o.action.toDict(pageRefFn), &litCtx)
+		} else if idx, ok := pageIndex[e.o.page]; ok {
 			ow.printf(" /Dest [%d 0 R /XYZ null %s null]", pageNums[idx], fl(e.o.page.h-e.o.y))
 		}
 		ow.str(" >>\n")
@@ -386,30 +745,98 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	if len(d.shadings) > 0 {
 		res.WriteString(" /Shading <<" + ownEntries("", "Shading") + " >>")
 	}
+	if len(d.patterns)+len(d.shadingPatterns) > 0 {
+		res.WriteString(" /Pattern <<" + ownEntries("", "Pattern") + " >>")
+	}
+	if len(d.spotColors)+len(d.iccSpaces)+len(d.customCS) > 0 {
+		res.WriteString(" /ColorSpace <<" + ownEntries("", "ColorSpace") + " >>")
+	}
 	// A layer is named in the content stream and resolved through
 	// /Properties, so a page that draws on one has to carry the entry.
+	layerPropMap := d.layerProperties()
 	layerEntries := ""
-	if props := d.layerProperties(); len(props) > 0 {
+	if len(layerPropMap) > 0 {
 		var b strings.Builder
-		for _, k := range sortedKeys(props) {
-			fmt.Fprintf(&b, " /%s %d 0 R", k, ctx.ref(props[k].(rawRef)))
+		for _, k := range sortedKeys(layerPropMap) {
+			b.WriteByte(' ')
+			writeName(&b, k)
+			fmt.Fprintf(&b, " %d 0 R", ctx.ref(layerPropMap[k].(rawRef)))
 		}
 		layerEntries = b.String()
 		res.WriteString(" /Properties <<" + layerEntries + " >>")
 	}
 
+	resolveOwnDict := func(v any) (Dict, bool) {
+		for step := 0; step < 16; step++ {
+			switch t := v.(type) {
+			case Dict:
+				return t, true
+			case rawRef:
+				if int(t) >= 0 && int(t) < len(d.raw) {
+					v = d.raw[t]
+					continue
+				}
+				return nil, false
+			default:
+				return nil, false
+			}
+		}
+		return nil, false
+	}
+
 	// writePageResources emits the resource dictionary for one page. An
 	// imported page keeps its own dictionary, with this library's entries
 	// merged in under prefixed names.
-	writePageResources := func(p *Page) {
+	writePageResources := func(p *Page, pIdx int) {
+		var mcAFEntries strings.Builder
+		for idx, pObj := range pageMCAFRefs[pIdx] {
+			mcAFEntries.WriteByte(' ')
+			writeName(&mcAFEntries, Name(p.mcAFProps[idx].resName))
+			fmt.Fprintf(&mcAFEntries, " %d 0 R", rawNum(pObj))
+		}
 		if p.ownResources == nil {
-			ow.printf("<< %s >>", res.String())
+			if mcAFEntries.Len() == 0 {
+				ow.printf("<< %s >>", res.String())
+			} else if layerEntries != "" {
+				// Inject marked-content /AF property dicts alongside existing layer /Properties.
+				s := strings.Replace(res.String(), "/Properties <<"+layerEntries+" >>",
+					"/Properties <<"+layerEntries+mcAFEntries.String()+" >>", 1)
+				ow.printf("<< %s >>", s)
+			} else {
+				ow.printf("<< %s /Properties <<%s >> >>", res.String(), mcAFEntries.String())
+			}
 			return
 		}
 		ow.str("<<")
+		var prefixedLayerEntries strings.Builder
+		if len(layerPropMap) > 0 {
+			for _, lk := range sortedKeys(layerPropMap) {
+				prefixedLayerEntries.WriteByte(' ')
+				writeName(&prefixedLayerEntries, Name(p.resPrefix)+lk)
+				fmt.Fprintf(&prefixedLayerEntries, " %d 0 R", ctx.ref(layerPropMap[lk].(rawRef)))
+			}
+		}
+		propEntries := prefixedLayerEntries.String() + mcAFEntries.String()
 		for _, k := range sortedKeys(p.ownResources) {
+			if k == "Properties" && (len(layerPropMap) > 0 || len(pageMCAFRefs[pIdx]) > 0) {
+				merged := Dict{}
+				if sub, isDict := resolveOwnDict(p.ownResources[k]); isDict {
+					for sk, sv := range sub {
+						merged[sk] = sv
+					}
+				}
+				for lk, lv := range layerPropMap {
+					merged[Name(p.resPrefix)+lk] = lv
+				}
+				for idx, pObj := range pageMCAFRefs[pIdx] {
+					merged[Name(p.mcAFProps[idx].resName)] = pObj
+				}
+				ow.str(" /Properties ")
+				writeValue(ow, merged, ctx)
+				continue
+			}
 			own := ownEntries(p.resPrefix, string(k))
-			sub, isDict := p.ownResources[k].(Dict)
+			sub, isDict := resolveOwnDict(p.ownResources[k])
 			if own == "" || !isDict {
 				ow.str(" ")
 				writeName(ow, k)
@@ -429,7 +856,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			}
 			ow.printf("%s >>", own)
 		}
-		for _, cat := range []string{"Font", "XObject", "ExtGState", "Shading"} {
+		for _, cat := range []string{"Font", "XObject", "ExtGState", "Shading", "Pattern", "ColorSpace"} {
 			if _, exists := p.ownResources[Name(cat)]; exists {
 				continue
 			}
@@ -437,8 +864,8 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 				ow.printf(" /%s <<%s >>", cat, own)
 			}
 		}
-		if _, exists := p.ownResources["Properties"]; !exists && layerEntries != "" {
-			ow.printf(" /Properties <<%s >>", layerEntries)
+		if _, exists := p.ownResources["Properties"]; !exists && propEntries != "" {
+			ow.printf(" /Properties <<%s >>", propEntries)
 		}
 		if _, exists := p.ownResources["ProcSet"]; !exists {
 			ow.str(" /ProcSet [/PDF /Text /ImageB /ImageC]")
@@ -452,12 +879,108 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		if p.mediaBox != nil {
 			box = *p.mediaBox
 		}
-		ow.printf("<< /Type /Page /Parent %d 0 R /MediaBox [%s %s %s %s] /Resources ",
+		ow.printf("<< /Type /Page /Parent %d 0 R /MediaBox [%s %s %s %s]",
 			pagesNum, fl(box[0]), fl(box[1]), fl(box[2]), fl(box[3]))
-		writePageResources(p)
+		writeOptBox := func(key string, b *Box) {
+			if b != nil {
+				n := b.Normalized()
+				ow.printf(" /%s [%s %s %s %s]", key, fl(n.LLX), fl(n.LLY), fl(n.URX), fl(n.URY))
+			}
+		}
+		writeOptBox("CropBox", p.cropBox)
+		writeOptBox("BleedBox", p.bleedBox)
+		writeOptBox("TrimBox", p.trimBox)
+		writeOptBox("ArtBox", p.artBox)
+		if p.userUnit > 0 && p.userUnit != 1 {
+			ow.printf(" /UserUnit %s", fl(p.userUnit))
+		}
+		ow.str(" /Resources ")
+		writePageResources(p, i)
 		ow.printf(" /Contents %d 0 R", contentNums[i])
 		if p.rotate != 0 {
 			ow.printf(" /Rotate %d", p.rotate)
+		}
+		if thumbNums[i] != 0 {
+			ow.printf(" /Thumb %d 0 R", thumbNums[i])
+		}
+		if p.transition != nil {
+			ow.str(" /Trans ")
+			writeValue(ow, p.transition.toDict(), ctx)
+			if p.transition.PageDuration > 0 {
+				ow.printf(" /Dur %s", fl(p.transition.PageDuration))
+			}
+		}
+		if !p.pageActions.isEmpty() {
+			ow.str(" /AA ")
+			writeValue(ow, p.pageActions.toDict(pageRefFn), &litCtx)
+		}
+		if vpArr := p.buildViewportsArray(); len(vpArr) > 0 {
+			vpCtx := *ctx
+			vpCtx.exactReals = true
+			ow.str(" /VP ")
+			writeValue(ow, vpArr, &vpCtx)
+		}
+		if piDict := buildPieceInfoDict(p.pieceInfo); len(piDict) > 0 {
+			ow.str(" /PieceInfo ")
+			writeValue(ow, piDict, ctx)
+		}
+		if p.boxColorInfo != nil {
+			if bci := p.boxColorInfo.toDict(); len(bci) > 0 {
+				ow.str(" /BoxColorInfo ")
+				writeValue(ow, bci, &litCtx)
+			}
+		}
+		if len(presStepNums[i]) > 0 {
+			ow.printf(" /PresSteps %d 0 R", presStepNums[i][0])
+		}
+		if p.separationInfo != nil {
+			si := p.separationInfo
+			siDict := Dict{
+				"DeviceColorant": Name(si.DeviceColorant),
+			}
+			if si.ColorSpace != "" {
+				siDict["ColorSpace"] = d.separationColorSpaceArray(si)
+			}
+			var pgRefs Array
+			for _, idx := range si.Pages {
+				if idx >= 0 && idx < len(pageNums) {
+					pgRefs = append(pgRefs, Ref{Num: pageNums[idx]})
+				}
+			}
+			if len(pgRefs) == 0 {
+				pgRefs = Array{Ref{Num: pageNums[i]}}
+			}
+			siDict["Pages"] = pgRefs
+			ow.str(" /SeparationInfo ")
+			writeValue(ow, siDict, &litCtx)
+		}
+		if structTree != nil {
+			ow.printf(" /StructParents %d /Tabs /S", i)
+		}
+		if dpartsTree != nil {
+			if dpNum, ok := dpartsTree.leafPagePart[i]; ok {
+				ow.printf(" /DPart %d 0 R", dpNum)
+			}
+		}
+		if len(pageAFRefs[i]) > 0 {
+			ow.str(" /AF [")
+			for j, ref := range pageAFRefs[i] {
+				if j > 0 {
+					ow.str(" ")
+				}
+				writeValue(ow, ref, ctx)
+			}
+			ow.str("]")
+		}
+		if len(pageIntentRefs[i]) > 0 {
+			ow.str(" /OutputIntents [")
+			for j, ref := range pageIntentRefs[i] {
+				if j > 0 {
+					ow.str(" ")
+				}
+				writeValue(ow, ref, ctx)
+			}
+			ow.str("]")
 		}
 		// Widgets of authored form fields belong to this page's /Annots.
 		var fieldWidgets []int
@@ -498,8 +1021,53 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 		endObj()
 
+		if thumbNums[i] != 0 && p.thumb != nil {
+			beginObj(thumbNums[i])
+			var hdr strings.Builder
+			for _, k := range sortedKeys(p.thumb.dict) {
+				writeName(&hdr, k)
+				hdr.WriteByte(' ')
+				writeValue(&hdr, p.thumb.dict[k], ctx)
+				hdr.WriteByte(' ')
+			}
+			if err := ow.writeStream(hdr.String(), p.thumb.data, d.Compress); err != nil {
+				return ow.n, err
+			}
+			endObj()
+		}
+
 		for _, a := range p.annots {
-			if err := writeAnnotation(ow, ctx, a, beginObj, endObj, d.Compress); err != nil {
+			if a.ap != nil && a.apResources == nil {
+				ac := *a
+				props := rs.subProps(ctx, p.mcAFProps, pageMCAFRefs[i])
+				apRes := rs.subResourceDictObj(p.resPrefix, -1, -1, props)
+				if p.resPrefix != "" {
+					// Also expose unprefixed resource names for appearance callbacks
+					// drawn on an isolated scratch Page (e.g. PrinterMark, TrapNet).
+					unpref := rs.subResourceDictObj("", -1, -1, nil)
+					for _, cat := range resourceCategories {
+						uSub, ok := unpref[Name(cat)].(Dict)
+						if !ok {
+							continue
+						}
+						if existing, ok := apRes[Name(cat)].(Dict); ok {
+							for uk, uv := range uSub {
+								if _, dup := existing[uk]; !dup {
+									existing[uk] = uv
+								}
+							}
+						} else {
+							apRes[Name(cat)] = uSub
+						}
+					}
+				}
+				ac.apResources = apRes
+				if err := writeAnnotationWithPageRef(ow, &litCtx, &ac, beginObj, endObj, d.Compress, pageNumFn); err != nil {
+					return ow.n, err
+				}
+				continue
+			}
+			if err := writeAnnotationWithPageRef(ow, ctx, a, beginObj, endObj, d.Compress, pageNumFn); err != nil {
 				return ow.n, err
 			}
 		}
@@ -508,7 +1076,15 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 			beginObj(annotNums[i][j])
 			ow.printf("<< /Type /Annot /Subtype /Link /Rect [%s %s %s %s] /Border [0 0 0]",
 				fl(l.x), fl(p.h-l.y-l.h), fl(l.x+l.w), fl(p.h-l.y))
-			if l.url != "" {
+			if structTree != nil {
+				if spKey, ok := structTree.linkParents[p][j]; ok {
+					ow.printf(" /StructParent %d", spKey)
+				}
+			}
+			if l.action != nil {
+				ow.str(" /A ")
+				writeValue(ow, l.action.toDict(pageRefFn), &litCtx)
+			} else if l.url != "" {
 				ow.str(" /A << /S /URI /URI ")
 				ow.pdfString(l.url)
 				ow.str(" >>")
@@ -520,16 +1096,142 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
+	if destsTreeNum != 0 {
+		type destEntry struct {
+			key []byte
+			val Array
+		}
+		byKey := make(map[string]destEntry, len(d.namedDests))
+		for _, nd := range d.namedDests {
+			idx, ok := pageIndex[nd.page]
+			if !ok {
+				continue
+			}
+			kb := textStringBytes(nd.name)
+			byKey[string(kb)] = destEntry{
+				key: kb,
+				val: Array{Ref{Num: pageNums[idx]}, Name("XYZ"), nil, nd.page.h - nd.y, nil},
+			}
+		}
+		entries := make([]destEntry, 0, len(byKey))
+		for _, e := range byKey {
+			entries = append(entries, e)
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].key, entries[j].key) < 0
+		})
+		arr := make(Array, 0, len(entries)*2)
+		for _, e := range entries {
+			arr = append(arr, String(e.key), e.val)
+		}
+		beginObj(destsTreeNum)
+		writeValue(ow, Dict{"Names": arr}, &litCtx)
+		ow.str("\n")
+		endObj()
+	}
+
+	for ai, art := range d.articles {
+		if ai >= len(artAllocs) {
+			break
+		}
+		aa := artAllocs[ai]
+		beginObj(aa.threadNum)
+		td := Dict{"Type": Name("Thread"), "F": Ref{Num: aa.beadNums[0]}}
+		info := Dict{}
+		if art.Title != "" {
+			info["Title"] = String(textStringBytes(art.Title))
+		}
+		if art.Author != "" {
+			info["Author"] = String(textStringBytes(art.Author))
+		}
+		if art.Subject != "" {
+			info["Subject"] = String(textStringBytes(art.Subject))
+		}
+		if art.Keywords != "" {
+			info["Keywords"] = String(textStringBytes(art.Keywords))
+		}
+		if len(info) > 0 {
+			td["I"] = info
+		}
+		writeValue(ow, td, &litCtx)
+		ow.str("\n")
+		endObj()
+
+		nb := len(art.Beads)
+		for bi, bead := range art.Beads {
+			beginObj(aa.beadNums[bi])
+			pIdx := bead.Page
+			if pIdx < 0 || pIdx >= len(d.pages) {
+				pIdx = 0
+			}
+			pg := d.pages[pIdx]
+			r := pg.pdfRect(bead.Rect[0], bead.Rect[1], bead.Rect[2], bead.Rect[3])
+			bd := Dict{
+				"Type": Name("Bead"),
+				"T":    Ref{Num: aa.threadNum},
+				"N":    Ref{Num: aa.beadNums[(bi+1)%nb]},
+				"V":    Ref{Num: aa.beadNums[(bi-1+nb)%nb]},
+				"P":    Ref{Num: pageNums[pIdx]},
+				"R":    Array{r[0], r[1], r[2], r[3]},
+			}
+			writeValue(ow, bd, &litCtx)
+			ow.str("\n")
+			endObj()
+		}
+	}
+
 	for _, f := range d.acroFields {
-		if err := d.writeAcroField(ow, ctx, f, beginObj, endObj); err != nil {
+		if err := d.writeAcroFieldWithPageRef(ow, ctx, f, beginObj, endObj, pageNumFn); err != nil {
 			return ow.n, err
+		}
+	}
+
+	if structTree != nil {
+		d.writeStructTree(ow, ctx, structTree, pageNums, annotNums, pageIndex, beginObj, endObj)
+	}
+	if dpartsTree != nil {
+		d.writeDParts(ow, ctx, dpartsTree, pageNums, beginObj, endObj)
+	}
+	for i, p := range d.pages {
+		for j, step := range p.presSteps {
+			beginObj(presStepNums[i][j])
+			nd := Dict{"Type": Name("NavNode")}
+			if j+1 < len(p.presSteps) {
+				nd["Next"] = Ref{Num: presStepNums[i][j+1]}
+			}
+			if j > 0 {
+				nd["Prev"] = Ref{Num: presStepNums[i][j-1]}
+			}
+			if step.NextAction != nil {
+				nd["NA"] = step.NextAction.toDict(pageRefFn)
+			}
+			if step.PrevAction != nil {
+				nd["PA"] = step.PrevAction.toDict(pageRefFn)
+			}
+			if step.Duration > 0 {
+				nd["Dur"] = step.Duration
+			}
+			writeValue(ow, nd, &litCtx)
+			ow.str("\n")
+			endObj()
 		}
 	}
 
 	if useObjStm {
 		if err := d.writePackedTail(ow, offsets, packed, packedNums, packedBodies,
-			objStmNum, xrefStmNum, totalObjs, catalogNum, infoNum, docID); err != nil {
+			objStmNum, xrefStmNum, totalObjs, catalogNum, infoNum, encryptNum, docID, crypt != nil && crypt.macAlg != MACNone); err != nil {
 			return ow.n, err
+		}
+		if ow.err != nil {
+			return ow.n, ow.err
+		}
+		if crypt != nil && crypt.macAlg != MACNone {
+			patched, err := patchPDFMAC(macBuf.Bytes(), crypt.key, crypt.kdfSalt, crypt.macAlg)
+			if err != nil {
+				return 0, err
+			}
+			n, err := finalOut.Write(patched)
+			return int64(n), err
 		}
 		return ow.n, ow.err
 	}
@@ -546,10 +1248,83 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	ow.printf(" /ID [<%X> <%X>]", docID, docID)
 	if crypt != nil {
 		ow.printf(" /Encrypt %d 0 R", encryptNum)
+		if crypt.macAlg != MACNone {
+			ow.str(formatAuthCodePlaceholder())
+		}
 	}
 	ow.printf(" >>\nstartxref\n%d\n%%%%EOF\n", xrefOffset)
-
+	if ow.err != nil {
+		return ow.n, ow.err
+	}
+	if crypt != nil && crypt.macAlg != MACNone {
+		patched, err := patchPDFMAC(macBuf.Bytes(), crypt.key, crypt.kdfSalt, crypt.macAlg)
+		if err != nil {
+			return 0, err
+		}
+		n, err := finalOut.Write(patched)
+		return int64(n), err
+	}
 	return ow.n, ow.err
+}
+
+// separationColorSpaceArray builds a valid ISO 32000-1 §8.6.6.4 / Table 364
+// (ISO 32000-2 Table 366) /Separation colour space array for /SeparationInfo.
+func (d *Document) separationColorSpaceArray(si *SeparationInfo) Array {
+	colorant := si.DeviceColorant
+	if colorant == "" {
+		colorant = "All"
+	}
+	alt := si.ColorSpace
+	var c0, c1 Array
+	switch alt {
+	case "DeviceGray", "CalGray":
+		c0 = Array{float64(1)}
+		c1 = Array{float64(0)}
+	case "DeviceRGB", "CalRGB":
+		c0 = Array{float64(1), float64(1), float64(1)}
+		switch colorant {
+		case "Cyan":
+			c1 = Array{float64(0), float64(1), float64(1)}
+		case "Magenta":
+			c1 = Array{float64(1), float64(0), float64(1)}
+		case "Yellow":
+			c1 = Array{float64(1), float64(1), float64(0)}
+		default:
+			c1 = Array{float64(0), float64(0), float64(0)}
+		}
+	default:
+		c0 = Array{float64(0), float64(0), float64(0), float64(0)}
+		switch colorant {
+		case "Cyan":
+			c1 = Array{float64(1), float64(0), float64(0), float64(0)}
+		case "Magenta":
+			c1 = Array{float64(0), float64(1), float64(0), float64(0)}
+		case "Yellow":
+			c1 = Array{float64(0), float64(0), float64(1), float64(0)}
+		case "Black":
+			c1 = Array{float64(0), float64(0), float64(0), float64(1)}
+		default:
+			c1 = Array{float64(0), float64(0), float64(0), float64(1)}
+			for _, sc := range d.spotColors {
+				if sc.name == colorant {
+					c1 = Array{sc.fallback[0], sc.fallback[1], sc.fallback[2], sc.fallback[3]}
+					break
+				}
+			}
+		}
+	}
+	return Array{
+		Name("Separation"),
+		Name(colorant),
+		Name(alt),
+		Dict{
+			"FunctionType": int64(2),
+			"Domain":       Array{int64(0), int64(1)},
+			"C0":           c0,
+			"C1":           c1,
+			"N":            int64(1),
+		},
+	}
 }
 
 // documentID derives the file identifier from the document's content, so
@@ -594,10 +1369,30 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	}
 	base := subsetTag(f.name, gids) + "+" + f.name
 
+	encodingName := "Identity-H"
+	if f.vertical {
+		encodingName = "Identity-V"
+	}
+	if f.predefCMap != "" {
+		clean := sanitizeName(f.predefCMap)
+		if clean == "Identity-H" || clean == "Identity-V" {
+			encodingName = clean
+		}
+	}
 	beginObj(refs.font)
-	ow.printf("<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /Identity-H /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>\n",
-		base, refs.cid, refs.toUnicode)
+	if refs.cmapStream != 0 {
+		ow.printf("<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding %d 0 R /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>\n",
+			base, refs.cmapStream, refs.cid, refs.toUnicode)
+	} else {
+		ow.printf("<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding /%s /DescendantFonts [%d 0 R] /ToUnicode %d 0 R >>\n",
+			base, encodingName, refs.cid, refs.toUnicode)
+	}
 	endObj()
+
+	registry, ordering, supplement := "Adobe", "Identity", 0
+	if refs.cmapStream == 0 {
+		registry, ordering, supplement = predefinedCMapROS(encodingName)
+	}
 
 	// CFF outlines are described as CIDFontType0; TrueType as type 2.
 	cidSubtype := "CIDFontType2"
@@ -606,10 +1401,13 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	}
 	beginObj(refs.cid)
 	ow.printf("<< /Type /Font /Subtype /%s /BaseFont /%s /CIDSystemInfo << /Registry ", cidSubtype, base)
-	ow.pdfString("Adobe")
+	ow.pdfString(registry)
 	ow.str(" /Ordering ")
-	ow.pdfString("Identity")
-	ow.printf(" /Supplement 0 >> /FontDescriptor %d 0 R /DW 1000", refs.descriptor)
+	ow.pdfString(ordering)
+	ow.printf(" /Supplement %d >> /FontDescriptor %d 0 R /DW 1000", supplement, refs.descriptor)
+	if f.vertical {
+		ow.str(" /DW2 [880 -1000]")
+	}
 	if !t.cff {
 		// CIDToGIDMap applies only to TrueType-outlined CID fonts.
 		ow.str(" /CIDToGIDMap /Identity")
@@ -627,7 +1425,11 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 				if k > i {
 					ow.str(" ")
 				}
-				ow.printf("%d", t.toEm(int(t.advances[gids[k]])))
+				adv := 0
+				if int(gids[k]) < len(t.advances) {
+					adv = t.toEm(int(t.advances[gids[k]]))
+				}
+				ow.printf("%d", adv)
 			}
 			ow.str("] ")
 			i = j + 1
@@ -665,12 +1467,173 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 	}
 	endObj()
 
+	var runeToGID map[rune]uint16
+	if refs.cmapStream != 0 {
+		runeToGID = d.collectFontRunes(f, usage)
+	}
+
 	beginObj(refs.toUnicode)
-	if err := ow.writeStream("", buildToUnicode(usage, gids), d.Compress); err != nil {
-		return err
+	if refs.cmapStream != 0 {
+		if err := ow.writeStream("", buildUTF16ToUnicode(runeToGID), d.Compress); err != nil {
+			return err
+		}
+	} else {
+		if err := ow.writeStream("", buildToUnicode(usage, gids), d.Compress); err != nil {
+			return err
+		}
 	}
 	endObj()
+	if refs.cmapStream != 0 {
+		beginObj(refs.cmapStream)
+		// Streams stay top-level (never packed into /ObjStm), so dictionary
+		// strings (/Registry, /Ordering) must use normal per-object encryption.
+		ow.skipStrEncrypt = false
+		wmode := 0
+		if f.vertical {
+			wmode = 1
+		}
+		fmtStr := func(s string) string {
+			if ow.crypt == nil {
+				return pdfTextString(s)
+			}
+			return fmt.Sprintf("<%X>", ow.encryptBytes(textStringBytes(s), ow.strMethod()))
+		}
+		extra := fmt.Sprintf("/Type /CMap /CMapName /%s /CIDSystemInfo << /Registry %s /Ordering %s /Supplement 0 >> /WMode %d ",
+			f.customCMap, fmtStr("Adobe"), fmtStr("Identity"), wmode)
+		if err := ow.writeStream(extra, buildEncodingCMap(f.customCMap, wmode, runeToGID), d.Compress); err != nil {
+			return err
+		}
+		endObj()
+	}
 	return nil
+}
+
+// collectFontRunes gathers all rune -> GID pairs drawn with font f across the
+// document's pages (preserving duplicate-GID runes and non-BMP runes) plus any
+// fallback mappings recorded in usage.
+func (d *Document) collectFontRunes(f *Font, usage map[uint16]rune) map[rune]uint16 {
+	out := make(map[rune]uint16, len(usage))
+	if idx, ok := d.fontIndex[f]; ok {
+		for _, p := range d.pages {
+			if m := p.fontRunes[idx]; m != nil {
+				for r, gid := range m {
+					out[r] = gid
+				}
+			}
+		}
+	}
+	for gid, r := range usage {
+		if r == 0 {
+			continue
+		}
+		if _, exists := out[r]; !exists {
+			out[r] = gid
+		}
+	}
+	return out
+}
+
+func formatUTF16HexCode(r rune) string {
+	if r <= 0xFFFF {
+		return fmt.Sprintf("%04X", uint16(r))
+	}
+	r1, r2 := utf16.EncodeRune(r)
+	return fmt.Sprintf("%04X%04X", uint16(r1), uint16(r2))
+}
+
+func predefinedCMapROS(name string) (registry, ordering string, supplement int) {
+	switch {
+	case strings.HasPrefix(name, "UniJIS"), strings.Contains(name, "RKSJ"), strings.Contains(name, "90ms"), strings.Contains(name, "90pv"), name == "H", name == "V":
+		return "Adobe", "Japan1", 6
+	case strings.HasPrefix(name, "UniGB"), strings.Contains(name, "GB"):
+		return "Adobe", "GB1", 5
+	case strings.HasPrefix(name, "UniCNS"), strings.Contains(name, "B5"), strings.Contains(name, "CNS"):
+		return "Adobe", "CNS1", 6
+	case strings.HasPrefix(name, "UniKS"), strings.Contains(name, "KSC"), strings.Contains(name, "UHC"):
+		return "Adobe", "Korea1", 2
+	default:
+		return "Adobe", "Identity", 0
+	}
+}
+
+func buildEncodingCMap(name string, wmode int, runeToGID map[rune]uint16) []byte {
+	runes := make([]rune, 0, len(runeToGID))
+	for r := range runeToGID {
+		runes = append(runes, r)
+	}
+	sort.Slice(runes, func(i, j int) bool { return runes[i] < runes[j] })
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> def
+/CMapName /%s def
+/CMapType 1 def
+/WMode %d def
+3 begincodespacerange
+<0000> <D7FF>
+<E000> <FFFF>
+<D800DC00> <DBFFDFFF>
+endcodespacerange
+`, name, wmode)
+	for start := 0; start < len(runes); start += 100 {
+		end := start + 100
+		if end > len(runes) {
+			end = len(runes)
+		}
+		fmt.Fprintf(&b, "%d begincidchar\n", end-start)
+		for _, r := range runes[start:end] {
+			fmt.Fprintf(&b, "<%s> %d\n", formatUTF16HexCode(r), runeToGID[r])
+		}
+		b.WriteString("endcidchar\n")
+	}
+	b.WriteString(`endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+`)
+	return []byte(b.String())
+}
+
+func buildUTF16ToUnicode(runeToGID map[rune]uint16) []byte {
+	runes := make([]rune, 0, len(runeToGID))
+	for r := range runeToGID {
+		runes = append(runes, r)
+	}
+	sort.Slice(runes, func(i, j int) bool { return runes[i] < runes[j] })
+
+	var b strings.Builder
+	b.WriteString(`/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+3 begincodespacerange
+<0000> <D7FF>
+<E000> <FFFF>
+<D800DC00> <DBFFDFFF>
+endcodespacerange
+`)
+	for start := 0; start < len(runes); start += 100 {
+		end := start + 100
+		if end > len(runes) {
+			end = len(runes)
+		}
+		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
+		for _, r := range runes[start:end] {
+			code := formatUTF16HexCode(r)
+			fmt.Fprintf(&b, "<%s> <%s>\n", code, code)
+		}
+		b.WriteString("endbfchar\n")
+	}
+	b.WriteString(`endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end
+`)
+	return []byte(b.String())
 }
 
 // subsetTag derives a deterministic six-letter subset prefix from the font
@@ -693,6 +1656,12 @@ func subsetTag(name string, gids []uint16) string {
 // buildToUnicode builds a ToUnicode CMap so text in an embedded font can be
 // extracted, searched and copied.
 func buildToUnicode(usage map[uint16]rune, gids []uint16) []byte {
+	mapped := make([]uint16, 0, len(gids))
+	for _, gid := range gids {
+		if usage[gid] != 0 {
+			mapped = append(mapped, gid)
+		}
+	}
 	var b strings.Builder
 	b.WriteString(`/CIDInit /ProcSet findresource begin
 12 dict begin
@@ -704,13 +1673,13 @@ begincmap
 <0000> <FFFF>
 endcodespacerange
 `)
-	for start := 0; start < len(gids); start += 100 {
+	for start := 0; start < len(mapped); start += 100 {
 		end := start + 100
-		if end > len(gids) {
-			end = len(gids)
+		if end > len(mapped) {
+			end = len(mapped)
 		}
 		fmt.Fprintf(&b, "%d beginbfchar\n", end-start)
-		for _, gid := range gids[start:end] {
+		for _, gid := range mapped[start:end] {
 			fmt.Fprintf(&b, "<%04X> <", gid)
 			for _, u := range utf16.Encode([]rune{usage[gid]}) {
 				fmt.Fprintf(&b, "%04X", u)
@@ -731,7 +1700,7 @@ end
 // dictionaries, then the cross-reference stream that indexes everything.
 func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	packed map[int]int, packedNums []int, packedBodies [][]byte,
-	objStmNum, xrefStmNum, totalObjs, catalogNum, infoNum int, docID []byte) error {
+	objStmNum, xrefStmNum, totalObjs, catalogNum, infoNum, encryptNum int, docID []byte, withMAC bool) error {
 
 	// The object stream is a header of number/offset pairs followed by
 	// the objects themselves.
@@ -755,11 +1724,19 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	// The cross-reference stream indexes every object: those in the file
 	// body by offset, those in the object stream by their index in it.
 	xrefOffset := ow.n
+	// Field 3 of a packed entry is the object's index in the stream, which
+	// outgrows two bytes once more than 65536 objects are packed.
+	w3 := 2
+	for n := len(packedNums) - 1; n > 0xFFFF; n >>= 8 {
+		w3++
+	}
 	var table bytes.Buffer
 	put := func(typ byte, f2, f3 int) {
 		table.Write([]byte{typ,
-			byte(f2 >> 24), byte(f2 >> 16), byte(f2 >> 8), byte(f2),
-			byte(f3 >> 8), byte(f3)})
+			byte(f2 >> 24), byte(f2 >> 16), byte(f2 >> 8), byte(f2)})
+		for i := w3 - 1; i >= 0; i-- {
+			table.WriteByte(byte(f3 >> (8 * i)))
+		}
 	}
 	put(0, 0, 0xFFFF) // the free head of the chain
 	for num := 1; num <= totalObjs; num++ {
@@ -780,8 +1757,14 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 		filter = "/Filter /FlateDecode "
 	}
 	ow.obj = xrefStmNum
-	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 2] /Root %d 0 R /Info %d 0 R",
-		xrefStmNum, totalObjs+1, catalogNum, infoNum)
+	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 4 %d] /Root %d 0 R /Info %d 0 R",
+		xrefStmNum, totalObjs+1, w3, catalogNum, infoNum)
+	if encryptNum != 0 {
+		ow.printf(" /Encrypt %d 0 R", encryptNum)
+		if withMAC {
+			ow.str(formatAuthCodePlaceholder())
+		}
+	}
 	ow.printf(" /ID [<%X> <%X>] %s/Length %d >>\nstream\n", docID, docID, filter, len(data))
 	ow.Write(data)
 	ow.str("\nendstream\nendobj\n")

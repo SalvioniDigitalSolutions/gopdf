@@ -551,8 +551,10 @@ u.<span class="f">ReplaceImage</span>(imgs[<span class="n">0</span>], newLogo)  
 <p>Decoding covers JPEG through the standard library, and raw samples in
 grey, RGB, CMYK and indexed colour at 1, 2, 4, 8 and 16 bits per
 component, with image masks and soft masks applied as alpha. Fax images
-(Group 4, and one-dimensional Group 3) and JBIG2 are decoded too;
-JPEG 2000 reports a clear error rather than guessing.</p>
+(Group 4, and one-dimensional Group 3), JBIG2 and JPEG 2000 are decoded
+too, the last in everything Part 1 of its standard defines; a coding
+within one of those formats that is not read is reported by name rather
+than guessed at.</p>
 <div class="note">
 <p>Replacing an image rewrites the shared image object, so every page that
 draws it shows the replacement. The placement is untouched: an image of a
@@ -711,7 +713,7 @@ rd.<span class="f">Save</span>(<span class="s">"redacted.pdf"</span>)</code></pr
 <thead><tr><th>Content</th><th>What happens</th></tr></thead>
 <tbody>
 <tr><td>Text</td><td>The glyphs are cut out of the content stream, and the characters kept are written back as the very codes that drew them. A gap of the same width is left in their place, so nothing else on the line moves.</td></tr>
-<tr><td>Images</td><td>The pixels inside the area are overwritten and the image re-encoded, so the original samples do not survive. One whose pixels cannot be decoded — JPEG 2000 — is dropped whole rather than left in.</td></tr>
+<tr><td>Images</td><td>The pixels inside the area are overwritten and the image re-encoded, so the original samples do not survive. One whose pixels cannot be decoded — a coding its format allows and this package does not read — is dropped whole rather than left in.</td></tr>
 <tr><td>Vector artwork</td><td>A path lying entirely inside the area is deleted. One that straddles the edge is reported by <code>PartialArtwork</code> rather than silently kept. A path that establishes a clip is never removed.</td></tr>
 <tr><td>Annotations</td><td>Removed along with whatever text they hold, unless <code>KeepAnnotations(true)</code>.</td></tr>
 <tr><td>Metadata</td><td>The information dictionary and the XMP stream are discarded by default: they carry author names and earlier titles the visible content no longer does.</td></tr>
@@ -1190,12 +1192,7 @@ offline using Go's verifier and require an explicit, non-nil
 <code>x509.NewCertPool()</code> in <code>opts.Roots</code>. Passing
 <code>nil</code> roots or an OS-backed <code>x509.SystemCertPool()</code> is
 refused so verification can never delegate to platform trust engines that
-might perform outbound AIA, OCSP or CRL network fetches.
-<code>VerifyWith</code> also loads intermediate certificates from
-<code>/DSS</code> and <code>/DSS/VRI</code>, enforces signing
-<code>KeyUsage</code>, and checks embedded CRL and OCSP revocation data
-offline; <code>VerifyTimestampWith</code> enforces
-<code>x509.ExtKeyUsageTimeStamping</code> by default.</p>
+might perform outbound AIA, OCSP or CRL network fetches.</p>
 </div>
 <p>gopdf never contacts a remote time-stamping authority or revocation server
 on its own: timestamps and <code>/DSS</code> validation data are constructed,
@@ -1213,8 +1210,8 @@ Unencrypted output is byte-for-byte <strong>deterministic</strong>.</li>
 dictionaries into an object stream and writes a cross-reference stream
 instead of a table — 71% smaller on a twelve-page document with many
 small objects. Streams stay in the file body, where the format requires
-them. It is opt-in, and skipped for encrypted documents, whose strings
-are protected per object rather than by an enclosing stream.</li>
+them. It is opt-in and supports both unencrypted and encrypted documents
+(ISO&nbsp;32000-1 &sect;7.5.7, &sect;7.6.1).</li>
 <li>Graphics-state setters skip operators that would not change anything,
 with <code>Push</code>/<code>Pop</code>-aware tracking, so repetitive drawing code
 still produces compact content streams.</li>
@@ -1309,8 +1306,8 @@ would have.</p>
 <tr><td>Blend modes</td><td>All fifteen, so a Multiply highlighter darkens the words under it instead of hiding them, and a Luminosity overlay keeps the colour beneath.</td></tr>
 <tr><td>Annotations</td><td>Opt-in with <code>IncludeAnnotations</code>: appearance streams fitted to their rectangles, states chosen by <code>/AS</code>, hidden ones left alone.</td></tr>
 <tr><td>Optional content</td><td>Layers the document switches off are not painted, whether marked in the content stream or carried on an XObject.</td></tr>
-<tr><td>Colour</td><td>Gray, RGB and CMYK; ICC by component count; indexed palettes; separations through their tint function.</td></tr>
-<tr><td>Shading</td><td>Axial and radial gradients, evaluated through sampled, exponential and stitching functions.</td></tr>
+<tr><td>Colour</td><td>Gray, RGB and CMYK; ICC by component count; indexed palettes; separations and DeviceN colours through their tint function, every ink reaching it.</td></tr>
+<tr><td>Shading</td><td>Axial and radial gradients and function-based shadings, evaluated through all four kinds of function: sampled tables of any number of inputs, exponential, stitching, and PostScript calculator programs.</td></tr>
 <tr><td>Meshes</td><td>Triangle meshes and Coons and tensor patches: the patch is evaluated on a grid, cut into triangles, and each filled with its corners spread across it.</td></tr>
 <tr><td>Patterns</td><td>Tiling patterns, run cell by cell across the area they fill; shading patterns painted through the path.</td></tr>
 <tr><td>Soft masks</td><td>A luminosity or alpha group rendered on its own and folded into the clip. A mask in force when a transparency group is drawn applies to the whole group and cannot be cleared from inside it, which is what Illustrator's output depends on.</td></tr>
@@ -1329,10 +1326,10 @@ encodings this package does not carry. Both are answered by supplying a
 substitute; without one their text is left undrawn, and
 <code>RenderPageDetail</code> reports how many glyphs that came to
 rather than handing back a page that looks complete.</p>
-<p>A transparency group is composited onto the page rather than onto a
-surface of its own, so an isolated or knockout group is drawn as an
-ordinary one. It shows only where a group's own overlaps would have been
-resolved among themselves before reaching the page.</p>
+<p>Isolated and knockout transparency groups are composited onto dedicated
+offscreen surfaces (honouring group colour space <code>/CS</code>,
+<code>/I</code>, and <code>/K</code>) before compositing back onto the
+parent backdrop.</p>
 </div>
 
 <h3>How close it is</h3>
@@ -1503,7 +1500,7 @@ this is the shape of it.</p>
 <tr><td><code>Runs</code>, <code>ExtractText</code></td><td>The text on a page, operation by operation.</td></tr>
 <tr><td><code>ReplaceText</code>, <code>Blocks</code> + <code>ReplaceTextReflow</code>, <code>Flows</code> + <code>ReplaceTextFlow</code></td><td>In-line, re-wrapped within a paragraph, and re-wrapped at any length.</td></tr>
 <tr><td><code>Restyle</code></td><td>Change a run's typeface, size or colour.</td></tr>
-<tr><td><code>Redactor.Attachments</code>, <code>KeepAttachments</code></td><td>See the files a document carries, and decide whether a redaction keeps them.</td></tr>
+<tr><td><code>Redactor.Attachments</code></td><td>Inspect the embedded files a document carries before redaction unconditionally strips them (including PDF&nbsp;2.0 <code>/AF</code> associated files).</td></tr>
 <tr><td><code>ReplaceImage</code>, <code>RemoveAnnotations</code>, <code>SetFormValues</code></td><td>Images, annotations, fields.</td></tr>
 <tr><td><code>SetPageOrder</code>, <code>RemovePage</code>, <code>MovePage</code>, <code>SetPageRotation</code></td><td>Page operations.</td></tr>
 <tr><td><code>AddObject</code>, <code>SetObject</code>, <code>SetCatalogEntry</code>, <code>SetPageEntry</code>, <code>NewStream</code>, <code>Dict.Clone</code></td><td>Write objects directly, for anything the typed API does not model.</td></tr>
@@ -1557,22 +1554,27 @@ it.</li>
 fields editable.</li>
 <li>OpenType subsetting keeps glyph names and subroutines, so
 <code>.otf</code> embeds are larger than TrueType ones.</li>
-<li>Encrypted files are read, but public-key (certificate) security
-handlers are not supported.</li>
-<li>Type 3 fonts are read — their widths are scaled through the font
-matrix and their text extracts — but authoring one is not supported.</li>
-<li>Redaction removes content, not structural names such as a font's
-<code>/BaseFont</code>. Vector artwork straddling the edge of an area is
-covered but not deleted; <code>PartialArtwork</code> reports it.</li>
+<li>Both password-based (RC4, AES-128, AES-256, ISO/TS&nbsp;32003 AES-256-GCM)
+and public-key certificate security handlers (RSA PKCS#1/OAEP and ECDH
+<code>KeyAgreeRecipientInfo</code>) are supported, along with ISO/TS&nbsp;32004
+encryption MAC protection.</li>
+<li>Type&nbsp;3 fonts are supported for both reading and authoring
+(<code>NewType3Font</code>), including colour (<code>d0</code>) and
+uncoloured (<code>d1</code>) glyph procedures.</li>
+<li>Redaction removes content, embedded files, and PDF&nbsp;2.0 associated
+files, not structural names such as a font's <code>/BaseFont</code>. Vector
+artwork straddling the edge of an area is covered but not deleted;
+<code>PartialArtwork</code> reports it.</li>
 <li>Signature and timestamp verification run strictly offline against
 caller-supplied <code>x509.NewCertPool()</code> roots; querying remote TSA,
 OCSP or CRL servers is intentionally left out of the library.</li>
 </ul>
 
-<h3>Roadmap</h3>
-<p>CID-keyed CFF subsetting · certificate security
-handlers · mesh shadings and tiling patterns · PDF/A conformance ·
-linearization · reflow that cascades across pages.</p>
+<h3>Standards coverage</h3>
+<p>PDF&nbsp;1.7 &amp; PDF&nbsp;2.0 · ISO/TS&nbsp;32001/32002/32003/32004 ·
+PDF/A-1..4 · PDF/X-1a/3/4/6 · PDF/VT · PDF/UA-1/2 · PAdES-LTA ·
+linearization · CID-keyed CFF &amp; variable/colour fonts · cross-page
+text reflow.</p>
 
 <footer>
 <p><strong>gopdf</strong> — MIT licensed ·

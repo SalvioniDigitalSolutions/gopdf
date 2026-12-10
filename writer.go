@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -29,8 +30,14 @@ type offsetWriter struct {
 
 	// Encryption state: when crypt is non-nil, strings and stream data
 	// are encrypted with a key derived from the object being written.
-	crypt *stdCrypt
-	obj   int
+	// skipStrEncrypt suppresses per-string encryption while capturing
+	// non-stream objects destined for an encrypted /ObjStm (ISO 32000-1 §7.5.7).
+	crypt          *stdCrypt
+	skipStrEncrypt bool
+	obj            int
+	gen            int
+	// utf8Strings encodes non-ASCII text strings with a PDF 2.0 UTF-8 BOM.
+	utf8Strings bool
 }
 
 // encryptBytes protects data belonging to the object currently being
@@ -39,7 +46,7 @@ func (ow *offsetWriter) encryptBytes(data []byte, method cryptMethod) []byte {
 	if ow.crypt == nil {
 		return data
 	}
-	out, err := ow.crypt.encrypt(ow.obj, 0, data, method)
+	out, err := ow.crypt.encrypt(ow.obj, ow.gen, data, method)
 	if err != nil {
 		if ow.err == nil {
 			ow.err = err
@@ -53,7 +60,17 @@ func (ow *offsetWriter) encryptBytes(data []byte, method cryptMethod) []byte {
 // the document is protected. Plain ASCII is written as a literal string
 // for readability; anything else becomes UTF-16BE, matching pdfTextString.
 func (ow *offsetWriter) pdfString(s string) {
-	if ow.crypt == nil {
+	enc := ow.crypt != nil && !ow.skipStrEncrypt
+	if ow.utf8Strings && !isASCII(s) {
+		raw := append([]byte{0xEF, 0xBB, 0xBF}, []byte(s)...)
+		if !enc {
+			ow.printf("<%X>", raw)
+			return
+		}
+		ow.pdfBytes(raw)
+		return
+	}
+	if !enc {
 		ow.str(pdfTextString(s))
 		return
 	}
@@ -62,6 +79,10 @@ func (ow *offsetWriter) pdfString(s string) {
 
 // pdfBytes writes raw bytes as a (possibly encrypted) hex string.
 func (ow *offsetWriter) pdfBytes(b []byte) {
+	if ow.skipStrEncrypt {
+		ow.printf("<%X>", b)
+		return
+	}
 	ow.printf("<%X>", ow.encryptBytes(b, ow.strMethod()))
 }
 
@@ -117,6 +138,9 @@ func (ow *offsetWriter) printf(format string, args ...any) {
 // fl formats a float for a PDF content stream or object: fixed notation,
 // at most 3 decimal places, trailing zeros trimmed.
 func fl(v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "0"
+	}
 	s := strconv.FormatFloat(v, 'f', 3, 64)
 	s = strings.TrimRight(s, "0")
 	s = strings.TrimRight(s, ".")
@@ -178,7 +202,7 @@ func textStringBytes(s string) []byte {
 
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x80 {
+		if s[i] >= 0x80 || (s[i] >= 0x18 && s[i] <= 0x1F) {
 			return false
 		}
 	}

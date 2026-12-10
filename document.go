@@ -67,6 +67,8 @@ type Info struct {
 	Keywords string
 	Creator  string
 	Producer string
+	// Trapped is the optional prepress trapping status ("True", "False", or "Unknown", ISO 32000-1 §14.11.6).
+	Trapped string
 }
 
 // Document is an in-progress PDF document. Create one with New, add pages
@@ -86,8 +88,17 @@ type Document struct {
 	// CompressObjects packs the document's dictionaries into object
 	// streams and writes a cross-reference stream, which makes files with
 	// many small objects noticeably smaller. It requires PDF 1.5 readers
-	// and is ignored for encrypted documents.
+	// and also supports encrypted documents (ISO 32000-1 §7.5.7, §7.6.1).
 	CompressObjects bool
+
+	// Linearize writes the document as a Fast Web View (ISO 32000-1 Annex F)
+	// linearized PDF, supporting both unencrypted and encrypted documents
+	// (including ISO/TS 32004 MAC protection).
+	Linearize bool
+
+	// UseUTF8Strings writes non-ASCII text strings as PDF 2.0 UTF-8 with BOM
+	// instead of UTF-16BE (enabled automatically by SetPDF20).
+	UseUTF8Strings bool
 
 	info       Info
 	pageSize   PageSize
@@ -109,6 +120,8 @@ type Document struct {
 
 	// encryptSetup is non-nil when Encrypt has been called.
 	encryptSetup *encryptSetup
+	encryptMAC   MACAlgorithm // optional ISO/TS 32004:2024 encrypted PDF MAC
+	lastCrypt    *stdCrypt
 
 	// editables are pages imported with EditPage; their pending text
 	// edits are materialized when the document is written.
@@ -116,14 +129,45 @@ type Document struct {
 
 	// pdfa is the archival conformance level asked for, if any.
 	pdfa PDFAConformance
+	// pdfx is the prepress conformance level asked for, if any.
+	pdfx          PDFXConformance
+	pdfxCondition string
+	// pdfua is the accessibility conformance level asked for, if any.
+	pdfua PDFUAConformance
+	// pdfvt is the ISO 16612-2 PDF/VT variable/transactional printing level.
+	pdfvt PDFVTConformance
+	// outputIntentICC optionally overrides the auto-generated ICC profile
+	// embedded as /DestOutputProfile on PDF/A or PDF/X OutputIntents.
+	outputIntentICC []byte
+	outputIntentN   int
+	// pdfVersion overrides the default PDF header version (e.g. "2.0").
+	pdfVersion string
 
 	// wantXMP asks for a metadata packet describing the document.
 	wantXMP bool
 
 	// layers are the optional-content groups declared by AddLayer, and
-	// layerUsed those a page actually drew on, in resource-name order.
-	layers    []*Layer
-	layerUsed []*Layer
+	// layerUsed / layerMemUsed those a page actually drew on, in resource order.
+	layers       []*Layer
+	layerUsed    []*Layer
+	layerMemUsed []*LayerMembership
+	ocConfigs    []OCConfig
+	ocDefaultAS  []OCUsageApp
+	legal        *LegalAttestation
+
+	// extensions are developer extensions in /Catalog /Extensions (§7.12).
+	extensions []DeveloperExtension
+
+	// requirements are document requirements in /Catalog /Requirements (§12.10).
+	requirements []Requirement
+
+	// Multimedia catalog name trees (§13.2, §13.5).
+	renditions       []namedRendition
+	altPresentations []namedAltPres
+
+	// Document interchange metadata (§14.5, §14.10).
+	pieceInfo  map[string]PieceData
+	webCapture *WebCaptureInfo
 
 	// pageLabels is the numbering scheme set by SetPageLabels.
 	pageLabels []PageLabelRange
@@ -137,15 +181,76 @@ type Document struct {
 	// Page.Add*Field methods.
 	acroForm   any
 	acroFields []*acroField
+	calcOrder  []string // /AcroForm /CO field names in calculation order (§12.7.2)
 
 	// fontNums holds the font object numbers during serialization, so
 	// authored appearance streams can reference them.
 	fontNums []int
+
+	// Interactive & document-level navigation state (§12.2–12.6).
+	namedDests     []namedDest
+	viewerPrefs    *ViewerPreferences
+	pageLayout     string
+	pageMode       string
+	openAction     *Action
+	catalogActions *CatalogActions
+	collection     *Collection
+	articles       []Article
+
+	// Tagged PDF & PDF/UA structure tree authoring (§14.7–14.8).
+	tagged     bool
+	lang       string
+	structRoot *StructTag
+	roleMap    map[string]string
+	classMap   map[string]StructAttr
+	namespaces []string
+
+	// Graphics write parity resources (§8.6.5–8.6.6, §8.7.3–8.7.4).
+	patterns        []*TilingPattern
+	shadingPatterns []*ShadingPattern
+	spotColors      []*SpotColor
+	iccSpaces       []*ICCColorSpace
+	customCS        []*CustomColorSpace
+
+	// PDF 2.0 additions (§14.11.5–14.13).
+	associatedFiles []pendingAssociated
+	outputIntents   []OutputIntent
+	dparts          []DPart
 }
 
-// alphaState is a fill/stroke opacity pair backed by an ExtGState object.
+// alphaState is an ExtGState entry (fill/stroke opacity, blend mode, black
+// point compensation, overprint, scan conversion, transfer/BG/UCR, halftones,
+// and PDF 2.0 halftone origin).
 type alphaState struct {
-	fill, stroke float64
+	fill, stroke  float64
+	blend         BlendMode
+	blackPtComp   string
+	hasOP         bool
+	opFill        bool
+	opStroke      bool
+	opMode        int
+	hasSmoothness bool
+	smoothness    float64
+	hasStrokeAdj  bool
+	strokeAdj     bool
+	hasTR         bool
+	trGamma       float64
+	hasBG         bool
+	bgGamma       float64
+	hasUCR        bool
+	ucrGamma      float64
+	htRawRef      int // 0 = unset; >0 = rawRef(htRawRef-1) in d.raw
+	hasHTO        bool
+	htoX, htoY    float64
+	smaskMode     int // 0=unset, -1=/None, 1=Luminosity, 2=Alpha
+	smaskXOIdx    int
+	smaskHasBC    bool
+	smaskBC       Color
+	smaskTRGamma  float64
+	hasAIS        bool
+	ais           bool
+	hasTK         bool
+	tk            bool
 }
 
 // New creates an empty document with A4 pages and compression enabled.
@@ -211,7 +316,10 @@ func (d *Document) glyphUsage(fontIdx int) map[uint16]rune {
 // addAlpha registers a fill/stroke opacity pair and returns its ExtGState
 // resource index.
 func (d *Document) addAlpha(fill, stroke float64) int {
-	s := alphaState{fill, stroke}
+	return d.addExtGState(alphaState{fill: fill, stroke: stroke})
+}
+
+func (d *Document) addExtGState(s alphaState) int {
 	if i, ok := d.alphaIndex[s]; ok {
 		return i
 	}
@@ -227,6 +335,11 @@ type Outline struct {
 	title    string
 	page     *Page
 	y        float64
+	color    *Color
+	bold     bool
+	italic   bool
+	closed   bool
+	action   *Action
 	children []*Outline
 }
 

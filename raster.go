@@ -1,8 +1,10 @@
 package gopdf
 
 import (
+	"cmp"
 	"image"
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -183,7 +185,15 @@ type spanFunc func(y, x0, x1 int, cov []float64)
 // Nothing is allocated per row: one buffer is reused and cleared, so a
 // page of many small fills costs no more memory than a page of one.
 func fillPath(p *rasterPath, w, h int, evenOdd bool, fn spanFunc) {
-	box := fillBox(p, w, h)
+	fillPathIn(p, w, h, image.Rect(0, 0, w, h), evenOdd, fn)
+}
+
+// fillPathIn is fillPath restricted to the pixels of limit: rows and
+// columns outside it are neither scanned nor handed out. A clip covers
+// nothing outside its box, so painting through one need not look there;
+// a page-sized shape clipped to a small cell costs the cell, not the page.
+func fillPathIn(p *rasterPath, w, h int, limit image.Rectangle, evenOdd bool, fn spanFunc) {
+	box := fillBox(p, w, h).Intersect(limit)
 	if box.Empty() {
 		return
 	}
@@ -205,7 +215,7 @@ func fillPath(p *rasterPath, w, h int, evenOdd bool, fn spanFunc) {
 			if len(xs) < 2 {
 				continue
 			}
-			if spansAt(xs, evenOdd, weight, cov, w) {
+			if spansAt(xs, evenOdd, weight, cov, x0, x1) {
 				touched = true
 			}
 		}
@@ -227,14 +237,34 @@ func fillBox(p *rasterPath, w, h int) image.Rectangle {
 	if !ok {
 		return image.Rectangle{}
 	}
-	y0 := clampInt(int(math.Floor(minY)), 0, h)
-	y1 := clampInt(int(math.Ceil(maxY))+1, 0, h)
-	x0 := clampInt(int(math.Floor(minX)), 0, w)
-	x1 := clampInt(int(math.Ceil(maxX))+1, 0, w)
+	y0 := clampFloor(minY, 0, h)
+	y1 := clampCeilPlusOne(maxY, 0, h)
+	x0 := clampFloor(minX, 0, w)
+	x1 := clampCeilPlusOne(maxX, 0, w)
 	if y0 >= y1 || x0 >= x1 {
 		return image.Rectangle{}
 	}
 	return image.Rect(x0, y0, x1, y1)
+}
+
+func clampFloor(v float64, lo, hi int) int {
+	if math.IsNaN(v) || v <= float64(lo) {
+		return lo
+	}
+	if v >= float64(hi) {
+		return hi
+	}
+	return clampInt(int(math.Floor(v)), lo, hi)
+}
+
+func clampCeilPlusOne(v float64, lo, hi int) int {
+	if math.IsNaN(v) || v < float64(lo-1) {
+		return lo
+	}
+	if v >= float64(hi-1) {
+		return hi
+	}
+	return clampInt(int(math.Ceil(v))+1, lo, hi)
 }
 
 // subScanline is where sub-scanline s of pixel row y lies.
@@ -368,19 +398,26 @@ func crossingsAt(edges []edge, y float64, out []crossing) []crossing {
 	return out
 }
 
-// sortCrossings orders crossings left to right. Insertion sort:
-// crossings per scanline are few, and they arrive nearly ordered on the
-// sort of artwork a page holds; crossings at one x keep their order.
+// sortCrossings orders crossings left to right, preserving input order for
+// ties. Uses insertion sort for small scanlines and O(n log n) stable sort
+// when a scanline has many crossings.
 func sortCrossings(out []crossing) {
-	for i := 1; i < len(out); i++ {
-		for j := i; j > 0 && out[j].x < out[j-1].x; j-- {
-			out[j], out[j-1] = out[j-1], out[j]
+	if len(out) <= 32 {
+		for i := 1; i < len(out); i++ {
+			for j := i; j > 0 && out[j].x < out[j-1].x; j-- {
+				out[j], out[j-1] = out[j-1], out[j]
+			}
 		}
+		return
 	}
+	slices.SortStableFunc(out, func(a, b crossing) int {
+		return cmp.Compare(a.x, b.x)
+	})
 }
 
-// spansAt walks the crossings and adds the inside runs to the row.
-func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) bool {
+// spansAt walks the crossings and adds the inside runs to the columns
+// [lo, hi) of the row.
+func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, lo, hi int) bool {
 	touched := false
 	winding := 0
 	for i := 0; i+1 <= len(xs)-1; i++ {
@@ -396,7 +433,7 @@ func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) 
 		if !inside {
 			continue
 		}
-		if addSpan(cov, w, xs[i].x, xs[i+1].x, weight) {
+		if addSpanIn(cov, lo, hi, xs[i].x, xs[i+1].x, weight) {
 			touched = true
 		}
 	}
@@ -406,14 +443,19 @@ func spansAt(xs []crossing, evenOdd bool, weight float64, cov []float64, w int) 
 // addSpan adds coverage over [xa,xb) of one row, giving the two end
 // pixels only the fraction the span actually covers.
 func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
-	if xb <= xa {
+	return addSpanIn(cov, 0, w, xa, xb, weight)
+}
+
+// addSpanIn is addSpan over the columns [lo, hi) only.
+func addSpanIn(cov []float64, lo, hi int, xa, xb, weight float64) bool {
+	if math.IsNaN(xa) || math.IsNaN(xb) || xb <= xa {
 		return false
 	}
-	if xa < 0 {
-		xa = 0
+	if xa < float64(lo) {
+		xa = float64(lo)
 	}
-	if xb > float64(w) {
-		xb = float64(w)
+	if xb > float64(hi) {
+		xb = float64(hi)
 	}
 	if xb <= xa {
 		return false
@@ -424,10 +466,10 @@ func addSpan(cov []float64, w int, xa, xb, weight float64) bool {
 		return true
 	}
 	cov[ia] += (float64(ia+1) - xa) * weight
-	for i := ia + 1; i < ib && i < w; i++ {
+	for i := ia + 1; i < ib && i < hi; i++ {
 		cov[i] += weight
 	}
-	if ib < w {
+	if ib < hi {
 		cov[ib] += (xb - float64(ib)) * weight
 	}
 	return true

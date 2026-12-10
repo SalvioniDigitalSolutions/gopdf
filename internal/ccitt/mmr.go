@@ -259,16 +259,27 @@ func (w *mmrWriter) run(n int, black bool) {
 	w.put(t2[n])
 }
 
-// EncodeMMR codes a bitmap — one byte per pixel, 1 for black — as T.6
-// data, with or without the end-of-block code, padded to a whole byte.
-// It is the inverse of DecodeMMR and exists so that decoder can be
+// EncodeMMR codes a bitmap — one byte per pixel, 0 for white and non-zero for
+// black — as T.6 data, with or without the end-of-block code, padded to a whole
+// byte. It is the inverse of DecodeMMR and exists so that decoder can be
 // tested against data it did not itself define the meaning of: the
 // output is what any Group 4 reader accepts.
 func EncodeMMR(pix []byte, width, height int, eofb bool) []byte {
+	if width <= 0 || height <= 0 || width > maxWidth || height > maxWidth || len(pix)/width < height {
+		return nil
+	}
 	w := &mmrWriter{}
 	ref := make([]byte, width)
+	cur := make([]byte, width)
 	for y := 0; y < height; y++ {
-		cur := pix[y*width : (y+1)*width]
+		src := pix[y*width : (y+1)*width]
+		for i, v := range src {
+			if v != 0 {
+				cur[i] = 1
+			} else {
+				cur[i] = 0
+			}
+		}
 		changingRef := func(from int) int {
 			for i := from; i < width; i++ {
 				left := byte(0)
@@ -336,7 +347,7 @@ func EncodeMMR(pix []byte, width, height int, eofb bool) []byte {
 				a0 = a2
 			}
 		}
-		ref = cur
+		ref, cur = cur, ref
 	}
 	if eofb {
 		w.put(bitString{mmrEOFB, 24})

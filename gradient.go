@@ -30,11 +30,23 @@ const (
 	GradientDiagonal
 )
 
-// shading is a gradient registered with the document.
+// shading is a shading resource registered with the document:
+// kind 0/2 = axial, 3 = radial, 1 = function-based, 4 = free-form triangle mesh.
 type shading struct {
-	radial bool
-	coords []float64 // [x0 y0 x1 y1] or [x0 y0 r0 x1 y1 r1], PDF space
-	stops  []GradientStop
+	kind         int // 0/2=axial, 3=radial, 1=func, 4=tri-mesh, 5=lattice, 6=coons, 7=tensor, 10=axial+sampled
+	radial       bool
+	coords       []float64 // [x0 y0 x1 y1] or [x0 y0 r0 x1 y1 r1], PDF space
+	stops        []GradientStop
+	bbox         *[4]float64 // optional /BBox [llx lly urx ury]
+	background   *Color      // optional /Background RGB
+	matrix       [6]float64  // Type 1 /Matrix
+	psProg       []byte      // Type 1 PostScript calculator program
+	meshDecode   [4]float64  // Type 4–7 [minX maxX minY maxY]
+	meshData     []byte      // Type 4–7 vertex/patch stream bytes
+	meshVPR      int         // Type 5 /VerticesPerRow
+	sampleCount  int         // kind=10 Type 0 sampled function sample count
+	sampleOrder  int         // kind=10 Type 0 /Order (1 or 3)
+	sampleStream []byte      // kind=10 raw 8-bit RGB sample bytes
 }
 
 // normalizeStops validates and orders a gradient's stops.
@@ -147,19 +159,42 @@ func (p *Page) FillGradientCircle(cx, cy, r float64, stops ...GradientStop) erro
 
 // writeShading emits one gradient's shading dictionary and the function
 // that drives its colour ramp.
-func (d *Document) writeShading(ow *offsetWriter, s *shading, funcNum int) {
-	kind := 2
-	if s.radial {
-		kind = 3
-	}
-	ow.printf("<< /ShadingType %d /ColorSpace /DeviceRGB /Coords [", kind)
-	for i, c := range s.coords {
-		if i > 0 {
-			ow.str(" ")
+func (d *Document) writeShading(ow *offsetWriter, s *shading, funcNum int) error {
+	switch s.kind {
+	case 1:
+		ow.printf("<< /ShadingType 1 /ColorSpace /DeviceRGB /Domain [0 1 0 1] /Matrix [%s %s %s %s %s %s] /Function %d 0 R >>\n",
+			fl(s.matrix[0]), fl(s.matrix[1]), fl(s.matrix[2]), fl(s.matrix[3]), fl(s.matrix[4]), fl(s.matrix[5]), funcNum)
+		return nil
+	case 4, 6, 7:
+		extra := fmt.Sprintf("/ShadingType %d /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [%s %s %s %s 0 1 0 1 0 1] ",
+			s.kind, fl(s.meshDecode[0]), fl(s.meshDecode[1]), fl(s.meshDecode[2]), fl(s.meshDecode[3]))
+		return ow.writeStream(extra, s.meshData, d.Compress)
+	case 5:
+		extra := fmt.Sprintf("/ShadingType 5 /ColorSpace /DeviceRGB /BitsPerCoordinate 16 /BitsPerComponent 8 /VerticesPerRow %d /Decode [%s %s %s %s 0 1 0 1 0 1] ",
+			s.meshVPR, fl(s.meshDecode[0]), fl(s.meshDecode[1]), fl(s.meshDecode[2]), fl(s.meshDecode[3]))
+		return ow.writeStream(extra, s.meshData, d.Compress)
+	default:
+		kind := 2
+		if s.radial {
+			kind = 3
 		}
-		ow.str(fl(c))
+		ow.printf("<< /ShadingType %d /ColorSpace /DeviceRGB /Coords [", kind)
+		for i, c := range s.coords {
+			if i > 0 {
+				ow.str(" ")
+			}
+			ow.str(fl(c))
+		}
+		ow.str("] /Extend [true true]")
+		if s.bbox != nil {
+			ow.printf(" /BBox [%s %s %s %s]", fl(s.bbox[0]), fl(s.bbox[1]), fl(s.bbox[2]), fl(s.bbox[3]))
+		}
+		if s.background != nil {
+			ow.printf(" /Background [%s]", s.background.components())
+		}
+		ow.printf(" /Function %d 0 R >>\n", funcNum)
+		return nil
 	}
-	ow.printf("] /Extend [true true] /Function %d 0 R >>\n", funcNum)
 }
 
 // shadingFunction renders the colour ramp. Two stops need a single

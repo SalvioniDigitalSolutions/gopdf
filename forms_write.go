@@ -51,6 +51,24 @@ func (d *Document) writeAcroForm(ow *offsetWriter, ctx *writeCtx, fontNums []fon
 	}
 	ow.str(" /DA ")
 	ow.pdfString("/F1 0 Tf 0 g")
+	if len(d.calcOrder) > 0 {
+		var refs []int
+		for _, name := range d.calcOrder {
+			if f := d.findField(name); f != nil && f.num > 0 {
+				refs = append(refs, f.num)
+			}
+		}
+		if len(refs) > 0 {
+			ow.str(" /CO [")
+			for i, num := range refs {
+				if i > 0 {
+					ow.str(" ")
+				}
+				ow.printf("%d 0 R", num)
+			}
+			ow.str("]")
+		}
+	}
 	// The appearances written below are complete, so viewers need not
 	// regenerate them.
 	ow.str(" /NeedAppearances false >>")
@@ -60,6 +78,31 @@ func (d *Document) writeAcroForm(ow *offsetWriter, ctx *writeCtx, fontNums []fon
 // appearance streams.
 func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	beginObj func(int), endObj func()) error {
+	return d.writeAcroFieldWithPageRef(ow, ctx, f, beginObj, endObj, nil)
+}
+
+// writeAcroFieldWithPageRef emits a field, its widget annotations and their
+// appearance streams, resolving local GoTo destinations in /A and /AA via
+// pageRefFn (mapping 0-based page index to indirect page object number).
+func (d *Document) writeAcroFieldWithPageRef(ow *offsetWriter, ctx *writeCtx, f *acroField,
+	beginObj func(int), endObj func(), pageRefFn func(int) int) error {
+
+	var litCtx writeCtx
+	if ctx != nil {
+		litCtx = *ctx
+	}
+	litCtx.refsAreLiteral = true
+
+	var resolvePage func(int) any
+	if pageRefFn != nil {
+		resolvePage = func(idx int) any {
+			if n := pageRefFn(idx); n > 0 {
+				return Ref{Num: n}
+			}
+			return nil
+		}
+	}
+	layerRefFn := d.layerRefLookup()
 
 	single := len(f.widgets) == 1
 
@@ -73,11 +116,46 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	if f.flags != 0 {
 		ow.printf(" /Ff %d", f.flags)
 	}
-	if f.ftype == "Btn" {
+	if f.ftype == "Btn" && f.flags&(1<<16) == 0 {
 		ow.printf(" /V /%s /DV /%s", escapeName(f.value), escapeName(f.value))
-	} else {
+	} else if f.ftype == "Ch" && f.flags&(1<<21) != 0 && strings.Contains(f.value, "\n") {
+		ow.str(" /V [")
+		first := true
+		for _, part := range strings.Split(f.value, "\n") {
+			if part == "" {
+				continue
+			}
+			if !first {
+				ow.str(" ")
+			}
+			ow.pdfString(part)
+			first = false
+		}
+		ow.str("]")
+	} else if f.ftype != "Sig" && f.ftype != "Btn" {
 		ow.str(" /V ")
 		ow.pdfString(f.value)
+	}
+	if f.richText != "" {
+		ow.str(" /RV ")
+		ow.pdfString(f.richText)
+	}
+	if f.caption != "" {
+		ow.str(" /MK << /CA ")
+		ow.pdfString(f.caption)
+		ow.str(" >>")
+	}
+	if f.action != nil {
+		ow.str(" /A ")
+		writeValue(ow, f.action.toDictWith(resolvePage, layerRefFn), &litCtx)
+	}
+	if f.seedValue != nil {
+		ow.str(" /SV ")
+		writeValue(ow, f.seedValue.toDict(), ctx)
+	}
+	if f.sigLock != nil {
+		ow.str(" /Lock ")
+		writeValue(ow, f.sigLock.toSigFieldLockDict(), ctx)
 	}
 	if f.da != "" {
 		ow.str(" /DA ")
@@ -85,6 +163,10 @@ func (d *Document) writeAcroField(ow *offsetWriter, ctx *writeCtx, f *acroField,
 	}
 	if f.maxLen > 0 {
 		ow.printf(" /MaxLen %d", f.maxLen)
+	}
+	if !f.aa.isEmpty() {
+		ow.str(" /AA ")
+		writeValue(ow, f.aa.toDictWith(resolvePage, layerRefFn), &litCtx)
 	}
 	if len(f.options) > 0 {
 		ow.str(" /Opt [")

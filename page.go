@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"unicode/utf16"
 )
 
 // Color is an opaque RGB color.
@@ -90,10 +91,39 @@ type Page struct {
 	// (written before anything drawn through this API), the page's own
 	// resource dictionary, its exact media box, and a prefix that keeps
 	// this library's resource names from colliding with the source's.
-	prelude      []byte
-	ownResources Dict
-	mediaBox     *[4]float64
-	resPrefix    string
+	prelude         []byte
+	ownResources    Dict
+	mediaBox        *[4]float64
+	cropBox         *Box
+	bleedBox        *Box
+	trimBox         *Box
+	artBox          *Box
+	userUnit        float64
+	thumb           *rawStream
+	transition      *PageTransition
+	presSteps       []PresStep
+	boxColorInfo    *BoxColorInfo
+	pageActions     *PageActions
+	viewports       []Viewport
+	pieceInfo       map[string]PieceData
+	separationInfo  *SeparationInfo
+	associatedFiles []pendingAssociated
+	outputIntents   []OutputIntent
+	resPrefix       string
+
+	// Tagged PDF marked content state.
+	mcidTags      []*StructTag
+	tagStack      []*StructTag
+	artifactDepth int
+	mcAFDepth     int
+	mcAFProps     []mcAFProp
+
+	// Authored transparency groups (BeginGroup / EndGroup).
+	groupStack []pendingGroup
+
+	// Per-rune glyph mappings recorded for custom CMap fonts so multiple
+	// distinct runes sharing the same GID (and non-BMP runes) are preserved.
+	fontRunes map[int]map[rune]uint16
 
 	// Known graphics state, used to skip operators that would not change
 	// anything. Snapshotted by Push and restored by Pop, mirroring the
@@ -110,18 +140,24 @@ type gstate struct {
 	lineWidth         float64
 	lineCap, lineJoin int
 	dash              string
+	hasAlpha          bool
+	fillAlpha         float64
+	strokeAlpha       float64
+	blend             BlendMode
+	blackPtComp       string
 }
 
 func newGstate() gstate {
 	return gstate{lineWidth: -1, lineCap: -1, lineJoin: -1}
 }
 
-// link is a pending link annotation; exactly one of url and target is set.
+// link is a pending link annotation; one of url, target, or action is set.
 type link struct {
 	x, y, w, h float64
 	url        string
 	target     *Page
 	targetY    float64
+	action     *Action
 }
 
 // SetRotate sets the page's display rotation in degrees clockwise; only
@@ -197,16 +233,32 @@ func (p *Page) Text(x, y float64, s string) {
 		p.resName("F", p.fontIdx+1), fl(p.fontSize), fl(x), fl(p.flip(y)), p.showText(s))
 }
 
+func (p *Page) recordFontRune(fontIdx int, r rune, gid uint16) {
+	if p.fontRunes == nil {
+		p.fontRunes = make(map[int]map[rune]uint16)
+	}
+	m := p.fontRunes[fontIdx]
+	if m == nil {
+		m = make(map[rune]uint16)
+		p.fontRunes[fontIdx] = m
+	}
+	m[r] = gid
+}
+
 // showText renders s as a text-showing operation in the current font's
 // encoding: a WinAnsi literal string for standard fonts, or an Identity-H
 // TJ array of glyph IDs with kerning adjustments for embedded fonts
 // (recording glyph usage for subsetting).
 func (p *Page) showText(s string) string {
+	if p.font.type3 != nil {
+		return "(" + string(escapeString(p.font.type3.encode(s))) + ") Tj"
+	}
 	if p.font.ttf == nil {
 		return "(" + string(escapeString(winAnsiEncode(s))) + ") Tj"
 	}
 	t := p.font.ttf
 	usage := p.doc.glyphUsage(p.fontIdx)
+	useUTF16Codes := p.font.customCMap != ""
 	var b strings.Builder
 	b.WriteString("[<")
 	prev, first := uint16(0), true
@@ -218,8 +270,15 @@ func (p *Page) showText(s string) string {
 				fmt.Fprintf(&b, "> %d <", -k)
 			}
 		}
-		fmt.Fprintf(&b, "%04X", gid)
-		if _, ok := usage[gid]; !ok {
+		if useUTF16Codes {
+			for _, u := range utf16.Encode([]rune{r}) {
+				fmt.Fprintf(&b, "%04X", u)
+			}
+			p.recordFontRune(p.fontIdx, r, gid)
+		} else {
+			fmt.Fprintf(&b, "%04X", gid)
+		}
+		if existing, ok := usage[gid]; !ok || existing == 0 {
 			usage[gid] = r
 		}
 		prev, first = gid, false
@@ -362,12 +421,27 @@ func (p *Page) SetDash(pattern ...float64) {
 // transparent, 1 fully opaque. Use between Push and Pop to keep the effect
 // scoped.
 func (p *Page) SetAlpha(fill, stroke float64) {
-	idx := p.doc.addAlpha(clamp01(fill), clamp01(stroke))
+	f, st := clamp01(fill), clamp01(stroke)
+	p.state.hasAlpha = true
+	p.state.fillAlpha = f
+	p.state.strokeAlpha = st
+	idx := p.doc.addExtGState(alphaState{
+		fill:        f,
+		stroke:      st,
+		blend:       p.state.blend,
+		blackPtComp: p.state.blackPtComp,
+	})
 	p.op("/%s gs", p.resName("GS", idx+1))
 }
 
 func clamp01(v float64) float64 {
-	return math.Max(0, math.Min(1, v))
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
 }
 
 // Push saves the graphics state (colors, line settings, transform).
