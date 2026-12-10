@@ -604,7 +604,7 @@ extracted:
 
 	dataBytes := make([]byte, 0, totalCW)
 	for bi := 0; bi < nBlocks; bi++ {
-		if !rsCorrectGF256(blocks[bi], spec.ecPerBlock) {
+		if !rsCorrectGF256Limit(blocks[bi], spec.ecPerBlock, qrMaxCorrectableErrors(ver, ecLevel, spec.ecPerBlock)) {
 			return "", false
 		}
 		dataBytes = append(dataBytes, blocks[bi][:dataLens[bi]]...)
@@ -1691,8 +1691,16 @@ func decodeDataMatrixPayload(data []byte) (string, bool) {
 				mode = modeBase256
 			case cw == 232:
 				// FNC1
-			case cw == 233, cw == 234:
-				// Structured append / reader programming
+			case cw == 233:
+				// Structured append (ISO/IEC 16022 5.6): the symbol sequence
+				// indicator and 2 file identification codewords follow and
+				// are not data.
+				if pos+3 > len(data) {
+					return "", false
+				}
+				pos += 3
+			case cw == 234:
+				// Reader programming
 			case cw == 235:
 				// Upper shift: add 128 to next ASCII codeword.
 				if pos >= len(data) || data[pos] == 0 || data[pos] > 128 {
@@ -1992,11 +2000,27 @@ type ccBBox struct {
 // findBlackComponentBBoxes extracts 8-connected black component bounding boxes
 // from a binary plane using fast horizontal run-based union-find.
 func findBlackComponentBBoxes(bin []uint8, w, h int) []ccBBox {
+	// Runs are stored compactly (12 bytes each) and sized exactly by a
+	// counting pass: on noisy scans there are about w*h/4 runs, and growing
+	// a slice of int-sized runs used ~40 bytes of allocation per pixel.
 	type hRun struct {
-		y, x0, x1 int
-		root      int
+		y, x0, x1 int32
 	}
-	var runs []hRun
+	nRuns := 0
+	for y := 0; y < h; y++ {
+		row := bin[y*w : y*w+w]
+		prev := uint8(0)
+		for _, v := range row {
+			if v != 0 && prev == 0 {
+				nRuns++
+			}
+			prev = v
+		}
+	}
+	if nRuns == 0 {
+		return nil
+	}
+	runs := make([]hRun, 0, nRuns)
 	rowStart := make([]int, h+1)
 	for y := 0; y < h; y++ {
 		rowStart[y] = len(runs)
@@ -2011,26 +2035,23 @@ func findBlackComponentBBoxes(bin []uint8, w, h int) []ccBBox {
 			for x < w && row[x] != 0 {
 				x++
 			}
-			runs = append(runs, hRun{y: y, x0: sx, x1: x, root: len(runs)})
+			runs = append(runs, hRun{y: int32(y), x0: int32(sx), x1: int32(x)})
 		}
 	}
 	rowStart[h] = len(runs)
-	if len(runs) == 0 {
-		return nil
-	}
 
-	parent := make([]int, len(runs))
+	parent := make([]int32, len(runs))
 	for i := range parent {
-		parent[i] = i
+		parent[i] = int32(i)
 	}
-	find := func(a int) int {
+	find := func(a int32) int32 {
 		for parent[a] != a {
 			parent[a] = parent[parent[a]]
 			a = parent[a]
 		}
 		return a
 	}
-	union := func(a, b int) {
+	union := func(a, b int32) {
 		ra, rb := find(a), find(b)
 		if ra != rb {
 			if ra < rb {
@@ -2057,42 +2078,51 @@ func findBlackComponentBBoxes(bin []uint8, w, h int) []ccBBox {
 			for k := pi; k < p1 && runs[k].x0 <= cx1; k++ {
 				// Overlap or diagonal touch (8-connected): [px0, px1) touches [cx0, cx1) iff px0 <= cx1 && cx0 <= px1.
 				if runs[k].x1 >= cx0 {
-					union(ci, k)
+					union(int32(ci), int32(k))
 				}
 			}
 		}
 	}
 
-	compIdx := make(map[int]int, 64)
+	// compIdx[root] is the index in boxes of that root's component (-1 if none
+	// yet); a slice instead of a map keeps this at 4 bytes per run.
+	compIdx := parent // reuse storage: overwrite only after all finds below
+	roots := make([]int32, len(runs))
+	for i := range runs {
+		roots[i] = find(int32(i))
+	}
+	for i := range compIdx {
+		compIdx[i] = -1
+	}
 	var boxes []ccBBox
 	for i, r := range runs {
-		root := find(i)
-		idx, ok := compIdx[root]
-		if !ok {
-			idx = len(boxes)
+		root := roots[i]
+		idx := compIdx[root]
+		if idx < 0 {
+			idx = int32(len(boxes))
 			compIdx[root] = idx
 			boxes = append(boxes, ccBBox{
-				x0:   r.x0,
-				y0:   r.y,
-				x1:   r.x1,
-				y1:   r.y + 1,
-				area: r.x1 - r.x0,
+				x0:   int(r.x0),
+				y0:   int(r.y),
+				x1:   int(r.x1),
+				y1:   int(r.y) + 1,
+				area: int(r.x1 - r.x0),
 			})
 		} else {
 			b := &boxes[idx]
-			if r.x0 < b.x0 {
-				b.x0 = r.x0
+			if int(r.x0) < b.x0 {
+				b.x0 = int(r.x0)
 			}
-			if r.x1 > b.x1 {
-				b.x1 = r.x1
+			if int(r.x1) > b.x1 {
+				b.x1 = int(r.x1)
 			}
-			if r.y < b.y0 {
-				b.y0 = r.y
+			if int(r.y) < b.y0 {
+				b.y0 = int(r.y)
 			}
-			if r.y+1 > b.y1 {
-				b.y1 = r.y + 1
+			if int(r.y)+1 > b.y1 {
+				b.y1 = int(r.y) + 1
 			}
-			b.area += r.x1 - r.x0
+			b.area += int(r.x1 - r.x0)
 		}
 	}
 	return boxes
