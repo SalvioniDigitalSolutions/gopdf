@@ -594,7 +594,10 @@ for _, s := range r.Signatures() {
 explicit, non-nil `x509.NewCertPool()` — `nil` roots and OS-backed
 `x509.SystemCertPool()` pools are refused so certificate validation never
 delegates to platform verifiers that may perform outbound AIA, OCSP or CRL
-network fetches.
+network fetches. `VerifyWith` accepts a signing certificate issued for any
+purpose; to refuse certificates that weren't issued for signing documents
+(for example a time-stamping-only certificate), call
+`s.VerifyWithPolicy(opts, gopdf.SignerPolicy{RequireDocumentSigningEKU: true})`.
 
 Full guides, the complete API tour and the design notes are in the
 **[documentation](https://salvionidigitalsolutions.github.io/gopdf/)**.
