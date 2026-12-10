@@ -1356,13 +1356,24 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 		url   string
 	}
 	var matches []rawMatch
+	// claimed marks the bytes earlier matches took. A match's bytes are
+	// looked at once per pass, and each pass's matches do not overlap one
+	// another, so the checks cost the length of the line: scanning every
+	// earlier match for each candidate cost the square of their number.
+	claimed := make([]bool, len(fullText)+1)
 	overlaps := func(s, e int) bool {
-		for _, m := range matches {
-			if s < m.end && e > m.start {
+		for i := max(s, 0); i < e && i < len(claimed); i++ {
+			if claimed[i] {
 				return true
 			}
 		}
 		return false
+	}
+	add := func(m rawMatch) {
+		matches = append(matches, m)
+		for i := max(m.start, 0); i < m.end && i < len(claimed); i++ {
+			claimed[i] = true
+		}
 	}
 
 	// 1. Explicit http:// and https:// URLs.
@@ -1373,7 +1384,7 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 		if !hasValidHTTPURLHost(cleaned) {
 			continue
 		}
-		matches = append(matches, rawMatch{start: s, end: e, url: normalizeURLScheme(cleaned)})
+		add(rawMatch{start: s, end: e, url: normalizeURLScheme(cleaned)})
 	}
 
 	// 2. Explicit mailto: addresses.
@@ -1388,7 +1399,7 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 		if overlaps(s, e) {
 			continue
 		}
-		matches = append(matches, rawMatch{start: s, end: e, url: "mailto:" + cleaned})
+		add(rawMatch{start: s, end: e, url: "mailto:" + cleaned})
 	}
 
 	// 3. Bare www.example.com/... URLs.
@@ -1399,7 +1410,7 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 		if len(cleaned) <= 4 || overlaps(s, e) {
 			continue
 		}
-		matches = append(matches, rawMatch{start: s, end: e, url: "https://" + cleaned})
+		add(rawMatch{start: s, end: e, url: "https://" + cleaned})
 	}
 
 	// 4. Bare email addresses (name@domain.tld).
@@ -1416,7 +1427,7 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 		if !isValidEmailAddress(tok) || overlaps(s, e) {
 			continue
 		}
-		matches = append(matches, rawMatch{start: s, end: e, url: "mailto:" + tok})
+		add(rawMatch{start: s, end: e, url: "mailto:" + tok})
 	}
 
 	if len(matches) == 0 {
@@ -1425,20 +1436,24 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 
 	sort.Slice(matches, func(i, j int) bool { return matches[i].start < matches[j].start })
 
+	// before[i] is the width of the runs ahead of run i, so a position
+	// is found by binary search: walking the runs from the start for each
+	// match cost the number of runs times the number of matches.
+	before := make([]float64, len(runs)+1)
+	for i, run := range runs {
+		before[i+1] = before[i] + run.width
+	}
 	advanceAt := func(bytePos int) float64 {
-		x := 0.0
-		for _, run := range runs {
-			if bytePos <= run.start {
-				break
-			}
-			if bytePos >= run.end {
-				x += run.width
-			} else {
-				x += run.font.TextWidth(run.text[:bytePos-run.start], fontSize)
-				break
-			}
+		// The first run that ends past bytePos holds it.
+		i := sort.Search(len(runs), func(i int) bool { return runs[i].end > bytePos })
+		if i == len(runs) {
+			return before[len(runs)]
 		}
-		return x
+		run := runs[i]
+		if bytePos <= run.start {
+			return before[i]
+		}
+		return before[i] + run.font.TextWidth(run.text[:bytePos-run.start], fontSize)
 	}
 
 	naturalW := advanceAt(len(fullText))
@@ -1483,6 +1498,9 @@ func detectLinksInConvertedLine(line convLine, fontFor func(fontStyleKey) *Font,
 }
 
 func trimTrailingLinkPunct(s string) string {
+	// The parentheses are counted once: counting them again for each one
+	// stripped cost the square of the URL's length.
+	opens, closes := strings.Count(s, "("), strings.Count(s, ")")
 	for len(s) > 0 {
 		last := s[len(s)-1]
 		switch last {
@@ -1491,8 +1509,9 @@ func trimTrailingLinkPunct(s string) string {
 		case ')':
 			// Keep balanced closing parentheses (e.g. Wikipedia URLs), strip
 			// unmatched sentence-closing parens.
-			if strings.Count(s, ")") > strings.Count(s, "(") {
+			if closes > opens {
 				s = s[:len(s)-1]
+				closes--
 			} else {
 				return s
 			}
