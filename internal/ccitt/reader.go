@@ -247,11 +247,15 @@ func decodeEOL(b *bitReader) error {
 		bitsRead |= bit << (63 - nBitsRead)
 		nBitsRead++
 
-		if nBitsRead < 12 {
-			if bit&1 == 0 {
+		if bit&1 == 0 {
+			// T.4 allows a run of 0 fill bits before an EOL (e.g. TIFF
+			// T4Options bit 2), so accept more than 11 leading zeros. Byte
+			// alignment needs at most 7 extra; 32 keeps the unread below
+			// within the 64-bit buffer (nBits <= nextBitMaxNBits).
+			if nBitsRead < 32 {
 				continue
 			}
-		} else if bit&1 != 0 {
+		} else if nBitsRead >= 12 {
 			return nil
 		}
 

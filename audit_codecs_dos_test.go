@@ -715,7 +715,7 @@ func TestAuditTIFFTileBombPreValidationAndMultiPageBudget(t *testing.T) {
 	}
 
 	// JPEG-in-TIFF chunk with oversized 30000x30000 SOF0 rejected by decodeTIFFJPEGChunk.
-	if _, err := decodeTIFFJPEGChunk(nil, jpgBomb); err == nil {
+	if _, err := decodeTIFFJPEGChunk(nil, jpgBomb, tiffMaxDim, tiffMaxDim); err == nil {
 		t.Fatal("expected error for 30000x30000 JPEG-in-TIFF chunk")
 	}
 

@@ -2,6 +2,8 @@ package gopdf
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/zlib"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -629,7 +631,7 @@ func decodeTIFFIFDWithCap(data []byte, bo binary.ByteOrder, entries map[uint16]t
 							return nil, 0, err
 						}
 						if comp == tiffCompJPEG {
-							jimg, err := decodeTIFFJPEGChunk(jpegTables, raw)
+							jimg, err := decodeTIFFJPEGChunk(jpegTables, raw, tileW, tileH)
 							if err != nil {
 								return nil, 0, err
 							}
@@ -654,7 +656,7 @@ func decodeTIFFIFDWithCap(data []byte, bo binary.ByteOrder, entries map[uint16]t
 						return nil, 0, err
 					}
 					if comp == tiffCompJPEG {
-						jimg, err := decodeTIFFJPEGChunk(jpegTables, raw)
+						jimg, err := decodeTIFFJPEGChunk(jpegTables, raw, tileW, tileH)
 						if err != nil {
 							return nil, 0, err
 						}
@@ -684,7 +686,7 @@ func decodeTIFFIFDWithCap(data []byte, bo binary.ByteOrder, entries map[uint16]t
 						return nil, 0, err
 					}
 					if comp == tiffCompJPEG {
-						jimg, err := decodeTIFFJPEGChunk(jpegTables, raw)
+						jimg, err := decodeTIFFJPEGChunk(jpegTables, raw, imgW, rowsPerStrip)
 						if err != nil {
 							return nil, 0, err
 						}
@@ -708,7 +710,7 @@ func decodeTIFFIFDWithCap(data []byte, bo binary.ByteOrder, entries map[uint16]t
 					return nil, 0, err
 				}
 				if comp == tiffCompJPEG {
-					jimg, err := decodeTIFFJPEGChunk(jpegTables, raw)
+					jimg, err := decodeTIFFJPEGChunk(jpegTables, raw, imgW, rowsPerStrip)
 					if err != nil {
 						return nil, 0, err
 					}
@@ -823,12 +825,25 @@ func decodeBoundedJPEG(data []byte) (image.Image, error) {
 	return jpeg.Decode(bytes.NewReader(data))
 }
 
-func decodeTIFFJPEGChunk(jpegTables, raw []byte) (image.Image, error) {
+// decodeTIFFJPEGChunk decodes one JPEG strip or tile whose JPEG frame may be
+// at most maxW x maxH pixels (the strip/tile size, plus MCU padding slack), so
+// a tiny chunk cannot declare a huge frame that is decoded once per chunk.
+func decodeTIFFJPEGChunk(jpegTables, raw []byte, maxW, maxH int) (image.Image, error) {
+	decode := func(data []byte) (image.Image, error) {
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		if cfg.Width > (maxW+15)&^15 || cfg.Height > (maxH+15)&^15 {
+			return nil, fmt.Errorf("JPEG frame %dx%d exceeds %dx%d strip/tile", cfg.Width, cfg.Height, maxW, maxH)
+		}
+		return decodeBoundedJPEG(data)
+	}
 	stream := combineTIFFJPEGStream(jpegTables, raw)
-	img, err := decodeBoundedJPEG(stream)
+	img, err := decode(stream)
 	if err != nil && len(jpegTables) > 0 {
 		// Fallback in case the strip/tile is already a self-contained JPEG.
-		if img2, err2 := decodeBoundedJPEG(raw); err2 == nil {
+		if img2, err2 := decode(raw); err2 == nil {
 			return img2, nil
 		}
 	}
@@ -907,15 +922,26 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 	}
 	expected := int(expectedU)
 
+	// Like libtiff, bit-reverse the raw strip/tile bytes for FillOrder=2 before
+	// handing them to every codec except CCITT (which handles bit order itself).
+	if fillOrder == 2 && comp != tiffCompCCITT1D && comp != tiffCompCCITTG3 && comp != tiffCompCCITTG4 {
+		n := len(raw)
+		if comp == tiffCompNone && n > expected {
+			n = expected
+		}
+		rev := make([]byte, n)
+		for i := range rev {
+			rev[i] = bits.Reverse8(raw[i])
+		}
+		raw = rev
+	}
+
 	switch comp {
 	case tiffCompNone:
-		out := make([]byte, len(raw))
+		// Only the first expected bytes can ever be used; never copy more (strip
+		// and tile byte ranges may alias a large part of the file).
+		out := make([]byte, min(len(raw), expected))
 		copy(out, raw)
-		if fillOrder == 2 && bps < 8 {
-			for i, b := range out {
-				out[i] = bits.Reverse8(b)
-			}
-		}
 		return out, nil
 
 	case tiffCompCCITT1D:
@@ -969,10 +995,12 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 
 	case tiffCompLZW:
 		// TIFF 6.0 uses MSB-first 8-bit LZW with EarlyChange=1 (identical to PDF).
-		out, err := lzwDecode(raw, 1)
+		// Decoding stops once the block's expected size is reached, so a small
+		// LZW bomb cannot expand past what the block can hold.
+		out, err := lzwDecodeLimit(raw, 1, expected, true)
 		if err != nil {
 			// Fallback to EarlyChange=0 for legacy TIFF 5.0 writers.
-			if out0, err0 := lzwDecode(raw, 0); err0 == nil {
+			if out0, err0 := lzwDecodeLimit(raw, 0, expected, true); err0 == nil {
 				return out0, nil
 			}
 			return nil, fmt.Errorf("LZW decode: %w", err)
@@ -980,7 +1008,7 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 		return out, nil
 
 	case tiffCompDeflate, tiffCompDeflateOld:
-		out, err := flateDecode(raw)
+		out, err := tiffInflate(raw, expected)
 		if err != nil {
 			return nil, fmt.Errorf("Deflate decode: %w", err)
 		}
@@ -992,6 +1020,28 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 	default:
 		return nil, fmt.Errorf("unsupported compression %d", comp)
 	}
+}
+
+// tiffInflate decodes a zlib (or raw deflate) TIFF block, reading at most
+// limit decoded bytes (the block's expected size): bytes beyond it are never
+// used, and stopping there bounds decompression-bomb work per block.
+func tiffInflate(raw []byte, limit int) ([]byte, error) {
+	read := func(r io.Reader) ([]byte, error) {
+		var buf bytes.Buffer
+		n, err := io.Copy(&buf, io.LimitReader(r, int64(limit)))
+		if err != nil && n == 0 {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	if zr, err := zlib.NewReader(bytes.NewReader(raw)); err == nil {
+		out, err := read(zr)
+		if err == nil || len(out) > 0 {
+			return out, nil
+		}
+	}
+	// Some writers emit raw deflate without the zlib wrapper.
+	return read(flate.NewReader(bytes.NewReader(raw)))
 }
 
 func readCCITTStream(raw []byte, order ccitt.Order, sf ccitt.SubFormat, w, h, expected int, opts *ccitt.Options) ([]byte, error) {
@@ -1050,7 +1100,7 @@ func decodeTIFFPackBits(raw []byte, expected int) ([]byte, error) {
 				out = append(out, val)
 			}
 		}
-		if len(out) > maxDecodedStream {
+		if len(out) > expected+128 {
 			return nil, errStreamTooLarge
 		}
 	}
@@ -1621,13 +1671,13 @@ func extractJPEGMetadata(data []byte) (dpi float64, orient uint32) {
 			yd := binary.BigEndian.Uint16(seg[10:12])
 			if units == 1 && (xd > 0 || yd > 0) {
 				if xd > 0 && yd > 0 {
-					dpi = float64(xd+yd) * 0.5
+					dpi = (float64(xd) + float64(yd)) * 0.5
 				} else {
 					dpi = float64(max(int(xd), int(yd)))
 				}
 			} else if units == 2 && (xd > 0 || yd > 0) {
 				if xd > 0 && yd > 0 {
-					dpi = float64(xd+yd) * 0.5 * 2.54
+					dpi = (float64(xd) + float64(yd)) * 0.5 * 2.54
 				} else {
 					dpi = float64(max(int(xd), int(yd))) * 2.54
 				}
