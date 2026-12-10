@@ -254,12 +254,14 @@ func TestBiDiShapeVisualRTLText(t *testing.T) {
 	})
 
 	t.Run("rtl_with_embedded_digits_dates_and_currency", func(t *testing.T) {
-		// "السعر $12.50 ريال" -> visual keeps "$12.50" strictly LTR between reversed RTL words.
+		// "السعر $12.50 ريال": after Arabic letters the number is an Arabic
+		// number (UAX #9 W2), so "$" is neutral and takes the right-to-left
+		// side: "12.50$", as FriBidi and every UAX #9 renderer lay it out.
 		vis, isRTL := shapeVisualRTLText("السعر $12.50 ريال", nil)
 		if !isRTL {
 			t.Fatal("expected isRTL=true")
 		}
-		want := reverseRunesStr(shapeArabicWord("ريال")) + " $12.50 " + reverseRunesStr(shapeArabicWord("السعر"))
+		want := reverseRunesStr(shapeArabicWord("ريال")) + " 12.50$ " + reverseRunesStr(shapeArabicWord("السعر"))
 		if vis != want {
 			t.Errorf("got %q (%U), want %q (%U)", vis, []rune(vis), want, []rune(want))
 		}
@@ -269,7 +271,9 @@ func TestBiDiShapeVisualRTLText(t *testing.T) {
 		if !isRTLDate {
 			t.Fatal("expected isRTL=true")
 		}
-		wantDate := "2026-12-06 " + reverseRunesStr(shapeArabicWord("تاريخ"))
+		// The hyphens between Arabic numbers are neutral (W4 joins only
+		// European numbers), so the parts are laid out right to left.
+		wantDate := "06-12-2026 " + reverseRunesStr(shapeArabicWord("تاريخ"))
 		if visDate != wantDate {
 			t.Errorf("date got %q, want %q", visDate, wantDate)
 		}

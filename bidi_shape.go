@@ -736,7 +736,10 @@ func reorderBiDiParagraph(s string, dir Direction) string {
 		c := classifyBidi(r)
 		origClasses[i] = c
 		classes[i] = c
-		if c == bcR || c == bcAL || c == bcBN {
+		// Arabic numbers count too: in "١٢ - ٣٤" the neutral between
+		// them resolves right-to-left, so the line does not keep its
+		// logical order, and lines of them were returned unchanged.
+		if c == bcR || c == bcAL || c == bcBN || c == bcAN {
 			hasRTL = true
 		}
 	}
@@ -1148,6 +1151,22 @@ func reorderBiDiParagraph(s string, dir Direction) string {
 		}
 		if levels[i] > maxLevel {
 			maxLevel = levels[i]
+		}
+	}
+
+	// L1: segment separators, and whitespace before one or at the end of
+	// the line, take the paragraph level. Without it a tab took the level
+	// of the text around it, and runs on either side of it were reversed
+	// together across it.
+	trailing := true
+	for i := n - 1; i >= 0; i-- {
+		switch {
+		case isBidiSegmentSeparator(runes[i]):
+			levels[i], trailing = baseLevel, true
+		case trailing && (isBidiL1Space(runes[i]) || origClasses[i] == bcBN):
+			levels[i] = baseLevel
+		default:
+			trailing = false
 		}
 	}
 

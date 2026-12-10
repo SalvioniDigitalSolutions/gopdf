@@ -338,6 +338,38 @@ func containsStrongRTL(s string) bool {
 	return false
 }
 
+// isBidiSegmentSeparator reports a UAX #9 segment separator (class S).
+func isBidiSegmentSeparator(r rune) bool {
+	return r == '\t' || r == 0x0B || r == 0x1F
+}
+
+// isBidiL1Space reports whitespace (class WS) and the explicit and
+// isolate formatting characters, which rule L1 returns to the paragraph
+// level before a segment separator and at the end of a line.
+func isBidiL1Space(r rune) bool {
+	switch {
+	case r == ' ', r == '\f', r == 0x1680, r == 0x2028, r == 0x205F, r == 0x3000,
+		r >= 0x2000 && r <= 0x200A,
+		r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069:
+		return true
+	}
+	return false
+}
+
+// needsBidiReorder reports whether s may be laid out other than in its
+// logical order: it holds right-to-left letters or Arabic-Indic digits.
+// Digits alone are enough: "١٢ - ٣٤" shows as "٣٤ - ١٢" (UAX #9 W and N
+// rules take the neutral between two Arabic numbers as right-to-left),
+// and lines of digits were left in logical order.
+func needsBidiReorder(s string) bool {
+	for _, r := range s {
+		if isStrongRTLRune(r) || classifyBidiRune(r) == bidiAN {
+			return true
+		}
+	}
+	return false
+}
+
 func mirrorRTLBracket(r rune) rune {
 	switch r {
 	case '(':
@@ -425,7 +457,7 @@ type bidiCluster struct {
 // Callers should keep the original logical string s for /ActualText and
 // programmatic exports.
 func shapeVisualRTLText(s string, fontHasRune func(rune) bool) (visual string, isRTL bool) {
-	if s == "" || !containsStrongRTL(s) {
+	if s == "" || !needsBidiReorder(s) {
 		return s, false
 	}
 
@@ -467,9 +499,34 @@ func shapeVisualRTLText(s string, fontHasRune func(rune) bool) (visual string, i
 	}
 baseFound:
 
-	// Weak type resolution (UAX #9 W4, W5, W2, W3, W6, W7).
-	// Run W4/W5 before W2 so numeric tokens like "2026-12-06", "$12.50", and
-	// "50%" remain cohesive LTR runs inside Arabic RTL sentences.
+	// Weak type resolution (UAX #9 W2-W7, in order; W1 is the clustering
+	// of marks above). W4 and W5 ran before W2, which kept "15%", "$12.50"
+	// and "2026-12-06" together after Arabic letters, where the scan, set
+	// by software that follows UAX #9, shows "%15", "12.50$" and
+	// "06-12-2026": the converted text then disagreed with its image.
+	//
+	// W2 & W3: EN after AL becomes AN; AL becomes R.
+	lastStrong := bidiL
+	if baseLevel == 1 {
+		lastStrong = bidiR
+	}
+	for i := range clusters {
+		switch clusters[i].class {
+		case bidiL, bidiR, bidiAL:
+			lastStrong = clusters[i].class
+		case bidiEN:
+			if lastStrong == bidiAL {
+				clusters[i].class = bidiAN
+			}
+		}
+	}
+	for i := range clusters {
+		if clusters[i].class == bidiAL {
+			clusters[i].class = bidiR
+		}
+	}
+	// W4: a single separator between two numbers of the same kind joins
+	// them.
 	for i := 1; i < len(clusters)-1; i++ {
 		c := clusters[i].class
 		prev, next := clusters[i-1].class, clusters[i+1].class
@@ -501,25 +558,9 @@ baseFound:
 		}
 		i = j - 1
 	}
-	// W2 & W3: EN after AL becomes AN; AL becomes R.
-	lastStrong := bidiL
-	if baseLevel == 1 {
-		lastStrong = bidiR
-	}
+	// W6: remaining separators and terminators are neutral.
 	for i := range clusters {
 		switch clusters[i].class {
-		case bidiL, bidiR, bidiAL:
-			lastStrong = clusters[i].class
-		case bidiEN:
-			if lastStrong == bidiAL {
-				clusters[i].class = bidiAN
-			}
-		}
-	}
-	for i := range clusters {
-		switch clusters[i].class {
-		case bidiAL:
-			clusters[i].class = bidiR
 		case bidiES, bidiET, bidiCS:
 			clusters[i].class = bidiN
 		}
@@ -607,6 +648,21 @@ baseFound:
 		}
 	}
 
+	// L1: segment separators, and whitespace before one or at the end of
+	// the line, take the paragraph level.
+	trailing := true
+	for i := len(clusters) - 1; i >= 0; i-- {
+		r := clusters[i].runes[0]
+		switch {
+		case isBidiSegmentSeparator(r):
+			clusters[i].level, trailing = baseLevel, true
+		case trailing && isBidiL1Space(r):
+			clusters[i].level = baseLevel
+		default:
+			trailing = false
+		}
+	}
+
 	// Mirror paired brackets at odd (RTL) levels (UAX #9 L4).
 	for i := range clusters {
 		if clusters[i].level&1 == 1 {
@@ -639,7 +695,10 @@ baseFound:
 			b.WriteRune(r)
 		}
 	}
-	return b.String(), true
+	// Arabic-Indic digits alone are reordered only when neutrals between
+	// them move: a bare number is not right-to-left text.
+	visual = b.String()
+	return visual, containsStrongRTL(s) || visual != shaped
 }
 
 // resolveScanBracketPairs applies UAX #9 N0 to a line at one embedding

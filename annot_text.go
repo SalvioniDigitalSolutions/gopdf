@@ -59,7 +59,7 @@ func extractAppearanceText(r *Reader, stm *rawStream) string {
 	}
 	ex := &textExtractor{r: r, lastY: math.Inf(1), visited: make(map[Ref]bool)}
 	ex.run(data, res, identityMatrix, 0)
-	return ex.sb.String()
+	return ex.text()
 }
 
 // appearanceStreams collects the streams an annotation's /AP holds. The

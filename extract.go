@@ -49,7 +49,7 @@ func (r *Reader) PageTextWithOptions(index int, opts ExtractOpts) (string, error
 	}
 	ex := &textExtractor{r: r, opts: opts, lastY: math.Inf(1), visited: make(map[Ref]bool)}
 	ex.run(content, pi.resources, identityMatrix, 0)
-	return ex.sb.String(), nil
+	return ex.text(), nil
 }
 
 // pageMCIDText extracts the decoded text for every marked-content ID (/MCID)
@@ -120,6 +120,20 @@ type textExtractor struct {
 	patterns   map[*rawStream]bool
 	totalBytes int
 	formCalls  int
+	// pieces and logical record, outside MCID mode, where in sb each run
+	// of glyphs starts and which ranges hold text already in reading
+	// order, for text() to put right-to-left lines in reading order.
+	pieces  []extractPiece
+	logical [][2]int
+}
+
+// extractPiece is a run of glyphs one text-showing operator wrote to the
+// page text, starting at byte off.
+type extractPiece struct {
+	off int
+	// rtl: the run holds right-to-left letters. backward: it was placed
+	// before the run ahead of it on the same line, to its left.
+	rtl, backward bool
 }
 
 const (
@@ -187,8 +201,9 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 	// "q /F2 9 Tf ... Q" must leave the font it found.
 	fontSize, charSpacing, wordSpacing := 0.0, 0.0, 0.0
 	horizScale := 1.0
-	// penPos is where the last string left the pen, on the page.
-	penPos := [2]float64{}
+	// penPos is where the last string left the pen, on the page, and
+	// showStart where it began.
+	penPos, showStart := [2]float64{}, [2]float64{}
 
 	type saved struct {
 		ctm                              matrix
@@ -297,6 +312,10 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 			if sep != 0 {
 				ex.writeByteBounded(dst, sep)
 			}
+			if !ex.mcidMode {
+				// /ReversedChars text is put back in reading order here.
+				ex.logical = append(ex.logical, [2]int{dst.Len(), dst.Len() + len(revStr)})
+			}
 			dst.WriteString(revStr)
 		}
 		ex.started = true
@@ -371,6 +390,17 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 					}
 				} else {
 					ex.writeBounded(dst, top.spanLead)
+					if !ex.mcidMode {
+						// /ActualText for one glyph (a ligature) is read
+						// with the glyphs around it, in screen order, as
+						// Poppler reads it; for several, it is the
+						// producer's reading of them.
+						if usedActual && top.spanCodes > 1 && utf8.RuneCountInString(text) > 1 {
+							ex.logical = append(ex.logical, [2]int{dst.Len(), dst.Len() + len(text)})
+						} else {
+							ex.pieces = append(ex.pieces, extractPiece{off: dst.Len(), rtl: containsStrongRTL(text)})
+						}
+					}
 					dst.WriteString(text)
 				}
 				ex.started = true
@@ -463,12 +493,34 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 					}
 					ex.writeBounded(&rev.revBuf, text)
 				} else {
+					newLine := false
+					rtl := containsStrongRTL(text)
+					backward := dstStarted && along < -0.5*fontSize*scale
+					gap := along
+					if rtl && backward {
+						// Right-to-left words set one by one go leftwards:
+						// the gap is from this word's end to where the
+						// last began.
+						gap = (showStart[0]-x)*ux + (showStart[1]-y)*uy - width*scale
+					}
 					switch {
 					case dstStarted && math.Abs(across) > 0.5:
 						ex.writeByteBounded(dst, '\n')
-					case dstStarted && needsSpace(dst.String(), text, along,
+						newLine = true
+					case dstStarted && needsSpace(dst.String(), text, gap,
 						cur.spaceWidth(fontSize, horizScale)*scale):
 						ex.writeByteBounded(dst, ' ')
+					}
+					if !ex.mcidMode {
+						// A glyph that stands for several characters (a
+						// lam-alef ligature) is read with the glyphs around
+						// it, in screen order, as Poppler reads it and as
+						// this package's ToUnicode maps write it.
+						ex.pieces = append(ex.pieces, extractPiece{
+							off:      dst.Len(),
+							rtl:      rtl,
+							backward: backward && !newLine,
+						})
 					}
 					ex.writeBounded(dst, text)
 				}
@@ -478,6 +530,7 @@ func (ex *textExtractor) run(content []byte, resources any, base matrix, depth i
 		}
 		advancePen(width)
 		penPos = [2]float64{x + width*scale*ux, y + width*scale*uy}
+		showStart = [2]float64{x, y}
 	}
 
 	p := &parser{data: content}

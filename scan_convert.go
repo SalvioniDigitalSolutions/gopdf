@@ -4020,7 +4020,7 @@ func emitConvertedLineTagged(doc *Document, p *Page, fm *scanFontManager,
 	// BiDi reordering to the emitted PDF glyphs while keeping logical Unicode
 	// intact in /ActualText, Blocks, and programmatic exports.
 	fullLogical := linePlainText(line)
-	if shapeBiDi && len(scriptByWord) == 0 && containsStrongRTL(fullLogical) {
+	if shapeBiDi && len(scriptByWord) == 0 && needsBidiReorder(fullLogical) {
 		uniformStyle := true
 		baseStyle := line.spans[0].style
 		baseColor := line.spans[0].color
