@@ -1818,6 +1818,14 @@ func decodeDataMatrixPayload(data []byte) (string, bool) {
 		case modeEDIFACT:
 			for pos < len(data) {
 				rem := len(data) - pos
+				if rem <= 2 {
+					// ISO/IEC 16022 §5.2.8.2: with one or two codewords
+					// left, the encoder returns to ASCII without an
+					// unlatch, so what remains is read as ASCII (as
+					// ZXing reads it).
+					mode = modeASCII
+					break
+				}
 				nBytes := min(3, rem)
 				var bits24 uint32
 				for i := 0; i < nBytes; i++ {

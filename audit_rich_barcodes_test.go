@@ -490,8 +490,10 @@ func TestAuditDataMatrixEDIFACT3BytePackingAndUnlatch(t *testing.T) {
 		{"UnlatchAt2PlusASCII", "AB", true, "xyz", "ABxyz"},
 		{"UnlatchAt3PlusASCII", "ABC", true, "xyz", "ABCxyz"},
 		{"MultiGroupThenUnlatchAt1", "TEST1", true, "ok", "TEST1ok"},
-		{"Truncated1ByteEnd", "Z", false, "", "Z"},
-		{"Truncated2BytesEnd", "XY", false, "", "XY"},
+		// ISO/IEC 16022 §5.2.8.2: one or two codewords left after an
+		// EDIFACT group are ASCII, with no unlatch.
+		{"ASCIITail1NoUnlatch", "ABCD", false, "Z", "ABCDZ"},
+		{"ASCIITail2NoUnlatch", "ABCD", false, "XY", "ABCDXY"},
 	}
 
 	for _, tc := range cases {
