@@ -515,10 +515,13 @@ func xmpElementOrAttr(text, name string) string {
 			break
 		}
 		after := rest[gt+1:]
-		if end := strings.Index(after, closeTag); end >= 0 {
-			return unescapeXML(strings.TrimSpace(after[:end]))
+		end := strings.Index(after, closeTag)
+		if end < 0 {
+			// Every later candidate lies inside after, so no closing tag
+			// can follow one either; rescanning would be quadratic.
+			break
 		}
-		search = after
+		return unescapeXML(strings.TrimSpace(after[:end]))
 	}
 	return strings.TrimSpace(xmpValue(text, name))
 }

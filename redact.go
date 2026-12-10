@@ -119,6 +119,13 @@ type Redactor struct {
 	removedText  []string
 	partialPaths int
 	err          error
+
+	// Forms a page rewrote as its own copy (see planPage): the splices
+	// every page made to each original, the original's decoded stream,
+	// and which originals some page still draws unchanged.
+	formSplices map[int][]splice
+	formBase    map[int]*rawStream
+	formKept    map[int]bool
 }
 
 // Redact opens a document for redaction.
@@ -587,6 +594,29 @@ func dropFilespec(r *Reader, rw *rewriter, v any) {
 	}
 }
 
+// settleCopiedForms deals with the originals of the forms pages rewrote
+// as copies. Every page that draws such a form now draws its own copy,
+// but the original can still be reachable — from a resource dictionary
+// several pages share, say, where a page that never draws it names it —
+// and it is written out with everything the redaction took from the
+// copies. Where no page draws the original unchanged any more, it is
+// replaced by its content less every cut any page made to it, or dropped
+// when those cuts cannot be combined.
+func (rd *Redactor) settleCopiedForms() {
+	for num, cuts := range rd.formSplices {
+		if rd.formKept[num] {
+			continue
+		}
+		base := rd.formBase[num]
+		data, err := applySplices(base.data, dedupSplices(cuts))
+		if err != nil {
+			rd.rw.drop[num] = true
+			continue
+		}
+		rd.rw.replace[num] = compressedStreamWith(cloneDict(base.dict), data)
+	}
+}
+
 func (rd *Redactor) newObject(v any) Ref {
 	num := rd.nextNum
 	rd.nextNum++
@@ -613,6 +643,7 @@ func (rd *Redactor) buildPlan() error {
 			return fmt.Errorf("gopdf: redacting page %d: %w", page, err)
 		}
 	}
+	rd.settleCopiedForms()
 	if err := rd.planImages(byImage); err != nil {
 		return err
 	}
@@ -878,6 +909,14 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		formStates[ref] = st
 		if len(allSplices) > 0 {
 			remap[ref.Num] = rd.newObject(compressedStreamWith(st.dict, st.data))
+			if rd.formSplices == nil {
+				rd.formSplices = make(map[int][]splice)
+				rd.formBase = make(map[int]*rawStream)
+			}
+			rd.formSplices[ref.Num] = append(rd.formSplices[ref.Num], allSplices...)
+			if rd.formBase[ref.Num] == nil {
+				rd.formBase[ref.Num] = &rawStream{dict: cloneDict(stm.dict), data: list[0].content}
+			}
 		}
 	}
 	// Propagate remapped child form/pattern refs upward into enclosing forms.
@@ -907,6 +946,14 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	if len(remap) > 0 {
 		if newRes, ch := remapResources(rd.r, curRes, remap); ch {
 			pageDict["Resources"] = newRes
+		}
+	}
+	for ref := range claimed {
+		if _, copied := remap[ref.Num]; !copied {
+			if rd.formKept == nil {
+				rd.formKept = make(map[int]bool)
+			}
+			rd.formKept[ref.Num] = true
 		}
 	}
 

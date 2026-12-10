@@ -243,6 +243,61 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 		}
 	}
 
+	// Document-open objects (ISO 32000-1 §F.3.4 Part 4): everything reachable
+	// from the catalog's /ViewerPreferences, /PageMode, /Threads, /OpenAction
+	// and /AcroForm belongs right after the catalog, not to any page. Widget
+	// annotations are reachable both from /AcroForm and from a page's
+	// /Annots; counting them as page objects makes the page offset and
+	// shared object hint tables disagree with the file's real layout.
+	var part4OldNums []int
+	part4Set := make(map[int]bool)
+	{
+		var queue []any
+		for _, k := range []Name{"ViewerPreferences", "PageMode", "Threads", "OpenAction", "AcroForm"} {
+			if v, ok := rootDict[k]; ok {
+				queue = append(queue, v)
+			}
+		}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			switch t := cur.(type) {
+			case Ref:
+				if t.Num <= 0 || part4Set[t.Num] || t.Num == rootRef.Num || t.Num == infoOldNum ||
+					pageObjSet[t.Num] || pagesTreeSet[t.Num] || outlineSet[t.Num] {
+					continue
+				}
+				obj, err := getObj(t.Num)
+				if err != nil || obj == nil {
+					continue
+				}
+				if d, ok := obj.(Dict); ok {
+					if typ, ok := r.resolve(d["Type"]).(Name); ok && (typ == "Page" || typ == "Pages" || typ == "Catalog") {
+						continue
+					}
+				}
+				part4Set[t.Num] = true
+				part4OldNums = append(part4OldNums, t.Num)
+				queue = append(queue, obj)
+			case Dict:
+				for _, k := range sortedKeys(t) {
+					queue = append(queue, t[k])
+				}
+			case Array:
+				queue = append(queue, []any(t)...)
+			case *rawStream:
+				for _, k := range sortedKeys(t.dict) {
+					if k != "Length" {
+						queue = append(queue, t.dict[k])
+					}
+				}
+			}
+		}
+		for n := range part4Set {
+			stopSet[n] = true
+		}
+	}
+
 	// Trace per-page rendering dependencies (Contents, Resources, Annots, etc.).
 	pageDeps := make([][]int, numPages)
 	pageDepSets := make([]map[int]bool, numPages)
@@ -341,6 +396,9 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	//   Object hintObjNum (Size-1): Part 5 — Primary Hint Stream (/Type /Hint)
 	firstPageGroupOldSet := make(map[int]bool, len(pageDeps[0])+len(outlineOldNums)+2)
 	firstPageGroupOldSet[rootRef.Num] = true
+	for n := range part4Set {
+		firstPageGroupOldSet[n] = true
+	}
 	part6OldNums := make([]int, 0, len(pageDeps[0])+len(outlineOldNums)+1)
 	part6OldNums = append(part6OldNums, pageOldNums[0])
 	firstPageGroupOldSet[pageOldNums[0]] = true
@@ -473,6 +531,12 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	oldToNew[rootRef.Num] = catObjNum
 	newToOld[catObjNum] = rootRef.Num
 
+	// Part 4 (continued): document-open objects follow the catalog.
+	part4NewNums := make([]int, 0, len(part4OldNums))
+	for _, oldNum := range part4OldNums {
+		part4NewNums = append(part4NewNums, assign(oldNum))
+	}
+
 	// Part 6: Page 0 dict + all Page 0 dependencies (+ Outlines when /PageMode /UseOutlines).
 	part6NewNums := make([]int, 0, len(part6OldNums))
 	for _, oldNum := range part6OldNums {
@@ -603,6 +667,10 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	// Part 4: Catalog (Object 2).
 	offs[catObjNum] = cursor
 	cursor += int64(len(objBytes[catObjNum]))
+	for _, n := range part4NewNums {
+		offs[n] = cursor
+		cursor += int64(len(objBytes[n]))
+	}
 
 	// Part 6: First page (Page 0) + all Page 0 dependencies.
 	for _, n := range part6NewNums {
@@ -816,6 +884,9 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	out.Write(linDictFinal)
 	out.Write(firstXrefFinal)
 	out.Write(objBytes[catObjNum])
+	for _, n := range part4NewNums {
+		out.Write(objBytes[n])
+	}
 	for _, n := range part6NewNums {
 		out.Write(objBytes[n])
 	}
