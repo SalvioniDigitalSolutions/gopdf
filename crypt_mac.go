@@ -74,8 +74,8 @@ func (r *Reader) HasMAC() bool {
 
 // MACRequired reports whether the document's /Encrypt dictionary mandates
 // ISO/TS 32004:2024 MAC integrity protection (V>=5 with permission bit 13
-// cleared to 0 in /P or authenticated public-key recipient permissions, or
-// /KDFSalt present).
+// cleared to 0 in /P, in the bits authenticated by /Perms, or in authenticated
+// public-key recipient permissions, or /KDFSalt present).
 func (r *Reader) MACRequired() bool {
 	enc, ok := r.resolve(r.trailer["Encrypt"]).(Dict)
 	if !ok {
@@ -89,6 +89,10 @@ func (r *Reader) MACRequired() bool {
 		return true
 	}
 	if r.crypt != nil && r.crypt.hasRecipPerms && (r.crypt.recipPerms&(1<<12)) == 0 {
+		return true
+	}
+	// The bits authenticated by /Perms win over an edited /P.
+	if r.crypt != nil && r.crypt.hasPermsP && (r.crypt.permsP&(1<<12)) == 0 {
 		return true
 	}
 	if pVal, ok := toInt(r.resolve(enc["P"])); ok {

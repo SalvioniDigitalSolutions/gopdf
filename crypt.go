@@ -84,6 +84,9 @@ type stdCrypt struct {
 	eff             cryptMethod          // /EFF embedded-file crypt filter (defaults to stmF)
 	encryptMetadata bool                 // /EncryptMetadata (default true)
 	permsVerified   bool                 // true when R>=5 /Perms decrypted and matched /P + /EncryptMetadata
+	permsP          uint32               // authenticated permission bits decrypted from R>=5 /Perms
+	hasPermsP       bool                 // true when permsP was decrypted from a well-formed /Perms
+	permsMismatch   error                // non-nil when a well-formed /Perms disagrees with /P or /EncryptMetadata
 	filters         map[Name]cryptMethod // named crypt filters from /CF (plus Identity)
 	encDict         Dict                 // the /Encrypt dictionary (written verbatim, never encrypted)
 	id              []byte
@@ -235,10 +238,22 @@ func (r *Reader) newStdCrypt(enc Dict, password string) (*stdCrypt, error) {
 		if !hasP || !ok || len(permsStr) != 16 {
 			return nil, ErrPermsTampered
 		}
-		if err := verifyV5Perms(key, []byte(permsStr), int32(pVal), encryptMetadata); err != nil {
+		gotP, gotMeta, err := decodeV5Perms(key, []byte(permsStr))
+		if err != nil {
 			return nil, err
 		}
-		c.permsVerified = true
+		c.permsP, c.hasPermsP = uint32(gotP), true
+		// A well-formed /Perms that disagrees with /P or /EncryptMetadata
+		// does not stop the file from opening (other readers only warn);
+		// PermissionsVerified reports false, PermissionsMismatch says why, and
+		// MACRequired also honours the authenticated bits so editing /P
+		// cannot switch off a required MAC.
+		if gotP != int32(pVal) || gotMeta != encryptMetadata {
+			c.permsMismatch = fmt.Errorf("%w: /Perms holds P=%d EncryptMetadata=%t, the dictionary has P=%d EncryptMetadata=%t",
+				ErrPermsTampered, gotP, gotMeta, int32(pVal), encryptMetadata)
+		} else {
+			c.permsVerified = true
+		}
 		return c, nil
 	}
 
@@ -718,36 +733,61 @@ func (d *Document) EncryptEmbeddedFilesOnly(userPassword, ownerPassword string, 
 // verifyV5Perms validates the 16-byte AES-256 ECB-encrypted /Perms entry per
 // ISO 32000-2 §7.6.4.3.3 Algorithm 2.A step (d).
 func verifyV5Perms(fileKey, perms []byte, wantP int32, wantEncryptMeta bool) error {
-	if len(fileKey) != 32 || len(perms) != 16 {
-		return ErrPermsTampered
-	}
-	block, err := aes.NewCipher(fileKey)
+	gotP, gotMeta, err := decodeV5Perms(fileKey, perms)
 	if err != nil {
 		return err
 	}
-	var dec [16]byte
-	block.Decrypt(dec[:], perms[:16])
-	if dec[4] != 0xFF || dec[5] != 0xFF || dec[6] != 0xFF || dec[7] != 0xFF {
-		return ErrPermsTampered
-	}
-	if dec[9] != 'a' || dec[10] != 'd' || dec[11] != 'b' {
-		return ErrPermsTampered
-	}
-	gotP := int32(binary.LittleEndian.Uint32(dec[0:4]))
-	if gotP != wantP {
-		return ErrPermsTampered
-	}
-	gotMeta := dec[8] == 'T'
-	if (dec[8] != 'T' && dec[8] != 'F') || gotMeta != wantEncryptMeta {
+	if gotP != wantP || gotMeta != wantEncryptMeta {
 		return ErrPermsTampered
 	}
 	return nil
 }
 
+// decodeV5Perms decrypts the 16-byte /Perms entry and returns the permission
+// bits and EncryptMetadata flag it authenticates. It fails with
+// ErrPermsTampered when the block is not a well-formed /Perms value (wrong
+// size, or the 0xFFFFFFFF filler, T/F flag or "adb" marker is missing).
+func decodeV5Perms(fileKey, perms []byte) (int32, bool, error) {
+	if len(fileKey) != 32 || len(perms) != 16 {
+		return 0, false, ErrPermsTampered
+	}
+	block, err := aes.NewCipher(fileKey)
+	if err != nil {
+		return 0, false, err
+	}
+	var dec [16]byte
+	block.Decrypt(dec[:], perms[:16])
+	if dec[4] != 0xFF || dec[5] != 0xFF || dec[6] != 0xFF || dec[7] != 0xFF {
+		return 0, false, ErrPermsTampered
+	}
+	if dec[9] != 'a' || dec[10] != 'd' || dec[11] != 'b' {
+		return 0, false, ErrPermsTampered
+	}
+	if dec[8] != 'T' && dec[8] != 'F' {
+		return 0, false, ErrPermsTampered
+	}
+	return int32(binary.LittleEndian.Uint32(dec[0:4])), dec[8] == 'T', nil
+}
+
 // PermissionsVerified reports whether an AES-256 (R=5/6) encrypted document's
 // /Perms entry was cryptographically verified against /P and /EncryptMetadata.
+// It is false for a file that opened although its /Perms disagrees with /P;
+// PermissionsMismatch then describes the disagreement.
 func (r *Reader) PermissionsVerified() bool {
 	return r.crypt != nil && r.crypt.permsVerified
+}
+
+// PermissionsMismatch returns a non-nil error, wrapping ErrPermsTampered, when
+// an AES-256 (R=5/6) document's /Perms entry is well formed but disagrees
+// with /P or /EncryptMetadata. Such a file still opens, as it does in other
+// readers, but its /P may have been edited after encryption: trust the
+// permissions only when PermissionsVerified reports true. A missing or
+// malformed /Perms still refuses to open with ErrPermsTampered.
+func (r *Reader) PermissionsMismatch() error {
+	if r.crypt == nil {
+		return nil
+	}
+	return r.crypt.permsMismatch
 }
 
 // encryptSetup holds the requested encryption parameters until save time,
