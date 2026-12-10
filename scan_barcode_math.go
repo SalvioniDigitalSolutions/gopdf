@@ -3278,7 +3278,7 @@ func detectMathFormulasContext(ctx context.Context, img *image.NRGBA, blocks []C
 }
 
 func classifyMathBlock(img *image.NRGBA, blk ConvertedBlock, txt string, pageW, pageH float64) (isMath bool, isDisplay bool) {
-	strongOps, weakOps, greekCount, supSubCount, nonSpace, proseWords, totalWords := analyzeMathTokens(txt)
+	strongOps, weakOps, greekCount, supSubCount, nonSpace, proseWords, totalWords, proseChars := analyzeMathTokensProse(txt)
 	if nonSpace == 0 {
 		return false, false
 	}
@@ -3324,6 +3324,14 @@ func classifyMathBlock(img *image.NRGBA, blk ConvertedBlock, txt string, pageW, 
 		score += 3
 	}
 
+	// Words with no operator, equals sign, power or subscript are text: a
+	// heading ("公司年度报告") or a form label ("Sailing") whose strokes or
+	// underline looked like a fraction bar was exported as a formula.
+	if proseWords > 0 && proseChars*4 >= nonSpace*3 && strongOps == 0 && supSubCount == 0 &&
+		!hasEq && !hasFuncEq && !hasPowSub && !hasEqNum {
+		return false, false
+	}
+
 	// Stacked fraction-bar ink heuristic on the rendered page image.
 	hasFracBar := false
 	if img != nil && pageW > 0 && pageH > 0 && blk.W > 0 && blk.H > 0 && !blk.InTable && blk.Lines <= 4 && proseWords <= 6 {
@@ -3361,6 +3369,19 @@ func classifyMathBlock(img *image.NRGBA, blk ConvertedBlock, txt string, pageW, 
 }
 
 func analyzeMathTokens(txt string) (strongOps, weakOps, greekCount, supSubCount, nonSpace, proseWords, totalWords int) {
+	strongOps, weakOps, greekCount, supSubCount, nonSpace, proseWords, totalWords, _ = analyzeMathTokensProse(txt)
+	return
+}
+
+// analyzeMathTokensProse is analyzeMathTokens that also returns how many
+// characters belong to prose words.
+//
+// A prose word is three or more letters of one script, or two or more
+// CJK characters, and not a function name such as "sin". Greek letters
+// count as math only outside prose words: a Greek sentence is prose, and
+// its letters made Greek headings and paragraphs come out as formulas
+// (Markdown "$$ Ε\tau ή\sigma \iota \alpha $$").
+func analyzeMathTokensProse(txt string) (strongOps, weakOps, greekCount, supSubCount, nonSpace, proseWords, totalWords, proseChars int) {
 	for _, r := range txt {
 		if unicode.IsSpace(r) {
 			continue
@@ -3371,8 +3392,6 @@ func analyzeMathTokens(txt string) (strongOps, weakOps, greekCount, supSubCount,
 			strongOps++
 		case isWeakMathOp(r):
 			weakOps++
-		case isGreekMathLetter(r):
-			greekCount++
 		case isUnicodeSupSub(r):
 			supSubCount++
 		}
@@ -3381,25 +3400,83 @@ func analyzeMathTokens(txt string) (strongOps, weakOps, greekCount, supSubCount,
 	fields := strings.Fields(txt)
 	totalWords = len(fields)
 	for _, f := range fields {
-		clean := strings.Trim(f, ".,;:!?()[]{}\"'")
-		if len(clean) < 3 {
-			continue
-		}
-		if reMathFuncName.MatchString(clean) {
-			continue
-		}
-		allASCIIAlpha := true
-		for _, r := range clean {
-			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
-				allASCIIAlpha = false
-				break
+		clean := strings.Trim(f, ".,;:!?()[]{}\"'«»“”„·、。，：；！？（）")
+		n, ok := proseWordLetters(clean)
+		if ok && !reMathFuncName.MatchString(clean) {
+			proseChars += n
+			if c := cjkLetters(clean); c >= 2 {
+				proseWords += (c + 1) / 2
+			} else {
+				proseWords++
 			}
+			continue
 		}
-		if allASCIIAlpha {
-			proseWords++
+		for _, r := range f {
+			if isGreekMathLetter(r) {
+				greekCount++
+			}
 		}
 	}
 	return
+}
+
+// proseWordLetters reports whether w is a prose word and how many letters
+// it has: three or more letters of a single script, or two or more CJK
+// characters.
+func proseWordLetters(w string) (int, bool) {
+	n := 0
+	var script *unicode.RangeTable
+	for _, r := range w {
+		if !unicode.IsLetter(r) && !unicode.Is(unicode.Mn, r) {
+			return 0, false
+		}
+		if unicode.Is(unicode.Mn, r) {
+			continue
+		}
+		n++
+		s := letterScript(r)
+		if s == nil {
+			return 0, false
+		}
+		if script == nil {
+			script = s
+		} else if script != s && !(isCJKScript(script) && isCJKScript(s)) {
+			return 0, false
+		}
+	}
+	if script != nil && isCJKScript(script) {
+		return n, n >= 2
+	}
+	return n, n >= 3
+}
+
+var proseScripts = []*unicode.RangeTable{
+	unicode.Latin, unicode.Greek, unicode.Cyrillic, unicode.Arabic, unicode.Hebrew,
+	unicode.Devanagari, unicode.Thai, unicode.Armenian, unicode.Georgian,
+	unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul,
+}
+
+func letterScript(r rune) *unicode.RangeTable {
+	for _, s := range proseScripts {
+		if unicode.Is(s, r) {
+			return s
+		}
+	}
+	return nil
+}
+
+func isCJKScript(s *unicode.RangeTable) bool {
+	return s == unicode.Han || s == unicode.Hiragana || s == unicode.Katakana || s == unicode.Hangul
+}
+
+func cjkLetters(w string) int {
+	n := 0
+	for _, r := range w {
+		if s := letterScript(r); s != nil && isCJKScript(s) {
+			n++
+		}
+	}
+	return n
 }
 
 func isStrongMathOp(r rune) bool {
