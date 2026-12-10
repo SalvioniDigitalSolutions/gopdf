@@ -560,6 +560,74 @@ func suppressBleedThrough(src *image.NRGBA, bg [3]uint8) (*image.NRGBA, int) {
 		return src, 0
 	}
 
+	// Bleed-through ghosts are thin reverse-side strokes sitting on paper.
+	// Ghost-candidate components containing a pixel with no paper pixel within
+	// ghostSolidR are solid gray content (grayscale photos, shaded table cells,
+	// tinted sidebars) and must be preserved rather than erased to paper.
+	const ghostSolidR = 8
+	ps := w + 1
+	paperPS := make([]int32, (h+1)*ps)
+	for y := 0; y < h; y++ {
+		var acc int32
+		lRow := y * w
+		cur := (y + 1) * ps
+		prev := y * ps
+		for x := 0; x < w; x++ {
+			if int(lum[lRow+x]) >= paperFloor {
+				acc++
+			}
+			paperPS[cur+x+1] = paperPS[prev+x+1] + acc
+		}
+	}
+	isSolid := func(idx int) bool {
+		x, y := idx%w, idx/w
+		x0, y0 := max(0, x-ghostSolidR), max(0, y-ghostSolidR)
+		x1, y1 := min(w, x+ghostSolidR+1), min(h, y+ghostSolidR+1)
+		return paperPS[y1*ps+x1]-paperPS[y0*ps+x1]-paperPS[y1*ps+x0]+paperPS[y0*ps+x0] == 0
+	}
+	seen := make([]bool, n)
+	var compQueue []int
+	for start := 0; start < n; start++ {
+		if !ghostMask[start] || seen[start] {
+			continue
+		}
+		seen[start] = true
+		compQueue = append(compQueue[:0], start)
+		solid := false
+		for head := 0; head < len(compQueue); head++ {
+			cur := compQueue[head]
+			if !solid && isSolid(cur) {
+				solid = true
+			}
+			cx, cy := cur%w, cur/w
+			if cx > 0 && ghostMask[cur-1] && !seen[cur-1] {
+				seen[cur-1] = true
+				compQueue = append(compQueue, cur-1)
+			}
+			if cx+1 < w && ghostMask[cur+1] && !seen[cur+1] {
+				seen[cur+1] = true
+				compQueue = append(compQueue, cur+1)
+			}
+			if cy > 0 && ghostMask[cur-w] && !seen[cur-w] {
+				seen[cur-w] = true
+				compQueue = append(compQueue, cur-w)
+			}
+			if cy+1 < h && ghostMask[cur+w] && !seen[cur+w] {
+				seen[cur+w] = true
+				compQueue = append(compQueue, cur+w)
+			}
+		}
+		if solid {
+			for _, idx := range compQueue {
+				ghostMask[idx] = false
+			}
+			ghostCount -= len(compQueue)
+		}
+	}
+	if ghostCount < minGhost {
+		return src, 0
+	}
+
 	dst := cloneNRGBA(src)
 	dstMinXOff := (b.Min.X - dst.Rect.Min.X) * 4
 
@@ -628,6 +696,10 @@ func suppressBleedThrough(src *image.NRGBA, bg [3]uint8) (*image.NRGBA, int) {
 //
 // Returns (cleaned, halftoneTileCount). When no halftone tiles are found,
 // returns (src, 0) without mutating src.
+// descreenRangeExp is the exponential used to build descreenHalftone's
+// bilateral range-weight table (a variable so tests can count evaluations).
+var descreenRangeExp = math.Exp
+
 func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 	if src == nil {
 		return src, 0
@@ -802,7 +874,11 @@ func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 	// Build a 3x3 box-averaged luminance guide image so the joint bilateral
 	// filter blends periodic halftone dots smoothly while preserving sharp
 	// macro-edges (overlaid dark text strokes and photo borders).
-	guide := make([]float32, w*h)
+	// Guide values are stored in exact 1/36 luminance units (36 is divisible by
+	// every 3x3 window count 4, 6, 9) so the bilateral range weight is a table
+	// lookup instead of 25 math.Exp evaluations per halftone pixel.
+	const guideScale = 36
+	guide := make([]int32, w*h)
 	for y := 0; y < h; y++ {
 		ty := y / tileSize
 		for x := 0; x < w; x++ {
@@ -843,7 +919,7 @@ func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 					}
 				}
 			}
-			guide[y*w+x] = float32(sum) / float32(cnt)
+			guide[y*w+x] = int32(sum * guideScale / cnt)
 		}
 	}
 
@@ -855,6 +931,13 @@ func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 		for dx := -2; dx <= 2; dx++ {
 			spatialW[dy+2][dx+2] = math.Exp(-float64(dx*dx+dy*dy) * invTwoSigS2)
 		}
+	}
+
+	const maxGuide = 255 * guideScale
+	rangeW := make([]float64, 2*maxGuide+1)
+	for d := -maxGuide; d <= maxGuide; d++ {
+		diff := float64(d) / guideScale
+		rangeW[d+maxGuide] = descreenRangeExp(-(diff * diff) * invTwoSigR2)
 	}
 
 	dst := cloneNRGBA(src)
@@ -872,7 +955,7 @@ func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 			for y := y0; y < y1; y++ {
 				dRow := (b.Min.Y+y-dst.Rect.Min.Y)*dst.Stride + dstMinXOff
 				for x := x0; x < x1; x++ {
-					gc := float64(guide[y*w+x])
+					gc := guide[y*w+x]
 					var rSum, gSum, bSum, wSum float64
 					for dy := -2; dy <= 2; dy++ {
 						ny := y + dy
@@ -886,8 +969,7 @@ func descreenHalftone(src *image.NRGBA) (*image.NRGBA, int) {
 							if nx < 0 || nx >= w {
 								continue
 							}
-							diff := float64(guide[gRow+nx]) - gc
-							wt := spatialW[dy+2][dx+2] * math.Exp(-(diff*diff)*invTwoSigR2)
+							wt := spatialW[dy+2][dx+2] * rangeW[guide[gRow+nx]-gc+maxGuide]
 							so := sRow + nx*4
 							rSum += float64(src.Pix[so]) * wt
 							gSum += float64(src.Pix[so+1]) * wt

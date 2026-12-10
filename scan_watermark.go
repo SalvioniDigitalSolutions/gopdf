@@ -3,6 +3,7 @@ package gopdf
 import (
 	"image"
 	"math"
+	"sort"
 )
 
 // Pure-Go OCR watermark/stamp separation, 3D curved book-page baseline
@@ -785,11 +786,7 @@ func dewarpCurvedPage(src *image.NRGBA, bg [3]uint8) (*image.NRGBA, bool) {
 		usedCand := make([]bool, len(cands))
 		usedTrack := make([]bool, len(tracks))
 
-		type matchPair struct {
-			ti, ci int
-			dist   float64
-		}
-		var pairs []matchPair
+		var pairs []curveMatchPair
 		for ti := range tracks {
 			gap := s - tracks[ti].lastStrip
 			if gap < 1 || gap > 2 {
@@ -815,21 +812,12 @@ func dewarpCurvedPage(src *image.NRGBA, bg [3]uint8) (*image.NRGBA, bool) {
 			for ci, c := range cands {
 				d := math.Abs(c.y - predY)
 				if d <= limit {
-					pairs = append(pairs, matchPair{ti: ti, ci: ci, dist: d})
+					pairs = append(pairs, curveMatchPair{ti: ti, ci: ci, dist: d})
 				}
 			}
 		}
 
-		// Simple insertion/selection sort by ascending dist (pairs is small).
-		for i := 1; i < len(pairs); i++ {
-			cur := pairs[i]
-			j := i - 1
-			for j >= 0 && pairs[j].dist > cur.dist {
-				pairs[j+1] = pairs[j]
-				j--
-			}
-			pairs[j+1] = cur
-		}
+		sortCurveMatchPairs(pairs, func(a, b float64) bool { return a < b })
 
 		for _, p := range pairs {
 			if usedTrack[p.ti] || usedCand[p.ci] {
@@ -1166,6 +1154,19 @@ func dewarpCurvedPage(src *image.NRGBA, bg [3]uint8) (*image.NRGBA, bool) {
 		}
 	}
 	return dst, true
+}
+
+// curveMatchPair is a candidate (track, strip centroid) match in dewarpCurvedPage.
+type curveMatchPair struct {
+	ti, ci int
+	dist   float64
+}
+
+// sortCurveMatchPairs stably orders pairs by ascending dist using less. Dense
+// ruled or halftone pages yield tens of thousands of pairs per strip, so this
+// must stay O(n log n) rather than an insertion sort.
+func sortCurveMatchPairs(pairs []curveMatchPair, less func(a, b float64) bool) {
+	sort.SliceStable(pairs, func(i, j int) bool { return less(pairs[i].dist, pairs[j].dist) })
 }
 
 // solveSmallLinear solves an n×n linear system (n <= 3) via Gaussian
