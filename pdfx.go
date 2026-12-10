@@ -335,9 +335,35 @@ func (r *Reader) CheckPDFX(level PDFXConformance) []PDFXIssue {
 				}
 				tokens := tokenizeContent(data)
 				var prevName Name
-				for _, tok := range tokens {
+				lastOp := -1
+				for ti, tok := range tokens {
 					if op, isOp := tok.val.(opKeyword); isOp {
+						operands := tokens[lastOp+1 : ti]
+						lastOp = ti
 						switch op {
+						case "ID":
+							// An inline image names its space with /CS (or
+							// /ColorSpace), abbreviated or not.
+							for j := 0; j+1 < len(operands); j++ {
+								if k, ok := operands[j].val.(Name); !ok || (k != "CS" && k != "ColorSpace") {
+									continue
+								}
+								csv := operands[j+1].val
+								if n, ok := csv.(Name); ok && res != nil {
+									if spaces, ok := r.resolve(res["ColorSpace"]).(Dict); ok && spaces[n] != nil {
+										csv = spaces[n]
+									}
+								}
+								if bad := pdfx1aForbiddenColorSpace(r, csv, 0); bad != "" {
+									rule := fmt.Sprintf("%s forbidden in PDF/X-1a", bad)
+									if bad == "DeviceRGB" || bad == "RGB" {
+										rule = "RGB forbidden in PDF/X-1a"
+									}
+									add(page, rule, fmt.Sprintf("%s has an inline image in %s", scope, bad))
+									foundRGBOp = true
+								}
+								break
+							}
 						case "rg", "RG":
 							add(page, "RGB forbidden in PDF/X-1a", fmt.Sprintf("%s uses DeviceRGB operator %s", scope, op))
 							foundRGBOp = true
@@ -468,6 +494,19 @@ func (r *Reader) CheckPDFX(level PDFXConformance) []PDFXIssue {
 				}
 			}
 		}
+		// A tiling pattern's cell is page content drawn with its own
+		// resources, so it is held to the same rules as a form.
+		if pats, ok := r.resolve(res["Pattern"]).(Dict); ok {
+			for _, k := range sortedKeys(pats) {
+				stm, ok := r.resolve(pats[k]).(*rawStream)
+				if !ok || visited[stm] {
+					continue
+				}
+				visited[stm] = true
+				patRes, _ := r.resolve(stm.dict["Resources"]).(Dict)
+				checkScope(page, patRes, []*rawStream{stm}, fmt.Sprintf("Pattern /%s", k), visited, depth+1)
+			}
+		}
 	}
 
 	for i := range r.pages {
@@ -478,11 +517,23 @@ func (r *Reader) CheckPDFX(level PDFXConformance) []PDFXIssue {
 		if pd["TrimBox"] != nil && pd["ArtBox"] != nil {
 			add(i, "TrimBox and ArtBox are mutually exclusive", "ISO 15930 forbids declaring both /TrimBox and /ArtBox on the same page")
 		}
+		// ISO 15930: the TrimBox or ArtBox lies inside the BleedBox, when
+		// there is one, and the BleedBox inside the MediaBox.
+		mb := normalizeRectCorners(r.pages[i].mediaBox)
+		outer, outerName := mb, "MediaBox"
 		if bleed := floatArray(r, pd["BleedBox"]); len(bleed) == 4 {
 			nb := normalizeRectCorners([4]float64{bleed[0], bleed[1], bleed[2], bleed[3]})
-			mb := normalizeRectCorners(r.pages[i].mediaBox)
 			if nb[0] < mb[0]-0.5 || nb[1] < mb[1]-0.5 || nb[2] > mb[2]+0.5 || nb[3] > mb[3]+0.5 {
 				add(i, "BleedBox exceeds MediaBox", "page /BleedBox must lie inside /MediaBox")
+			}
+			outer, outerName = nb, "BleedBox"
+		}
+		for _, key := range []Name{"TrimBox", "ArtBox"} {
+			if box := floatArray(r, pd[key]); len(box) == 4 {
+				nb := normalizeRectCorners([4]float64{box[0], box[1], box[2], box[3]})
+				if nb[0] < outer[0]-0.5 || nb[1] < outer[1]-0.5 || nb[2] > outer[2]+0.5 || nb[3] > outer[3]+0.5 {
+					add(i, fmt.Sprintf("%s exceeds %s", key, outerName), fmt.Sprintf("page /%s must lie inside /%s", key, outerName))
+				}
 			}
 		}
 		if noTrans {

@@ -749,7 +749,8 @@ func TestAudit174_CheckPDFAPermitsURIAndLevelAwareActions(t *testing.T) {
 		}
 	}
 
-	// Level-aware action checks: SetOCGState forbidden in PDF/A-1, permitted in PDF/A-2/3/4;
+	// Level-aware action checks: SetOCGState forbidden in PDF/A-1/2/3 (ISO 19005-2/-3
+	// §6.6.1 list it as not permitted), permitted in PDF/A-4;
 	// GoTo3DView forbidden outside PDF/A-4e, permitted in PDF/A-4e.
 	buildActionPDF := func(level PDFAConformance, action Dict) *Reader {
 		doc := New()
@@ -788,8 +789,11 @@ func TestAudit174_CheckPDFAPermitsURIAndLevelAwareActions(t *testing.T) {
 	if !hasActionIssue(buildActionPDF(PDFA1b, ocgAct).CheckPDFA(PDFA1b)) {
 		t.Error("expected CheckPDFA(PDFA1b) to forbid /SetOCGState")
 	}
-	if issues := buildActionPDF(PDFA2b, ocgAct).CheckPDFA(PDFA2b); hasActionIssue(issues) {
-		t.Errorf("expected CheckPDFA(PDFA2b) to permit /SetOCGState, got %+v", issues)
+	if !hasActionIssue(buildActionPDF(PDFA2b, ocgAct).CheckPDFA(PDFA2b)) {
+		t.Error("expected CheckPDFA(PDFA2b) to forbid /SetOCGState")
+	}
+	if issues := buildActionPDF(PDFA4, ocgAct).CheckPDFA(PDFA4); hasActionIssue(issues) {
+		t.Errorf("expected CheckPDFA(PDFA4) to permit /SetOCGState, got %+v", issues)
 	}
 
 	view3DAct := Dict{"S": Name("GoTo3DView")}

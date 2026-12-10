@@ -442,29 +442,35 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 	for page := 0; page < len(r.pages); page++ {
 		pd := r.pages[page].dict
 		res, _ := r.resolve(r.InheritedPageValue(page, "Resources")).(Dict)
-		fonts, _ := r.resolve(res["Font"]).(Dict)
-		for name, v := range fonts {
-			d, ok := r.resolve(v).(Dict)
-			if !ok {
-				continue
-			}
-			base := baseFontName(r, d)
-			key := fmt.Sprint(page, name, base)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			if !fontIsEmbedded(r, d) {
-				add(page, "every font must be embedded",
-					fmt.Sprintf("/%s is %s, which the file does not carry", name, base))
-			} else {
-				// ISO 19005-1 §6.3.5-6.3.6 / 19005-2 §6.2.11.4-5: check embedded glyph
-				// widths against /W or /Widths, /CIDToGIDMap, and /CIDSet completeness.
-				pdfaCheckFontWidthsAndCID(r, page, name, d, add)
-			}
-			if pdfaRequiresUnicode(level) && !fontHasToUnicode(r, d) {
-				add(page, "every font must map its glyphs to characters",
-					fmt.Sprintf("/%s has no ToUnicode map", name))
+		// The rules apply to everything the page draws, so the resources of
+		// the forms, patterns and appearance streams it reaches are checked
+		// with the page's own.
+		scopes := pdfaResourceScopes(r, pd, res)
+		for _, sc := range scopes {
+			fonts, _ := r.resolve(sc.res["Font"]).(Dict)
+			for name, v := range fonts {
+				d, ok := r.resolve(v).(Dict)
+				if !ok {
+					continue
+				}
+				base := baseFontName(r, d)
+				key := fmt.Sprint(page, sc.where, name, base)
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				if !fontIsEmbedded(r, d) {
+					add(page, "every font must be embedded",
+						fmt.Sprintf("/%s is %s, which the file does not carry%s", name, base, sc.suffix()))
+				} else {
+					// ISO 19005-1 §6.3.5-6.3.6 / 19005-2 §6.2.11.4-5: check embedded glyph
+					// widths against /W or /Widths, /CIDToGIDMap, and /CIDSet completeness.
+					pdfaCheckFontWidthsAndCID(r, page, name, d, add)
+				}
+				if pdfaRequiresUnicode(level) && !fontHasToUnicode(r, d) {
+					add(page, "every font must map its glyphs to characters",
+						fmt.Sprintf("/%s has no ToUnicode map%s", name, sc.suffix()))
+				}
 			}
 		}
 		// ISO 19005-1 §6.2.3.3 / 19005-2 §6.2.4.3: device colour spaces must match OutputIntent.
@@ -485,29 +491,36 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 		for _, stm := range r.pageContentStreams(page) {
 			checkStreamFilters(stm, "page content")
 		}
-		if xos, ok := r.resolve(res["XObject"]).(Dict); ok {
+		checkedXO := make(map[*rawStream]bool)
+		for _, sc := range scopes {
+			xos, ok := r.resolve(sc.res["XObject"]).(Dict)
+			if !ok {
+				continue
+			}
 			for k, xv := range xos {
 				stm, ok := r.resolve(xv).(*rawStream)
-				if !ok {
+				if !ok || checkedXO[stm] {
 					continue
 				}
-				checkStreamFilters(stm, fmt.Sprintf("XObject /%s", k))
+				checkedXO[stm] = true
+				lbl := fmt.Sprintf("XObject /%s", k) + sc.suffix()
+				checkStreamFilters(stm, lbl)
 				if pdfaHasAFValue(r, stm.dict["AF"]) {
 					hasAnyAF = true
 					if pdfaForbidsTransparency(level) {
-						add(page, "PDF/A-1 forbids embedded files", fmt.Sprintf("XObject /%s carries /AF", k))
+						add(page, "PDF/A-1 forbids embedded files", lbl+" carries /AF")
 					} else if level == PDFA4 {
-						add(page, "PDF/A-4 forbids embedded files unless level f or e", fmt.Sprintf("XObject /%s carries /AF", k))
+						add(page, "PDF/A-4 forbids embedded files unless level f or e", lbl+" carries /AF")
 					}
 				}
 				if pdfaForbidsTransparency(level) {
 					if sm := stm.dict["SMask"]; sm != nil {
 						if n, ok := r.resolve(sm).(Name); !ok || n != "None" {
-							add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("XObject /%s has /SMask", k))
+							add(page, "PDF/A-1 forbids transparency", lbl+" has /SMask")
 						}
 					}
 					if grp, ok := r.resolve(stm.dict["Group"]).(Dict); ok && r.resolve(grp["S"]) == Name("Transparency") {
-						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("XObject /%s has transparency /Group", k))
+						add(page, "PDF/A-1 forbids transparency", lbl+" has transparency /Group")
 					}
 				}
 			}
@@ -582,24 +595,28 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 			if grp, ok := r.resolve(pd["Group"]).(Dict); ok && r.resolve(grp["S"]) == Name("Transparency") {
 				add(page, "PDF/A-1 forbids transparency", "page declares a transparency /Group")
 			}
-			if egs, ok := r.resolve(res["ExtGState"]).(Dict); ok {
+			for _, sc := range scopes {
+				egs, ok := r.resolve(sc.res["ExtGState"]).(Dict)
+				if !ok {
+					continue
+				}
 				for k, gv := range egs {
 					gd, ok := r.resolve(gv).(Dict)
 					if !ok {
 						continue
 					}
 					if ca, ok := toFloat(r.resolve(gd["ca"])); ok && ca < 1 {
-						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s sets ca=%g", k, ca))
+						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s sets ca=%g%s", k, ca, sc.suffix()))
 					}
 					if CA, ok := toFloat(r.resolve(gd["CA"])); ok && CA < 1 {
-						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s sets CA=%g", k, CA))
+						add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s sets CA=%g%s", k, CA, sc.suffix()))
 					}
 					if bm, ok := r.resolve(gd["BM"]).(Name); ok && bm != "Normal" && bm != "Compatible" {
-						add(page, "PDF/A-1 forbids blend modes", fmt.Sprintf("ExtGState /%s sets BM=/%s", k, bm))
+						add(page, "PDF/A-1 forbids blend modes", fmt.Sprintf("ExtGState /%s sets BM=/%s%s", k, bm, sc.suffix()))
 					}
 					if sm, has := gd["SMask"]; has {
 						if n, ok := r.resolve(sm).(Name); !ok || n != "None" {
-							add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s carries /SMask", k))
+							add(page, "PDF/A-1 forbids transparency", fmt.Sprintf("ExtGState /%s carries /SMask%s", k, sc.suffix()))
 						}
 					}
 				}
@@ -610,6 +627,84 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 		add(-1, "PDF/A-3 and PDF/A-4f require /AF associated-file links for embedded files", "missing /AF associated-file link")
 	}
 	return out
+}
+
+// pdfaScope is a resource dictionary a page draws with, and where it lives.
+type pdfaScope struct {
+	res   Dict
+	where string // empty for the page's own resources
+}
+
+func (sc pdfaScope) suffix() string {
+	if sc.where == "" {
+		return ""
+	}
+	return " in " + sc.where
+}
+
+// maxPDFAScopes bounds how many nested resource dictionaries one page's
+// check visits.
+const maxPDFAScopes = 4096
+
+// pdfaResourceScopes lists the page's resources followed by those of every
+// Form XObject, tiling pattern and annotation appearance stream reachable
+// from it, each stream once. ISO 19005 applies its font, transparency and
+// filter rules to all of them, not only to the page's own dictionary.
+func pdfaResourceScopes(r *Reader, pd, res Dict) []pdfaScope {
+	scopes := []pdfaScope{{res: res}}
+	visited := make(map[*rawStream]bool)
+	var walk func(stm *rawStream, where string, depth int)
+	walkRes := func(d Dict, depth int) {
+		if xos, ok := r.resolve(d["XObject"]).(Dict); ok {
+			for _, k := range sortedKeys(xos) {
+				if stm, ok := r.resolve(xos[k]).(*rawStream); ok && r.resolve(stm.dict["Subtype"]) == Name("Form") {
+					walk(stm, fmt.Sprintf("Form XObject /%s", k), depth+1)
+				}
+			}
+		}
+		if pats, ok := r.resolve(d["Pattern"]).(Dict); ok {
+			for _, k := range sortedKeys(pats) {
+				if stm, ok := r.resolve(pats[k]).(*rawStream); ok {
+					walk(stm, fmt.Sprintf("Pattern /%s", k), depth+1)
+				}
+			}
+		}
+	}
+	walk = func(stm *rawStream, where string, depth int) {
+		if stm == nil || visited[stm] || depth > 16 || len(scopes) >= maxPDFAScopes {
+			return
+		}
+		visited[stm] = true
+		sub, _ := r.resolve(stm.dict["Resources"]).(Dict)
+		if sub == nil {
+			return
+		}
+		scopes = append(scopes, pdfaScope{res: sub, where: where})
+		walkRes(sub, depth)
+	}
+	walkRes(res, 0)
+	annots, _ := r.resolve(pd["Annots"]).(Array)
+	for i, av := range annots {
+		ad, ok := r.resolve(av).(Dict)
+		if !ok {
+			continue
+		}
+		ap, _ := r.resolve(ad["AP"]).(Dict)
+		for _, key := range []Name{"N", "R", "D"} {
+			where := fmt.Sprintf("annotation %d appearance /%s", i+1, key)
+			switch a := r.resolve(ap[key]).(type) {
+			case *rawStream:
+				walk(a, where, 1)
+			case Dict:
+				for _, st := range sortedKeys(a) {
+					if stm, ok := r.resolve(a[st]).(*rawStream); ok {
+						walk(stm, where, 1)
+					}
+				}
+			}
+		}
+	}
+	return scopes
 }
 
 func pdfaHasAFValue(r *Reader, v any) bool {
@@ -646,8 +741,10 @@ func isPDFAForbiddenAction(s Name, level PDFAConformance) bool {
 		"Hide", "Rendition", "Trans", "SetState", "NOP":
 		return true
 	case "SetOCGState":
-		// Allowed in PDF/A-2, PDF/A-3, and PDF/A-4; forbidden in PDF/A-1.
-		return pdfaForbidsTransparency(level)
+		// ISO 19005-2/-3 §6.6.1 list SetOCGState with Launch, Hide, Trans
+		// and the rest as not permitted (as PDF/A-1 does by omission); only
+		// ISO 19005-4 allows it.
+		return !pdfaIsPart4(level)
 	case "GoTo3DView", "RichMediaExecute":
 		// Permitted only in PDF/A-4e (engineering profile).
 		return level != PDFA4e
