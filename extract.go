@@ -1169,7 +1169,11 @@ func parseToUnicodeCMap(data []byte) map[uint32]string {
 						if len(base) > 0 {
 							base[len(base)-1]++
 						}
-						if budget--; budget < 0 {
+						// Every code of the range gets its own copy of the
+						// destination string: pay for each unit copied, or
+						// one long destination over a wide range builds
+						// gigabytes from a few kilobytes of stream.
+						if budget -= max(1, len(base)); budget < 0 {
 							return m
 						}
 					}

@@ -402,6 +402,10 @@ func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 			continue
 		}
 		var lk gposKernLookup
+		// A subtable listed twice can never apply the second time (the
+		// first listing already did, or did not apply): keeping one copy
+		// keeps the work per pair to the subtables the table really has.
+		seenSub := make(map[int]bool)
 		for s := 0; s < subCount; s++ {
 			if !b.take(1) {
 				break
@@ -412,6 +416,10 @@ func (f *ttfFont) parseGPOSKerning(b *otParseBudget) {
 				actualType = be16(gpos, sOff+2)
 				sOff += int(be32(gpos, sOff+4))
 			}
+			if seenSub[sOff] {
+				continue
+			}
+			seenSub[sOff] = true
 			if actualType == 2 {
 				if sub, ok := parseGPOSPairKern(gpos, sOff); ok {
 					lk = append(lk, sub)
@@ -1764,13 +1772,28 @@ func (f *ttfFont) applyGSUB(gids []uint16, runes []rune) ([]uint16, [][]rune) {
 	if len(gids) > maxLen {
 		maxLen = len(gids)
 	}
+	rules := 0
+	for i := range f.layout.lookups {
+		rules += len(f.layout.lookups[i].context) + len(f.layout.lookups[i].reverse)
+	}
+	work := otApplyBudget(maxLen, len(f.layout.lookups), rules)
 	for _, lIdx := range f.layout.activeLookups {
 		if lIdx < 0 || lIdx >= len(f.layout.lookups) {
 			continue
 		}
-		curG, curR = f.execGSUBLookup(lIdx, curG, curR, 0, maxLen)
+		curG, curR = f.execGSUBLookup(lIdx, curG, curR, 0, maxLen, &work)
 	}
 	return curG, curR
+}
+
+// otApplyBudget sizes the work a GSUB or GPOS pass over n glyphs may do
+// to the text and the font: every lookup visiting every glyph and
+// trying every rule there, twice over, which leaves room for nested
+// lookups to run as well. Nested lookups called by context rules are
+// paid from it, so rules that call each other cannot multiply the work
+// beyond what the input sizes allow.
+func otApplyBudget(n, lookups, rules int) int {
+	return (n+1)*(lookups+rules+1)*2 + 8192
 }
 
 func contextRuleMatchLen(rule gsubContextRule) int {
@@ -1787,10 +1810,11 @@ func contextRuleMatchLen(rule gsubContextRule) int {
 	return matchLen
 }
 
-func (f *ttfFont) execGSUBLookup(lIdx int, gids []uint16, rGroups [][]rune, depth, maxLen int) ([]uint16, [][]rune) {
-	if depth > 4 || lIdx < 0 || lIdx >= len(f.layout.lookups) || len(gids) == 0 {
+func (f *ttfFont) execGSUBLookup(lIdx int, gids []uint16, rGroups [][]rune, depth, maxLen int, work *int) ([]uint16, [][]rune) {
+	if depth > 4 || *work <= 0 || lIdx < 0 || lIdx >= len(f.layout.lookups) || len(gids) == 0 {
 		return gids, rGroups
 	}
+	*work -= 1 + len(gids)
 	lk := &f.layout.lookups[lIdx]
 	switch lk.typ {
 	case 1: // SingleSubst
@@ -1881,6 +1905,10 @@ func (f *ttfFont) execGSUBLookup(lIdx int, gids []uint16, rGroups [][]rune, dept
 		for pos := 0; pos < len(curG); {
 			advanced := false
 			for _, rule := range lk.context {
+				if *work <= 0 {
+					return curG, curR
+				}
+				*work--
 				if !matchContextRule(curG, pos, rule) {
 					continue
 				}
@@ -1906,7 +1934,7 @@ func (f *ttfFont) execGSUBLookup(lIdx int, gids []uint16, rGroups [][]rune, dept
 					if subCap < origSpan {
 						subCap = origSpan
 					}
-					subG, subR := f.execGSUBLookup(int(act.lookupIndex), curG[target:subEnd], curR[target:subEnd], depth+1, subCap)
+					subG, subR := f.execGSUBLookup(int(act.lookupIndex), curG[target:subEnd], curR[target:subEnd], depth+1, subCap, work)
 					if len(curG)-origSpan+len(subG) > maxLen {
 						break
 					}
@@ -1939,6 +1967,10 @@ func (f *ttfFont) execGSUBLookup(lIdx int, gids []uint16, rGroups [][]rune, dept
 		outG := append([]uint16(nil), gids...)
 		for pos := len(outG) - 1; pos >= 0; pos-- {
 			for _, rule := range lk.reverse {
+				if *work <= 0 {
+					return outG, rGroups
+				}
+				*work--
 				sub, ok := rule.subst[outG[pos]]
 				if !ok || int(sub) >= f.numGlyphs {
 					continue
@@ -2357,10 +2389,11 @@ func (f *ttfFont) applyGPOS(gids []uint16) []gposVal {
 	if f.layout == nil || len(f.layout.activeGPOSLookups) == 0 || len(gids) == 0 {
 		return out
 	}
-	budget := len(gids)*64 + 8192
-	if budget > 524288 {
-		budget = 524288
+	rules := 0
+	for i := range f.layout.gposLookups {
+		rules += len(f.layout.gposLookups[i].context)
 	}
+	budget := otApplyBudget(len(gids), len(f.layout.gposLookups), rules)
 	for _, lIdx := range f.layout.activeGPOSLookups {
 		if budget <= 0 {
 			break
