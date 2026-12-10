@@ -237,12 +237,17 @@ func ParseFDF(data []byte) (*FormData, error) {
 	}
 
 	const maxFDFFieldNodes = 16384
+	// Stream values are decoded against one budget for the whole file: a
+	// single compressed stream referenced from many fields would otherwise
+	// be inflated once per field.
+	streamBudget := maxDecodedStream
+	var walkErr error
 	seenArr := make(map[int]bool)
 	seenField := make(map[int]bool)
 	visitedNodes := 0
 	var walkFields func(v any, prefix string, depth int)
 	walkFields = func(v any, prefix string, depth int) {
-		if depth > 16 || visitedNodes >= maxFDFFieldNodes {
+		if depth > 16 || visitedNodes >= maxFDFFieldNodes || walkErr != nil {
 			return
 		}
 		if ref, isRef := v.(Ref); isRef {
@@ -302,6 +307,11 @@ func ParseFDF(data []byte) (*FormData, error) {
 					fd.Fields[name] = strings.Join(parts, "\n")
 				case *rawStream:
 					if raw, err := decodeFDFStream(vt, resolve); err == nil {
+						if len(raw) > streamBudget {
+							walkErr = errors.New("gopdf: FDF field value streams exceed the decoded size limit")
+							return
+						}
+						streamBudget -= len(raw)
 						fd.Fields[name] = decodeTextString(String(raw))
 					}
 				}
@@ -312,6 +322,9 @@ func ParseFDF(data []byte) (*FormData, error) {
 		}
 	}
 	walkFields(fdf["Fields"], "", 0)
+	if walkErr != nil {
+		return nil, walkErr
+	}
 	return fd, nil
 }
 

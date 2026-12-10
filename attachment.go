@@ -291,54 +291,102 @@ func (r *Reader) nameTree(v any, depth int) []nameTreeEntry {
 }
 
 func (r *Reader) nameTreeResolve(v any, depth int, resolve func(any) any) []nameTreeEntry {
-	if r == nil || resolve == nil {
-		return nil
-	}
-	var out []nameTreeEntry
-	seen := make(map[Ref]bool)
-	nodes := 0
-	r.nameTreeWalk(v, depth, resolve, seen, &nodes, &out)
+	out, _ := r.nameTreeResolveChecked(v, depth, resolve)
 	return out
 }
 
-func (r *Reader) nameTreeWalk(v any, depth int, resolve func(any) any, seen map[Ref]bool, nodes *int, out *[]nameTreeEntry) {
-	if depth > maxNameTreeDepth || *nodes >= maxNameTreeNodes || len(*out) >= maxNameTreeEntries {
+// nameTreeWalkState carries the budgets of one name-tree walk. The limits
+// are sized to the file: every node and every /Names array is visited at
+// most once, so a genuine tree never exceeds them, and complete reports
+// whether the walk stopped short.
+type nameTreeWalkState struct {
+	resolve    func(any) any
+	seen       map[Ref]bool
+	nodes      int
+	maxNodes   int
+	maxEntries int
+	complete   bool
+	out        []nameTreeEntry
+}
+
+// nameTreeResolveChecked flattens a name tree and reports whether every
+// entry was read; a caller that rewrites the tree must not proceed on a
+// partial read, or the entries it missed are dropped from the document.
+func (r *Reader) nameTreeResolveChecked(v any, depth int, resolve func(any) any) ([]nameTreeEntry, bool) {
+	if r == nil || resolve == nil {
+		return nil, true
+	}
+	st := &nameTreeWalkState{
+		resolve:    resolve,
+		seen:       make(map[Ref]bool),
+		maxNodes:   max(maxNameTreeNodes, len(r.data)/4),
+		maxEntries: max(maxNameTreeEntries, len(r.data)/2),
+		complete:   true,
+	}
+	r.nameTreeWalk(v, depth, st)
+	return st.out, st.complete
+}
+
+func (r *Reader) nameTreeWalk(v any, depth int, st *nameTreeWalkState) {
+	if depth > maxNameTreeDepth || st.nodes >= st.maxNodes || len(st.out) >= st.maxEntries {
+		st.complete = false
 		return
 	}
 	if ref, ok := v.(Ref); ok {
-		if seen[ref] {
+		if st.seen[ref] {
 			return
 		}
-		seen[ref] = true
+		st.seen[ref] = true
 	}
-	*nodes++
-	node, ok := resolve(v).(Dict)
+	st.nodes++
+	node, ok := st.resolve(v).(Dict)
 	if !ok {
 		return
 	}
-	if arr, ok := resolve(node["Names"]).(Array); ok {
-		for i := 0; i+1 < len(arr); i += 2 {
-			if len(*out) >= maxNameTreeEntries {
-				return
+	// A /Names or /Kids array shared by several nodes is read once, so a
+	// crafted tree cannot multiply the work of walking it.
+	if ref, ok := node["Names"].(Ref); !ok || !st.seen[ref] {
+		if ok {
+			st.seen[ref] = true
+		}
+		if arr, ok := st.resolve(node["Names"]).(Array); ok {
+			for i := 0; i+1 < len(arr); i += 2 {
+				if len(st.out) >= st.maxEntries {
+					st.complete = false
+					return
+				}
+				key, _ := st.resolve(arr[i]).(String)
+				st.out = append(st.out, nameTreeEntry{key: decodeTextString(key), value: arr[i+1]})
 			}
-			key, _ := resolve(arr[i]).(String)
-			*out = append(*out, nameTreeEntry{key: decodeTextString(key), value: arr[i+1]})
 		}
 	}
-	if kids, ok := resolve(node["Kids"]).(Array); ok {
+	if ref, ok := node["Kids"].(Ref); ok {
+		if st.seen[ref] {
+			return
+		}
+		st.seen[ref] = true
+	}
+	if kids, ok := st.resolve(node["Kids"]).(Array); ok {
 		for _, kid := range kids {
-			if *nodes >= maxNameTreeNodes || len(*out) >= maxNameTreeEntries {
+			if st.nodes >= st.maxNodes || len(st.out) >= st.maxEntries {
+				st.complete = false
 				return
 			}
-			r.nameTreeWalk(kid, depth+1, resolve, seen, nodes, out)
+			r.nameTreeWalk(kid, depth+1, st)
 		}
 	}
 }
 
 // nameTree flattens a name tree in the context of pending incremental updates,
-// consulting u.changed before falling back to u.r.
-func (u *Updater) nameTree(v any) []nameTreeEntry {
-	return u.r.nameTreeResolve(v, 0, u.resolveForEdit)
+// consulting u.changed before falling back to u.r. It fails rather than
+// return a partial list, since every caller writes the list back as the
+// whole tree.
+func (u *Updater) nameTree(v any) ([]nameTreeEntry, error) {
+	out, complete := u.r.nameTreeResolveChecked(v, 0, u.resolveForEdit)
+	if !complete {
+		return nil, errors.New("gopdf: name tree exceeds the limits for reading it; rewriting it would drop entries")
+	}
+	return out, nil
 }
 
 // --- writing ---
@@ -519,10 +567,13 @@ func (u *Updater) AttachWithOptions(name string, data []byte, opts AttachmentOpt
 	if name == "" {
 		return errors.New("gopdf: an attachment needs a name")
 	}
-	spec := u.buildFilespecOpts(name, data, opts)
 
 	// The collection is a name tree, and its entries are sorted by encoded key bytes.
-	entries := u.currentAttachmentNames()
+	entries, err := u.currentAttachmentNames()
+	if err != nil {
+		return err
+	}
+	spec := u.buildFilespecOpts(name, data, opts)
 	entries = append(entries, nameTreeEntry{key: name, value: spec})
 	type encodedEntry struct {
 		keyBytes []byte
@@ -559,7 +610,7 @@ func (u *Updater) AttachWithOptions(name string, data []byte, opts AttachmentOpt
 // finds nothing and the second Attach replaces the first — which is the
 // kind of bug that looks like the tree is fine and the writing is
 // broken.
-func (u *Updater) currentAttachmentNames() []nameTreeEntry {
+func (u *Updater) currentAttachmentNames() ([]nameTreeEntry, error) {
 	return u.nameTree(u.attachmentTreeRef())
 }
 
@@ -650,7 +701,11 @@ func (u *Updater) RemoveAttachments(drop func(Attachment) bool) (int, error) {
 	kept := make([]nameTreeEntry, 0, len(list))
 	dropped := make(map[int]bool)
 
-	for _, e := range u.nameTree(u.attachmentTreeRef()) {
+	entries, err := u.nameTree(u.attachmentTreeRef())
+	if err != nil {
+		return 0, err
+	}
+	for _, e := range entries {
 		a, ok := u.r.attachment(e.value, -1)
 		if !ok {
 			kept = append(kept, e)

@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -15,8 +16,18 @@ func validateFormValues(widgets []*widget, values map[string]string) error {
 		return fmt.Errorf("gopdf: document has no interactive form fields")
 	}
 	byName := make(map[string]*FormField, len(widgets))
+	// onStates collects the appearance states a button field's widgets can
+	// be switched to; a value naming none of them would set /V to a state
+	// no widget shows.
+	onStates := make(map[string]map[string]bool)
 	for _, w := range widgets {
 		byName[w.field.Name] = w.field
+		if w.onState != "" && (w.field.Type == FieldCheckbox || w.field.Type == FieldRadio) {
+			if onStates[w.field.Name] == nil {
+				onStates[w.field.Name] = make(map[string]bool)
+			}
+			onStates[w.field.Name][string(w.onState)] = true
+		}
 	}
 	for name, value := range values {
 		f, ok := byName[name]
@@ -29,6 +40,15 @@ func validateFormValues(widgets []*widget, values map[string]string) error {
 		switch f.Type {
 		case FieldButton, FieldSignature:
 			return fmt.Errorf("gopdf: form field %q is a %s and holds no value", name, f.Type)
+		case FieldCheckbox, FieldRadio:
+			if states := onStates[name]; value != "" && value != "Off" && len(states) > 0 && !states[value] {
+				have := make([]string, 0, len(states))
+				for s := range states {
+					have = append(have, s)
+				}
+				sort.Strings(have)
+				return fmt.Errorf("gopdf: %q is not a state of %s field %q (have %v)", value, f.Type, name, have)
+			}
 		case FieldText:
 			if f.MaxLen > 0 && len([]rune(value)) > f.MaxLen {
 				return fmt.Errorf("gopdf: value for %q is %d characters, but the field allows %d",
