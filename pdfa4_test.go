@@ -425,6 +425,7 @@ func TestPDFA4And4fAnd4eConformance(t *testing.T) {
 			"Type":    Name("Annot"),
 			"Subtype": Name("3D"),
 			"Rect":    Array{72.0, 500.0, 300.0, 700.0},
+			"F":       int64(4), // Print (ISO 19005-4 §6.3.2)
 		})
 		if err := u.SetPageEntry(0, "Annots", Array{annot3D}); err != nil {
 			t.Fatal(err)
@@ -446,6 +447,7 @@ func TestPDFA4And4fAnd4eConformance(t *testing.T) {
 			"Type":    Name("Annot"),
 			"Subtype": Name("3D"),
 			"Rect":    Array{72.0, 500.0, 300.0, 700.0},
+			"F":       int64(4), // Print (ISO 19005-4 §6.3.2)
 		})
 		if err := u4f.SetPageEntry(0, "Annots", Array{a3d}); err != nil {
 			t.Fatal(err)
