@@ -278,6 +278,26 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 	}
 
 	const maxDashSegments = 100000
+	// A pattern so fine against the path that it would cut it into more
+	// dashes than the cap is finer than anything a pixel can show. Cutting
+	// up to the cap and dropping the rest left the far part of the line
+	// undrawn; the line is drawn whole instead.
+	pathLen := 0.0
+	for _, s := range p.subs {
+		for i := 1; i < len(s.pts); i++ {
+			if l := math.Hypot(s.pts[i].x-s.pts[i-1].x, s.pts[i].y-s.pts[i-1].y); isFinite(l) {
+				pathLen += l
+			}
+		}
+		if s.closed && len(s.pts) > 1 {
+			if l := math.Hypot(s.pts[0].x-s.pts[len(s.pts)-1].x, s.pts[0].y-s.pts[len(s.pts)-1].y); isFinite(l) {
+				pathLen += l
+			}
+		}
+	}
+	if pathLen*float64(len(pattern))/(2*total) > maxDashSegments {
+		return p.subs
+	}
 	var out []subpath
 	for _, s := range p.subs {
 		if len(out) >= maxDashSegments {
@@ -303,6 +323,28 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 			}
 			pos := 0.0
 			for segLen-pos > 1e-9 && len(out) < maxDashSegments {
+				if left <= 1e-9 {
+					// A dash of no length (§8.4.3.6): under a round or
+					// square cap it is a dot, so it is kept as a single
+					// point; the pattern then moves on without advancing.
+					at := point{a.x + (b.x-a.x)*pos/segLen, a.y + (b.y-a.y)*pos/segLen}
+					if on {
+						if len(cur) > 1 {
+							out = append(out, subpath{pts: cur})
+						} else {
+							out = append(out, subpath{pts: []point{at}})
+						}
+					}
+					on = !on
+					idx = (idx + 1) % len(pattern)
+					left = pattern[idx]
+					if on {
+						cur = []point{at}
+					} else {
+						cur = nil
+					}
+					continue
+				}
 				step := math.Min(left, segLen-pos)
 				nextPos := pos + step
 				if nextPos <= pos || math.IsNaN(nextPos) || math.IsInf(nextPos, 0) {

@@ -52,7 +52,15 @@ const (
 	calcMaxTokens       = 4096     // max tokens per Type 4 program
 	calcMaxSteps        = 4096     // max compiled steps per Type 4 program
 	calcMaxWorkPerEval  = 8192     // max interpreter work units per evalN call
-	calcMaxTotalWork    = 64 << 20 // cumulative work budget across repeated evalN calls
+	calcMaxTotalWork    = 64 << 20 // cumulative budget for work beyond calcFreeWorkPerEval
+	// calcFreeWorkPerEval is how much work an evaluation may do without
+	// spending the cumulative budget. A function is evaluated once per
+	// pixel or sample, so an ordinary program run over a large image adds
+	// up to far more than any fixed total; charging it would turn the end
+	// of the image into the range's minimum. Only programs heavier than
+	// this, which no producer writes, spend the budget, and the work of
+	// the rest stays proportional to the pixels evaluated.
+	calcFreeWorkPerEval = 1024
 )
 
 var calcMachinePool = sync.Pool{
@@ -285,7 +293,9 @@ func (f *calculator) evalN(in []float64) []float64 {
 	m.stack = m.stack[:0]
 	m.work = 0
 	defer func() {
-		f.totalWork.Add(int64(m.work))
+		if m.work > calcFreeWorkPerEval {
+			f.totalWork.Add(int64(m.work - calcFreeWorkPerEval))
+		}
 		if cap(m.stack) > calcStackMax {
 			m.stack = make([]calcValue, 0, 64)
 		} else {

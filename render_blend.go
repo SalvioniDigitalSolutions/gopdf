@@ -252,6 +252,9 @@ func (rn *renderer) blended(x, y int, r, g, b uint8, f, q float64, m blendMode) 
 	if rn.knockoutBase == nil && q <= 0 {
 		return
 	}
+	if !image.Pt(x, y).In(rn.dst.Rect) {
+		return // outside a group's surface, which covers all its clip lets through
+	}
 	if rn.blendSpace == "DeviceGray" {
 		// ISO 32000-1 §11.4.7: every colour painted into a DeviceGray
 		// transparency group is converted to luminance before compositing.

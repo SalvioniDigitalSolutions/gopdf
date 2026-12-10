@@ -100,9 +100,18 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		rn.run(content, resources, inner, st, depth+1)
 		return
 	}
-	// A group draws on a page-sized surface of its own and composites
-	// it back: inside a pattern cell that is paid for per cell.
-	if !rn.chargePattern(2 * rn.w * rn.h) {
+	// A group draws on a surface of its own and composites it back. Only
+	// the part of the page its clip and box let through can show, so the
+	// surface covers only that: a small group inside a pattern cell costs
+	// its cell, not the page, and is paid for per cell.
+	area := rn.paintLimit(gs.clip)
+	if bboxPath != nil {
+		area = area.Intersect(fillBox(bboxPath, rn.w, rn.h))
+	}
+	if area.Empty() {
+		return
+	}
+	if !rn.chargePattern(2 * area.Dx() * area.Dy()) {
 		return
 	}
 	sub := &renderer{
@@ -110,7 +119,7 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		// An isolated group starts from nothing. A knockout group that
 		// is not isolated starts from the page, which is what it knocks
 		// out of; the copy is what lets each operation cover the last.
-		dst:             rn.groupCanvas(kind),
+		dst:             rn.groupCanvas(kind, area),
 		baseCTM:         rn.baseCTM,
 		maskDepth:       rn.maskDepth,
 		patternDepth:    rn.patternDepth,
@@ -133,7 +142,7 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		text:            textRenderer{fonts: rn.text.fonts, type3: rn.text.type3, info: rn.text.info},
 	}
 	if !kind.isolated {
-		sub.groupShape = make([]float32, rn.w*rn.h)
+		sub.groupShape = make([]float32, area.Dx()*area.Dy())
 	}
 	// ISO 32000-1 §11.6.6: inside a transparency group, the blend mode starts
 	// at Normal, stroking/nonstroking alpha constants start at 1.0, and the
@@ -159,7 +168,7 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		// The backdrop is frozen: everything the group draws composites
 		// against this copy, so the last shape covers the first instead
 		// of showing through it.
-		base := image.NewNRGBA(image.Rect(0, 0, rn.w, rn.h))
+		base := image.NewNRGBA(sub.dst.Rect)
 		copy(base.Pix, sub.dst.Pix)
 		sub.knockoutBase = base
 	}
@@ -170,16 +179,26 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 	rn.compositeGroup(sub.dst, sub.groupShape, gs, kind)
 }
 
-// groupCanvas is the surface a group draws on.
-func (rn *renderer) groupCanvas(kind groupKind) *image.NRGBA {
+// groupCanvas is the surface a group draws on, covering area of the page.
+func (rn *renderer) groupCanvas(kind groupKind, area image.Rectangle) *image.NRGBA {
+	m := image.NewNRGBA(area)
 	if kind.isolated {
-		return image.NewNRGBA(image.Rect(0, 0, rn.w, rn.h))
+		return m
 	}
 	// A non-isolated group sees the page it sits on: the backdrop is
 	// copied in so that what it blends with is what is there.
-	m := image.NewNRGBA(image.Rect(0, 0, rn.w, rn.h))
-	copy(m.Pix, rn.dst.Pix)
+	area = area.Intersect(rn.dst.Rect)
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		n := area.Dx() * 4
+		copy(m.Pix[m.PixOffset(area.Min.X, y):][:n], rn.dst.Pix[rn.dst.PixOffset(area.Min.X, y):][:n])
+	}
 	return m
+}
+
+// shapeIndex is where the pixel at x, y of the surface is held in the
+// group's shape, which covers the same part of the page as the surface.
+func shapeIndex(r image.Rectangle, x, y int) int {
+	return (y-r.Min.Y)*r.Dx() + (x - r.Min.X)
 }
 
 // compositeGroup puts a finished group onto the page, applying ISO 32000-1
@@ -189,7 +208,7 @@ func (rn *renderer) compositeGroup(src *image.NRGBA, groupShape []float32, gs re
 	if alpha <= 0 && (rn.knockoutBase == nil || gs.alphaIsShape) {
 		return
 	}
-	lim := rn.paintLimit(gs.clip)
+	lim := rn.paintLimit(gs.clip).Intersect(src.Rect)
 	if lim.Empty() {
 		return
 	}
@@ -210,7 +229,7 @@ func (rn *renderer) compositeGroup(src *image.NRGBA, groupShape []float32, gs re
 			}
 			// Non-isolated group (ISO 32000-1 §11.4.4): remove initial backdrop C_0
 			// from accumulated canvas C_n using net group alpha a_g.
-			ag := float64(groupShape[y*rn.w+x])
+			ag := float64(groupShape[shapeIndex(src.Rect, x, y)])
 			if ag <= 1e-6 {
 				continue
 			}
