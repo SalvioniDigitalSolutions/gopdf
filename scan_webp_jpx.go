@@ -400,10 +400,28 @@ func isWebPBytes(data []byte) bool {
 		data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P'
 }
 
-// decodeWebP decodes a WebP image (RIFF "WEBP" container with VP8L lossless,
+// webpContent is what a WebP file holds: a still image, or the ANMF
+// frame chunks of an animation on a canvasW x canvasH canvas.
+type webpContent struct {
+	img              *image.NRGBA
+	animation        [][]byte
+	canvasW, canvasH int
+}
+
+// maxWebPFrames bounds the frames of an animation, as maxGIFFrames does
+// a GIF's: each becomes a page.
+const maxWebPFrames = maxGIFFrames
+
+// parseWebP reads a WebP image (RIFF "WEBP" container with VP8L lossless,
 // VP8 lossy intra keyframe, or VP8X extended container with optional ALPH
-// chunk) into a dense 0-origin *image.NRGBA.
-func decodeWebP(data []byte) (*image.NRGBA, error) {
+// chunk or animation frames).
+func parseWebP(data []byte) (*webpContent, error) {
+	still := func(img *image.NRGBA, err error) (*webpContent, error) {
+		if err != nil {
+			return nil, err
+		}
+		return &webpContent{img: img}, nil
+	}
 	if !isWebPBytes(data) {
 		return nil, errors.New("webp: invalid RIFF/WEBP header")
 	}
@@ -447,9 +465,9 @@ func decodeWebP(data []byte) (*image.NRGBA, error) {
 
 	switch firstCC {
 	case "VP8L":
-		return decodeVP8L(firstPayload)
+		return still(decodeVP8L(firstPayload))
 	case "VP8 ":
-		return decodeVP8(firstPayload)
+		return still(decodeVP8(firstPayload))
 	case "VP8X":
 		if len(firstPayload) < 10 {
 			return nil, errors.New("webp: truncated VP8X chunk")
@@ -460,7 +478,8 @@ func decodeWebP(data []byte) (*image.NRGBA, error) {
 			return nil, fmt.Errorf("webp: invalid VP8X canvas %dx%d", canvasW, canvasH)
 		}
 
-		var alphPayload, vp8lPayload, vp8Payload, anmfPayload []byte
+		var alphPayload, vp8lPayload, vp8Payload []byte
+		var anmfPayloads [][]byte
 		for {
 			cc, p, hasMore, cerr := nextChunk()
 			if cerr != nil {
@@ -483,14 +502,15 @@ func decodeWebP(data []byte) (*image.NRGBA, error) {
 					vp8Payload = p
 				}
 			case "ANMF":
-				if anmfPayload == nil {
-					anmfPayload = p
+				if len(anmfPayloads) == maxWebPFrames {
+					return nil, fmt.Errorf("webp: more than %d animation frames", maxWebPFrames)
 				}
+				anmfPayloads = append(anmfPayloads, p)
 			}
 		}
 
 		if vp8lPayload != nil {
-			return decodeVP8L(vp8lPayload)
+			return still(decodeVP8L(vp8lPayload))
 		}
 		if vp8Payload != nil {
 			img, derr := decodeVP8(vp8Payload)
@@ -502,52 +522,149 @@ func decodeWebP(data []byte) (*image.NRGBA, error) {
 					return nil, err
 				}
 			}
-			return img, nil
+			return still(img, nil)
 		}
-		if anmfPayload != nil && len(anmfPayload) > 16 {
-			// Extract first animation frame bitstream if no top-level image chunk exists.
-			sub := anmfPayload[16:]
-			var fAlph, fVP8L, fVP8 []byte
-			for sp := 0; sp+8 <= len(sub); {
-				fcc := string(sub[sp : sp+4])
-				fsz := uint64(binary.LittleEndian.Uint32(sub[sp+4 : sp+8]))
-				if uint64(sp)+8+fsz > uint64(len(sub)) {
-					return nil, errors.New("webp: truncated ANMF subchunk")
-				}
-				fp := sub[sp+8 : sp+8+int(fsz)]
-				sp += 8 + int(fsz)
-				if fsz&1 != 0 && sp < len(sub) {
-					sp++
-				}
-				switch fcc {
-				case "ALPH":
-					fAlph = fp
-				case "VP8L":
-					fVP8L = fp
-				case "VP8 ":
-					fVP8 = fp
-				}
-			}
-			if fVP8L != nil {
-				return decodeVP8L(fVP8L)
-			}
-			if fVP8 != nil {
-				img, derr := decodeVP8(fVP8)
-				if derr != nil {
-					return nil, derr
-				}
-				if fAlph != nil {
-					if err := webpApplyALPH(img, fAlph); err != nil {
-						return nil, err
-					}
-				}
-				return img, nil
-			}
+		if len(anmfPayloads) > 0 {
+			return &webpContent{animation: anmfPayloads, canvasW: canvasW, canvasH: canvasH}, nil
 		}
 		return nil, errors.New("webp: VP8X container missing VP8/VP8L chunk")
 	default:
 		return nil, fmt.Errorf("webp: unsupported chunk %q", firstCC)
 	}
+}
+
+// decodeWebP decodes a WebP image into a dense 0-origin *image.NRGBA:
+// an animation's first frame, as it shows on the canvas.
+func decodeWebP(data []byte) (*image.NRGBA, error) {
+	pages, err := decodeWebPPages(data)
+	if err != nil {
+		return nil, err
+	}
+	return pages[0], nil
+}
+
+// decodeWebPPages decodes a WebP image into its pages: one for a still
+// image, one per frame for an animation. Only an animation's first frame
+// was read, as a bare bitstream: a frame smaller than the canvas, or
+// drawn at an offset, came out at its own size and position, and the
+// other frames were lost. Each frame is now drawn on the canvas at its
+// offset, alpha-blended or not as its flags say, and the canvas after it
+// is a page; a frame that disposes to the background clears its area
+// before the next one (to transparent, as libwebp's decoder does).
+func decodeWebPPages(data []byte) ([]*image.NRGBA, error) {
+	c, err := parseWebP(data)
+	if err != nil {
+		return nil, err
+	}
+	if c.img != nil {
+		return []*image.NRGBA{c.img}, nil
+	}
+	w, h := c.canvasW, c.canvasH
+	canvasPix := uint64(w) * uint64(h)
+	if uint64(len(c.animation)) > maxExtraRasterPixels/canvasPix {
+		return nil, fmt.Errorf("webp: %d frames of %dx%d exceed safety limit", len(c.animation), w, h)
+	}
+	u24 := func(b []byte) int { return int(b[0]) | int(b[1])<<8 | int(b[2])<<16 }
+	canvas := image.NewNRGBA(image.Rect(0, 0, w, h))
+	pages := make([]*image.NRGBA, 0, len(c.animation))
+	for i, fr := range c.animation {
+		if len(fr) < 16 {
+			return nil, fmt.Errorf("webp: truncated ANMF frame %d", i+1)
+		}
+		x0, y0 := 2*u24(fr[0:]), 2*u24(fr[3:])
+		fw, fh := u24(fr[6:])+1, u24(fr[9:])+1
+		noBlend, dispose := fr[15]&2 != 0, fr[15]&1 != 0
+		if x0+fw > w || y0+fh > h {
+			return nil, fmt.Errorf("webp: frame %d (%dx%d at %d,%d) lies outside the %dx%d canvas", i+1, fw, fh, x0, y0, w, h)
+		}
+		img, err := decodeWebPFrame(fr[16:])
+		if err != nil {
+			return nil, fmt.Errorf("webp: frame %d: %w", i+1, err)
+		}
+		if b := img.Bounds(); b.Dx() != fw || b.Dy() != fh {
+			return nil, fmt.Errorf("webp: frame %d is %dx%d, its header says %dx%d", i+1, b.Dx(), b.Dy(), fw, fh)
+		}
+		for y := 0; y < fh; y++ {
+			src := img.Pix[y*img.Stride : y*img.Stride+fw*4]
+			dst := canvas.Pix[(y0+y)*canvas.Stride+x0*4 : (y0+y)*canvas.Stride+(x0+fw)*4]
+			if noBlend {
+				copy(dst, src)
+				continue
+			}
+			for x := 0; x < len(src); x += 4 {
+				blendNRGBAOver(dst[x:x+4:x+4], src[x:x+4:x+4])
+			}
+		}
+		page := image.NewNRGBA(canvas.Rect)
+		copy(page.Pix, canvas.Pix)
+		pages = append(pages, page)
+		if dispose {
+			for y := y0; y < y0+fh; y++ {
+				clear(canvas.Pix[y*canvas.Stride+x0*4 : y*canvas.Stride+(x0+fw)*4])
+			}
+		}
+	}
+	return pages, nil
+}
+
+// decodeWebPFrame decodes the image of an ANMF frame: an optional ALPH
+// chunk and a VP8 or VP8L bitstream, unknown chunks skipped.
+func decodeWebPFrame(sub []byte) (*image.NRGBA, error) {
+	var fAlph, fVP8L, fVP8 []byte
+	for sp := 0; sp+8 <= len(sub); {
+		fcc := string(sub[sp : sp+4])
+		fsz := uint64(binary.LittleEndian.Uint32(sub[sp+4 : sp+8]))
+		if uint64(sp)+8+fsz > uint64(len(sub)) {
+			return nil, errors.New("truncated ANMF subchunk")
+		}
+		fp := sub[sp+8 : sp+8+int(fsz)]
+		sp += 8 + int(fsz)
+		if fsz&1 != 0 && sp < len(sub) {
+			sp++
+		}
+		switch fcc {
+		case "ALPH":
+			fAlph = fp
+		case "VP8L":
+			fVP8L = fp
+		case "VP8 ":
+			fVP8 = fp
+		}
+	}
+	if fVP8L != nil {
+		return decodeVP8L(fVP8L)
+	}
+	if fVP8 == nil {
+		return nil, errors.New("no VP8/VP8L bitstream")
+	}
+	img, err := decodeVP8(fVP8)
+	if err != nil {
+		return nil, err
+	}
+	if fAlph != nil {
+		if err := webpApplyALPH(img, fAlph); err != nil {
+			return nil, err
+		}
+	}
+	return img, nil
+}
+
+// blendNRGBAOver draws the non-premultiplied pixel src over dst.
+func blendNRGBAOver(dst, src []byte) {
+	sa := uint32(src[3])
+	switch sa {
+	case 0:
+		return
+	case 255:
+		copy(dst, src)
+		return
+	}
+	da := uint32(dst[3]) * (255 - sa) / 255
+	oa := sa + da
+	for k := 0; k < 3; k++ {
+		dst[k] = byte((uint32(src[k])*sa + uint32(dst[k])*da + oa/2) / oa)
+	}
+	dst[3] = byte(oa)
 }
 
 // webpApplyALPH decodes a WebP ALPH chunk (uncompressed or VP8L-compressed
