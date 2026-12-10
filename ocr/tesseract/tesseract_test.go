@@ -1249,3 +1249,62 @@ func TestLayoutReadScoreWeightsByCharacters(t *testing.T) {
 		t.Errorf("score(right)=%v <= score(wrong)=%v", layoutReadScore(right), layoutReadScore(wrong))
 	}
 }
+
+// TestWithScriptReadsCropsInThePageScript: OSD gives up on a crop ("Too
+// few characters"), so with Languages "auto" crops of an Arabic page were
+// read with "eng". The engine WithScript returns reads them with the
+// script's models, without running OSD.
+func TestWithScriptReadsCropsInThePageScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock binary test")
+	}
+	dir := t.TempDir()
+	logf := filepath.Join(dir, "calls")
+	script := filepath.Join(dir, "tess.sh")
+	body := "#!/bin/sh\n" +
+		"echo \"$*\" >> \"" + logf + "\"\n" +
+		"case \"$*\" in *--list-langs*) printf 'List of available languages (3):\\nara\\neng\\nosd\\n'; exit 0;; esac\n" +
+		"printf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 80, 40))
+	for i := range img.Pix {
+		img.Pix[i] = 0xFF
+	}
+	calls := func() string {
+		b, _ := os.ReadFile(logf)
+		_ = os.Remove(logf)
+		return string(b)
+	}
+
+	auto, err := New(Options{Binary: script, Languages: []string{"auto"}, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls()
+	view := auto.WithScript("Arabic")
+	if view == gopdf.OCREngine(auto) {
+		t.Fatal("WithScript on an auto engine returned the engine itself")
+	}
+	if _, err := view.(gopdf.ContextOCREngine).RecognizeLayoutContext(context.Background(), img); err != nil {
+		t.Fatal(err)
+	}
+	if c := calls(); !strings.Contains(c, "-l ara") || strings.Contains(c, "--psm 0") {
+		t.Errorf("layout read of an Arabic crop ran:\n%s", c)
+	}
+	if _, err := view.(gopdf.OCRCropRecognizer).RecognizeCropContext(context.Background(), img, 13); err != nil {
+		t.Fatal(err)
+	}
+	if c := calls(); !strings.Contains(c, "-l ara") || !strings.Contains(c, "--psm 13") {
+		t.Errorf("raw-line read of an Arabic crop ran:\n%q", c)
+	}
+
+	named, err := New(Options{Binary: script, Languages: []string{"fra"}, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if named.WithScript("Arabic") != gopdf.OCREngine(named) || auto.WithScript("") != gopdf.OCREngine(auto) {
+		t.Error("WithScript changed an engine with named languages, or took an empty script")
+	}
+}

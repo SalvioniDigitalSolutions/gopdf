@@ -95,6 +95,7 @@ var (
 	_ gopdf.ScriptOCREngine             = (*Engine)(nil)
 	_ gopdf.ContextScriptOCREngine      = (*Engine)(nil)
 	_ gopdf.OCRCropRecognizer           = (*Engine)(nil)
+	_ gopdf.ScriptHintOCREngine         = (*Engine)(nil)
 )
 
 // New checks that tesseract can be run and returns an engine.
@@ -410,13 +411,45 @@ func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (g
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return gopdf.OCRPageLayout{}, nil
 	}
+	return e.recognizeLayoutImage(ctx, img, "")
+}
 
+// recognizeLayoutImage reads img with the configured languages; with
+// "auto" and a script, with the models for that script.
+func (e *Engine) recognizeLayoutImage(ctx context.Context, img image.Image, script string) (gopdf.OCRPageLayout, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	if img == nil {
+		return gopdf.OCRPageLayout{}, nil
+	}
+	if b := img.Bounds(); b.Dx() <= 0 || b.Dy() <= 0 {
+		return gopdf.OCRPageLayout{}, nil
+	}
 	in, cleanup, err := writeTempPNG(img)
 	if err != nil {
 		return gopdf.OCRPageLayout{}, err
 	}
 	defer cleanup()
 
+	if script != "" && e.isAutoLanguage() {
+		in = safeInputPath(in)
+		cands, info, err := e.scriptLanguages(ctx, script)
+		if err != nil {
+			return gopdf.OCRPageLayout{}, err
+		}
+		if len(cands) > 1 {
+			return e.recognizeBestOf(ctx, in, cands, info)
+		}
+		res, err := e.runLayout(ctx, in, cands[0])
+		if err != nil {
+			return gopdf.OCRPageLayout{}, err
+		}
+		return e.withOrientation(ctx, in, res, info, true)
+	}
 	return e.recognizeFile(ctx, in, e.opts.Languages, e.isAutoLanguage())
 }
 
@@ -460,6 +493,68 @@ func (e *Engine) RecognizeWithLanguagesContext(ctx context.Context, img image.Im
 		return gopdf.OCRPageLayout{}, err
 	}
 	return e.recognizeFile(ctx, in, langs, hasAutoLanguage(langs))
+}
+
+// WithScript returns the engine reading images written in script (an OSD
+// script name such as "Arabic" or "Han"). With Languages "auto" its models
+// are chosen for that script as for a page OSD reported it on, without
+// running OSD: OSD gives up on a crop ("Too few characters"), and crops
+// of non-Latin pages were read with "eng". With languages named, or no
+// script, it is e. It satisfies gopdf.ScriptHintOCREngine.
+func (e *Engine) WithScript(script string) gopdf.OCREngine {
+	script = strings.TrimSpace(script)
+	if script == "" || !e.isAutoLanguage() {
+		return e
+	}
+	return &scriptEngine{e: e, script: script}
+}
+
+// scriptEngine is an Engine reading images in a known script.
+type scriptEngine struct {
+	e      *Engine
+	script string
+}
+
+var (
+	_ gopdf.OCREngine         = (*scriptEngine)(nil)
+	_ gopdf.LayoutOCREngine   = (*scriptEngine)(nil)
+	_ gopdf.ContextOCREngine  = (*scriptEngine)(nil)
+	_ gopdf.OCRCropRecognizer = (*scriptEngine)(nil)
+)
+
+func (s *scriptEngine) Recognize(img image.Image) ([]gopdf.OCRWord, error) {
+	lay, err := s.RecognizeLayoutContext(context.Background(), img)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]gopdf.OCRWord, len(lay.Words))
+	for i, w := range lay.Words {
+		out[i] = w.OCRWord
+	}
+	return out, nil
+}
+
+func (s *scriptEngine) RecognizeLayout(img image.Image) (gopdf.OCRPageLayout, error) {
+	return s.RecognizeLayoutContext(context.Background(), img)
+}
+
+func (s *scriptEngine) RecognizeLayoutContext(ctx context.Context, img image.Image) (gopdf.OCRPageLayout, error) {
+	return s.e.recognizeLayoutImage(ctx, img, s.script)
+}
+
+func (s *scriptEngine) RecognizeCropContext(ctx context.Context, img image.Image, psm int) ([]gopdf.OCRWord, error) {
+	return s.e.recognizeCrop(ctx, img, psm, s.script)
+}
+
+// scriptLanguages returns the language sets to read a page in script with,
+// as autoLanguageCandidates chooses them for an OSD report of script.
+func (e *Engine) scriptLanguages(ctx context.Context, script string) ([][]string, gopdf.OCRScriptInfo, error) {
+	info := gopdf.OCRScriptInfo{Script: script, ScriptConfidence: 100}
+	installed, err := e.installedLanguagesContext(ctx)
+	if err != nil && ctx.Err() != nil {
+		return nil, info, ctx.Err()
+	}
+	return autoLanguageCandidates(info, installed, e.opts.Languages), info, nil
 }
 
 func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, auto bool) (gopdf.OCRPageLayout, error) {
@@ -804,6 +899,13 @@ func (e *Engine) RecognizeCrop(ctx context.Context, img image.Image, psm int) ([
 // honoring caller context cancellation and deadlines. It satisfies
 // gopdf.OCRCropRecognizer.
 func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm int) ([]gopdf.OCRWord, error) {
+	return e.recognizeCrop(ctx, img, psm, "")
+}
+
+// recognizeCrop reads a crop with the configured languages; with "auto"
+// and a script, with the first language set chosen for that script, and
+// otherwise with "eng".
+func (e *Engine) recognizeCrop(ctx context.Context, img image.Image, psm int, script string) ([]gopdf.OCRWord, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -838,6 +940,13 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 		if l != "" && !isAutoToken(l) {
 			effLangs = append(effLangs, l)
 		}
+	}
+	if len(effLangs) == 0 && script != "" && e.isAutoLanguage() {
+		cands, _, err := e.scriptLanguages(ctx, script)
+		if err != nil {
+			return nil, err
+		}
+		effLangs = cands[0]
 	}
 	if len(effLangs) == 0 {
 		effLangs = []string{"eng"}

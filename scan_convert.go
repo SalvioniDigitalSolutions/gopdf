@@ -2570,6 +2570,10 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	// OCR pass missed them.
 	rawWords = augmentDarkRegionOCRContext(ctx, img, effDPI, bg, opts.OCR, rawWords)
 
+	// Lines of dark text the main pass left out entirely (a large title
+	// taken for a picture) are read again on their own.
+	rawWords = recoverUnreadTextLines(ctx, img, effDPI, bg, opts.OCR, rawWords)
+
 	// Optional 2nd-pass targeted crop + 2x-3x bicubic + Sauvola re-OCR on
 	// low-confidence words to recover blurry digits, serial numbers, and footnotes.
 	if opts.ReOCRWeakWords && len(rawWords) > 0 && ctx.Err() == nil {
@@ -3404,7 +3408,7 @@ func augmentDarkRegionOCRContext(ctx context.Context, img *image.NRGBA, effDPI f
 		}
 
 		var subWords []OCRLayoutWord
-		if lay, err := recognizeLayoutContext(ctx, engine, invCrop); err == nil {
+		if lay, err := recognizeLayoutContext(ctx, engineForScript(engine, dominantWordScript(existing)), invCrop); err == nil {
 			subWords = lay.Words
 		}
 
