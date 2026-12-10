@@ -62,7 +62,113 @@ func scrubStrings(rw *rewriter, subs []Pseudonym) error {
 			rw.replace[num] = out
 		}
 	}
+	// Text a stream carries under a filter: a compressed XMP packet, or a
+	// script given as a stream. scrubXMP reads only unfiltered packets.
+	texts := textStreams(rw.r, live, rw.object)
+	for num := range live {
+		obj, err := rw.object(num)
+		if err != nil {
+			continue
+		}
+		stm, ok := obj.(*rawStream)
+		if !ok || !texts[num] && !isXMPStream(stm) {
+			continue
+		}
+		data, err := rw.r.decodeStream(stm.dict, stm.data)
+		if err != nil {
+			continue
+		}
+		if got := applySubs(string(data), subs); got != string(data) {
+			rw.replace[num] = compressedStreamWith(stm.dict, []byte(got))
+		}
+	}
 	return nil
+}
+
+// isXMPStream reports whether a stream is an XML metadata packet.
+func isXMPStream(stm *rawStream) bool {
+	return stm.dict["Subtype"] == Name("XML") || stm.dict["Type"] == Name("Metadata")
+}
+
+// textStreams lists the live streams that hold text with nothing in the
+// stream itself to say so: the /JS of a JavaScript action and the
+// packets of an XFA form.
+func textStreams(r *Reader, live map[int]bool, object func(int) (any, error)) map[int]bool {
+	out := map[int]bool{}
+	var find func(v any, depth int)
+	find = func(v any, depth int) {
+		if depth > maxCopyDepth {
+			return
+		}
+		switch t := v.(type) {
+		case Dict:
+			if ref, ok := t["JS"].(Ref); ok {
+				out[ref.Num] = true
+			}
+			xfa := t["XFA"]
+			if ref, ok := xfa.(Ref); ok {
+				out[ref.Num] = true
+				if arr, err := object(ref.Num); err == nil {
+					xfa = arr
+				}
+			}
+			if arr, ok := xfa.(Array); ok {
+				for _, e := range arr {
+					if ref, ok := e.(Ref); ok {
+						out[ref.Num] = true
+					}
+				}
+			}
+			for _, e := range t {
+				find(e, depth+1)
+			}
+		case Array:
+			for _, e := range t {
+				find(e, depth+1)
+			}
+		}
+	}
+	for num := range live {
+		if obj, err := object(num); err == nil {
+			find(obj, 0)
+		}
+	}
+	return out
+}
+
+// streamResidue searches a stream's decoded data for text a substitution
+// should have removed: a metadata packet or script as text, and a form
+// XObject or tiling pattern by the strings it shows.
+func streamResidue(r *Reader, stm *rawStream, text bool, subs []Pseudonym) string {
+	pt, _ := toInt(r.resolve(stm.dict["PatternType"]))
+	form := r.resolve(stm.dict["Subtype"]) == Name("Form") || pt == 1
+	if !text && !isXMPStream(stm) && !form {
+		return ""
+	}
+	data, err := r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		return ""
+	}
+	if !form {
+		for _, s := range subs {
+			if s.From != "" && bytes.Contains(data, []byte(s.From)) {
+				return fmt.Sprintf("%q survives in a metadata packet or script", s.From)
+			}
+		}
+		return ""
+	}
+	for _, t := range tokenizeContent(data) {
+		str, ok := t.val.(String)
+		if !ok {
+			continue
+		}
+		for _, s := range subs {
+			if s.From != "" && strings.Contains(string(str), s.From) {
+				return fmt.Sprintf("%q survives in the text of a form XObject or pattern", s.From)
+			}
+		}
+	}
+	return ""
 }
 
 // r_isSignature reports whether a dictionary is a signature value.
@@ -227,6 +333,7 @@ func findResidue(r *Reader, subs []Pseudonym) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	texts := textStreams(r, live, r.object)
 	for num := range live {
 		obj, err := r.object(num)
 		if err != nil || obj == nil {
@@ -234,6 +341,11 @@ func findResidue(r *Reader, subs []Pseudonym) (string, error) {
 		}
 		if where := residueIn(obj, subs, 0); where != "" {
 			return fmt.Sprintf("%s (object %d)", where, num), nil
+		}
+		if stm, ok := obj.(*rawStream); ok {
+			if where := streamResidue(r, stm, texts[num], subs); where != "" {
+				return fmt.Sprintf("%s (object %d)", where, num), nil
+			}
 		}
 	}
 	// Check every surviving embedded, associated (/AF), or related (/RF) file.
