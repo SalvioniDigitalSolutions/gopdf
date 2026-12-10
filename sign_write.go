@@ -49,8 +49,25 @@ func (u *Updater) Sign(opts SignOptions) error {
 	if err := validateFieldMDP(opts.FieldMDP); err != nil {
 		return err
 	}
+	// A field's fully qualified name is unique in the form: a second field
+	// named like an existing one is read as that field. Only an unsigned
+	// signature field of that name can take the signature (prepareSignature
+	// signs into it).
+	taken := make(map[string]bool)
+	for _, w := range u.r.formWidgets() {
+		if w.field.Type != FieldSignature || w.fieldD["V"] != nil {
+			taken[w.field.Name] = true
+		}
+	}
 	if opts.FieldName == "" {
-		opts.FieldName = "Signature1"
+		for i := 1; ; i++ {
+			if name := fmt.Sprintf("Signature%d", i); !taken[name] {
+				opts.FieldName = name
+				break
+			}
+		}
+	} else if taken[opts.FieldName] {
+		return fmt.Errorf("gopdf: the document already has a field named %q", opts.FieldName)
 	}
 	if opts.ReservedBytes <= 0 {
 		opts.ReservedBytes = defaultSigReserve
