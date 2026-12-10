@@ -235,7 +235,7 @@ func (d *jpxDecoder) decodeBlockInto(t1 *jpxT1, b *jpxBand, blk *jpxBlock, style
 			if cost < 1 {
 				cost = 1
 			}
-			if cost > int64(d.packetSteps) || !d.spend(int(cost)) {
+			if !d.spendSamples(cost) {
 				d.workOut = true
 				return errJPX
 			}
@@ -309,7 +309,7 @@ func (d *jpxDecoder) inverse53(tc *jpxTileComp) ([]int32, error) {
 			if cost < 1 {
 				cost = 1
 			}
-			if cost > int64(d.packetSteps) || !d.spend(int(cost)) {
+			if !d.spendSamples(cost) {
 				d.workOut = true
 				return nil, errJPX
 			}
@@ -416,7 +416,7 @@ func (d *jpxDecoder) inverse97(tc *jpxTileComp) ([]float32, error) {
 			if cost < 1 {
 				cost = 1
 			}
-			if cost > int64(d.packetSteps) || !d.spend(int(cost)) {
+			if !d.spendSamples(cost) {
 				d.workOut = true
 				return nil, errJPX
 			}
@@ -638,7 +638,7 @@ func jpxPart2MCTTransform(d *jpxDecoder, t *jpxTile, ints [][]int32, floats [][]
 				if work < 1 {
 					work = 1
 				}
-				if work > int64(d.packetSteps) || !d.spend(int(work)) {
+				if !d.spendSamples(work) {
 					d.workOut = true
 					return nil, errJPX
 				}
@@ -740,7 +740,7 @@ func (d *jpxDecoder) inverseATK(tc *jpxTileComp, atk *jpxATK) ([]float32, error)
 			if cost < 1 {
 				cost = 1
 			}
-			if cost > int64(d.packetSteps) || !d.spend(int(cost)) {
+			if !d.spendSamples(cost) {
 				d.workOut = true
 				return nil, errJPX
 			}

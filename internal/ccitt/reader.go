@@ -364,10 +364,10 @@ func (z *reader) Read(p []byte) (int, error) {
 					// tag, and distinguish a 1D row from RTC by probing for a
 					// second consecutive EOL (no valid 1D Huffman code starts
 					// with 11 zero bits).
-					if z.align {
+					err := decodeEOLFill(&z.br)
+					if err == errMissingEOL && z.align {
 						z.br.alignToByteBoundary()
 					}
-					err := decodeEOLFill(&z.br)
 					if err == nil {
 						tag, terr := z.br.nextBit()
 						if terr != nil {
@@ -468,7 +468,8 @@ func (z *reader) penColor() byte {
 func (z *reader) startDecode() error {
 	switch z.subFormat {
 	case Group3:
-		if err := z.decodeEOL(); err != nil {
+		// A leading EOL is usual but optional (PDF EndOfLine false).
+		if err := z.decodeEOL(); err != nil && err != errMissingEOL {
 			return err
 		}
 
@@ -543,15 +544,20 @@ func (z *reader) finishDecode(alreadySeenEOL bool) error {
 		numberOfEOLs--
 	}
 	for ; numberOfEOLs > 0; numberOfEOLs-- {
-		if err := z.decodeEOL(); err != nil {
+		if err := z.decodeEOL(); err == errMissingEOL {
+			// Every row is in; a trailer cut short (PDF EndOfBlock
+			// false) takes none of them away.
+			return nil
+		} else if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// decodeEOL consumes an EOL and any fill bits ahead of it.
 func (z *reader) decodeEOL() error {
-	return decodeEOL(&z.br)
+	return decodeEOLFill(&z.br)
 }
 
 func (z *reader) decodeRow(finalRow bool) error {
@@ -559,7 +565,9 @@ func (z *reader) decodeRow(finalRow bool) error {
 	z.atStartOfRow = true
 	z.penColorIsWhite = true
 
-	if z.align && !z.hasPendingTag {
+	// A Group32D row aligns only where it has no EOL, below: aligning
+	// ahead of the fill bits and EOL could cut into the EOL.
+	if z.align && z.subFormat != Group32D {
 		z.br.alignToByteBoundary()
 	}
 
@@ -571,7 +579,9 @@ func (z *reader) decodeRow(finalRow bool) error {
 			}
 		}
 		err := z.decodeEOL()
-		if finalRow && (err == errMissingEOL) {
+		if err == errMissingEOL {
+			// Rows need not end in an EOL (PDF EndOfLine false); a
+			// stream without them has no RTC either.
 			z.truncated = true
 			return nil
 		}
@@ -588,7 +598,12 @@ func (z *reader) decodeRow(finalRow bool) error {
 		} else {
 			// Optional EOL (with optional fill zero bits) followed by the
 			// 1-bit T.4 tag: 1 = 1D row, 0 = 2D row.
-			if err := decodeEOLFill(&z.br); err != nil && err != errMissingEOL {
+			// The EOL is looked for before aligning: fill bits ahead of it
+			// are skipped with it, and aligning first could cut into it.
+			// Without one, the line starts on the next byte boundary.
+			if err := decodeEOLFill(&z.br); err == errMissingEOL && z.align {
+				z.br.alignToByteBoundary()
+			} else if err != nil && err != errMissingEOL {
 				return err
 			}
 			var err error
