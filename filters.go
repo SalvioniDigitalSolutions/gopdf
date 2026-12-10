@@ -120,6 +120,12 @@ func flateDecode(data []byte) ([]byte, error) {
 // lzwDecode implements the PDF LZW variant: MSB-first codes with an
 // optional "early change" of the code width (the default in PDF).
 func lzwDecode(data []byte, early int) ([]byte, error) {
+	return lzwDecodeLimit(data, early, maxDecodedStream, false)
+}
+
+// lzwDecodeLimit is lzwDecode with an explicit output limit: past limit it
+// returns errStreamTooLarge, or, when truncate is set, the first limit bytes.
+func lzwDecodeLimit(data []byte, early, limit int, truncate bool) ([]byte, error) {
 	const (
 		clearCode = 256
 		eodCode   = 257
@@ -166,7 +172,10 @@ func lzwDecode(data []byte, early int) ([]byte, error) {
 			return nil, errors.New("gopdf: corrupt LZW stream")
 		}
 		out = append(out, entry...)
-		if len(out) > maxDecodedStream {
+		if len(out) > limit {
+			if truncate {
+				return out[:limit], nil
+			}
 			return nil, errStreamTooLarge
 		}
 		if prev != nil && len(table) < 4096 {
