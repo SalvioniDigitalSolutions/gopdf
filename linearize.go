@@ -967,6 +967,11 @@ func Linearize(r *Reader, w io.Writer) error {
 		fmt.Fprintf(&buf, "trailer\n<< /Size %d >>\nstartxref\n%d\n%%%%EOF\n", totalObjs+1, firstXrefOff)
 
 		fileLen := int64(buf.Len())
+		// The hint tables hold offsets and lengths in 32 bits (ISO
+		// 32000-1 Annex F), which a larger file would wrap.
+		if fileLen > math.MaxUint32 {
+			return fmt.Errorf("gopdf: linearize: the file (%d bytes) is larger than the hint tables can address (4 GiB)", fileLen)
+		}
 		// Check fixed-point convergence.
 		converged := pass > 0 &&
 			fileLen == prevFileLen &&
