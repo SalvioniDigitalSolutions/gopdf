@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -1387,6 +1388,11 @@ func IsLinearized(pdfBytes []byte) bool {
 // Stream containing both the Page Offset Hint Table and Shared Object Hint
 // Table. Encrypted PDFs are rejected cleanly with an error.
 func LinearizePDF(pdfBytes []byte) ([]byte, error) {
+	return linearizePDFContext(context.Background(), pdfBytes)
+}
+
+// linearizePDFContext is LinearizePDF stopping once ctx is cancelled.
+func linearizePDFContext(ctx context.Context, pdfBytes []byte) ([]byte, error) {
 	if len(pdfBytes) == 0 {
 		return nil, errors.New("gopdf: empty PDF input for linearization")
 	}
@@ -1394,6 +1400,7 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gopdf: linearize: %w", err)
 	}
+	r.withContext(ctx)
 	if r.IsEncrypted() || r.trailer["Encrypt"] != nil {
 		return nil, errors.New("gopdf: cannot linearize encrypted PDF")
 	}
@@ -1474,6 +1481,9 @@ func LinearizePDF(pdfBytes []byte) ([]byte, error) {
 
 	// Helper returning the prepared override or raw object for oldNum.
 	getObj := func(oldNum int) (any, error) {
+		if err := r.ctxErr(); err != nil {
+			return nil, err
+		}
 		if v, ok := prepared[oldNum]; ok {
 			return v, nil
 		}

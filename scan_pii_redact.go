@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"math"
@@ -229,6 +230,12 @@ func applyPIIRedactionToPDFBytes(pdfBytes []byte, opts PIIRedactOptions) ([]byte
 // forensically scrub raw scan image pixels underneath matched invisible PII
 // words so extracting the embedded image XObject cannot recover redacted PII).
 func applyPIIRedactionToPDFBytesWithAreas(pdfBytes []byte, opts PIIRedactOptions, extraAreas []piiPageArea) ([]byte, int, error) {
+	return applyPIIRedactionToPDFBytesContext(context.Background(), pdfBytes, opts, extraAreas)
+}
+
+// applyPIIRedactionToPDFBytesContext is applyPIIRedactionToPDFBytesWithAreas
+// stopping page by page once ctx is cancelled.
+func applyPIIRedactionToPDFBytesContext(ctx context.Context, pdfBytes []byte, opts PIIRedactOptions, extraAreas []piiPageArea) ([]byte, int, error) {
 	if len(pdfBytes) == 0 {
 		return nil, 0, fmt.Errorf("gopdf: empty PDF input for PII redaction")
 	}
@@ -241,6 +248,7 @@ func applyPIIRedactionToPDFBytesWithAreas(pdfBytes []byte, opts PIIRedactOptions
 	if err != nil {
 		return nil, 0, fmt.Errorf("gopdf: opening PDF for PII redaction: %w", err)
 	}
+	r.withContext(ctx)
 
 	if len(cfg.patterns) == 0 && !cfg.creditCard && !opts.StripMetadata && len(extraAreas) == 0 {
 		out := make([]byte, len(pdfBytes))
@@ -452,7 +460,7 @@ func collectPIIRedactAreasFromReport(report *ScanConvertReport, opts PIIRedactOp
 	findSpans := func(s string) [][2]int {
 		return findPIISpansInString(s, cfg, nil)
 	}
-	return collectMatchingWordAreas(report, findSpans)
+	return collectMatchingWordAreas(report, findSpans, piiWindowPrefilter(cfg, nil))
 }
 
 // collectPIIPseudonymAreasFromReport locates top-left PDF point bounding boxes
@@ -498,10 +506,14 @@ func collectPIIPseudonymAreasFromReport(report *ScanConvertReport, tokMap map[st
 		return spans
 	}
 	findSpans := func(s string) [][2]int { return findSpansAcrossBreaks(s, findLiterals) }
-	return collectMatchingWordAreas(report, findSpans)
+	// Plain substrings: a shorter window's match is in the longer window.
+	may := func(s string) bool { return len(findSpans(s)) > 0 }
+	return collectMatchingWordAreas(report, findSpans, may)
 }
 
-func collectMatchingWordAreas(report *ScanConvertReport, findSpans func(string) [][2]int) []piiPageArea {
+// collectMatchingWordAreas returns the areas of the words findSpans matches;
+// may, when not nil, is a piiWindowPrefilter for findSpans.
+func collectMatchingWordAreas(report *ScanConvertReport, findSpans func(string) [][2]int, may func(string) bool) []piiPageArea {
 	const padPt = 1.5
 	var out []piiPageArea
 	for pIdx, pg := range report.Pages {
@@ -530,6 +542,9 @@ func collectMatchingWordAreas(report *ScanConvertReport, findSpans func(string) 
 				maxEnd++
 			}
 
+			if piiWindowCannotMatch(words, start, maxEnd, may) {
+				continue
+			}
 			// Search LONGEST matching span first (downward from maxEnd to start+1)
 			// so multi-word spans like 6-7 word grouped IBANs are never truncated.
 			matchedEnd := -1

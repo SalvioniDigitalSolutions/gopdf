@@ -223,6 +223,9 @@ type UpdatablePage struct {
 // any form XObjects it draws become editable; every other object in the
 // file is left alone.
 func (u *Updater) Page(index int) (*UpdatablePage, error) {
+	if err := u.r.ctxErr(); err != nil {
+		return nil, err
+	}
 	if index < 0 || index >= u.r.NumPages() {
 		return nil, fmt.Errorf("gopdf: page %d out of range (document has %d pages)",
 			index, u.r.NumPages())

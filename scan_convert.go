@@ -1776,7 +1776,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 	}
 
 	if opts.StreamMedia && opts.RedactPII != nil {
-		redPath, nMarks, cleanup, rerr := applyPIIRedactionStreamedWithAreas(doc, *opts.RedactPII, searchableRedactAreas, opts.SpoolTempDir)
+		redPath, nMarks, cleanup, rerr := applyPIIRedactionStreamedWithAreas(ctx, doc, *opts.RedactPII, searchableRedactAreas, opts.SpoolTempDir)
 		if rerr != nil {
 			return nil, report, fmt.Errorf("gopdf: redacting PII: %w", rerr)
 		}
@@ -1786,7 +1786,10 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 			return nil, report, fmt.Errorf("gopdf: reading redacted spool file: %w", err)
 		}
 		report.PIIRedactions = nMarks
-		scrubbed, _ := scrubScanConvertReportPII(report, *opts.RedactPII)
+		scrubbed, _, serr := scrubScanConvertReportPIIContext(ctx, report, *opts.RedactPII)
+		if serr != nil {
+			return nil, report, serr
+		}
 		if scrubbed != nil {
 			*report = *scrubbed
 		}
@@ -1801,18 +1804,24 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		}
 	} else {
 		var buf bytes.Buffer
-		if _, err := doc.WriteTo(&buf); err != nil {
+		if _, err := doc.WriteToContext(ctx, &buf); err != nil {
+			if ctx.Err() != nil {
+				return nil, report, ctx.Err()
+			}
 			return nil, nil, fmt.Errorf("gopdf: serializing editable PDF: %w", err)
 		}
 		out = buf.Bytes()
 		if opts.RedactPII != nil {
-			redacted, nMarks, rerr := applyPIIRedactionToPDFBytesWithAreas(out, *opts.RedactPII, searchableRedactAreas)
+			redacted, nMarks, rerr := applyPIIRedactionToPDFBytesContext(ctx, out, *opts.RedactPII, searchableRedactAreas)
 			if rerr != nil {
 				return nil, report, fmt.Errorf("gopdf: redacting PII: %w", rerr)
 			}
 			out = redacted
 			report.PIIRedactions = nMarks
-			scrubbed, _ := scrubScanConvertReportPII(report, *opts.RedactPII)
+			scrubbed, _, serr := scrubScanConvertReportPIIContext(ctx, report, *opts.RedactPII)
+			if serr != nil {
+				return nil, report, serr
+			}
 			if scrubbed != nil {
 				*report = *scrubbed
 			}
@@ -1835,7 +1844,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		return nil, report, err
 	}
 	if opts.PseudonymizePII != nil {
-		pseudoBytes, tokMap, nPseudo, perr := applyPIIPseudonymizationToPDFBytes(out, *opts.PseudonymizePII)
+		pseudoBytes, tokMap, nPseudo, perr := applyPIIPseudonymizationToPDFBytesContext(ctx, out, *opts.PseudonymizePII)
 		if perr != nil {
 			return nil, report, fmt.Errorf("gopdf: pseudonymizing PII: %w", perr)
 		}
@@ -1872,7 +1881,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		if opts.OutputEncryption != nil {
 			report.Warnings = append(report.Warnings, "linearization skipped because output encryption is enabled")
 		} else {
-			linBytes, lerr := LinearizePDF(out)
+			linBytes, lerr := linearizePDFContext(ctx, out)
 			if lerr != nil {
 				if !opts.BestEffort {
 					return nil, report, fmt.Errorf("gopdf: linearizing PDF: %w", lerr)
@@ -1889,7 +1898,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		return nil, report, err
 	}
 	if !opts.NoVerify {
-		if err := verifyConvertedPDF(out, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
+		if err := verifyConvertedPDF(ctx, out, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
 			return out, report, err
 		}
 	}
@@ -1981,7 +1990,7 @@ func finalizeConvertedPDFToFile(ctx context.Context, doc *Document, outPath stri
 			if err != nil {
 				return report, fmt.Errorf("gopdf: verification read-back failed: %w", err)
 			}
-			if err := verifyConvertedReader(r2, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
+			if err := verifyConvertedReader(r2.withContext(ctx), report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
 				return report, err
 			}
 		}
@@ -2205,15 +2214,18 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 // verifyConvertedPDF reads back the generated PDF bytes with gopdf.NewReader
 // to guarantee 0 parse errors, exact page count, extractable text, live
 // editable Flow counts, and optional PDF/A & PDF/UA conformance checks.
-func verifyConvertedPDF(pdfBytes []byte, report *ScanConvertReport, pdfa PDFAConformance, pdfua bool, bestEffort bool) error {
+func verifyConvertedPDF(ctx context.Context, pdfBytes []byte, report *ScanConvertReport, pdfa PDFAConformance, pdfua bool, bestEffort bool) error {
 	r2, err := NewReader(pdfBytes)
 	if err != nil {
 		return fmt.Errorf("gopdf: verification read-back failed: %w", err)
 	}
-	return verifyConvertedReader(r2, report, pdfa, pdfua, bestEffort)
+	return verifyConvertedReader(r2.withContext(ctx), report, pdfa, pdfua, bestEffort)
 }
 
 func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConformance, pdfua bool, bestEffort bool) error {
+	if err := r2.ctxErr(); err != nil {
+		return err
+	}
 	if r2.NumPages() != report.TotalPages {
 		return fmt.Errorf("gopdf: verification page count mismatch: got %d, want %d",
 			r2.NumPages(), report.TotalPages)
@@ -2233,6 +2245,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 		}
 	}
 	if pdfa != "" {
+		if err := r2.ctxErr(); err != nil {
+			return err
+		}
 		issues := r2.CheckPDFA(pdfa)
 		if len(issues) == 0 {
 			report.PDFAVerified = true
@@ -2252,6 +2267,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 	if pdfua {
 		// Both of gopdf's checkers: the package-level one checks the
 		// document, the method the structure tree (TH /Scope and the like).
+		if err := r2.ctxErr(); err != nil {
+			return err
+		}
 		issues := append(CheckPDFUA(r2), r2.CheckPDFUA()...)
 		if len(issues) == 0 {
 			report.PDFUAVerified = true
@@ -2269,6 +2287,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 		}
 	}
 	if report.PDFUA2 {
+		if err := r2.ctxErr(); err != nil {
+			return err
+		}
 		issues := r2.CheckPDFUA2()
 		if len(issues) == 0 {
 			report.PDFUA2Verified = true

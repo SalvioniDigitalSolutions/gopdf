@@ -74,8 +74,18 @@ func (d *Document) useDocStructElems() bool {
 }
 
 // WriteTo serializes the document as a complete PDF file.
-func (d *Document) WriteTo(w io.Writer) (int64, error) {
+func (d *Document) WriteTo(w io.Writer) (n int64, err error) {
 	// WriteTo serializes the document as a complete PDF file.
+	defer func() {
+		if rec := recover(); rec != nil {
+			wc, ok := rec.(writeCanceled)
+			if !ok {
+				panic(rec)
+			}
+			n, err = 0, wc.err
+		}
+	}()
+	d.checkWriteCtx()
 	if d.Linearize {
 		return d.writeLinearized(w)
 	}
@@ -490,6 +500,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	var capture bytes.Buffer
 
 	beginObj := func(num int) {
+		d.checkWriteCtx()
 		ow.obj = num
 		if useObjStm {
 			capture.Reset()

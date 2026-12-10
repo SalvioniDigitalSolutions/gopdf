@@ -3,6 +3,8 @@ package gopdf
 import (
 	"bytes"
 	"fmt"
+	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strings"
 	"unicode"
@@ -240,8 +242,8 @@ func checkMetadataStripConformance(opts ScanConvertOptions) error {
 
 // residualPseudonyms returns the substitutions whose From value can still be
 // read in pdfBytes, either as written or across a line break.
-func residualPseudonyms(pdfBytes []byte, subs []Pseudonym) []Pseudonym {
-	r, err := NewReader(pdfBytes)
+func residualPseudonyms(src *Reader, pdfBytes []byte, subs []Pseudonym) []Pseudonym {
+	r, err := src.derived(pdfBytes)
 	if err != nil {
 		return nil
 	}
@@ -269,15 +271,15 @@ func residualPseudonyms(pdfBytes []byte, subs []Pseudonym) []Pseudonym {
 }
 
 // pseudonymResidue reports whether any From value of subs can still be read.
-func pseudonymResidue(pdfBytes []byte, subs []Pseudonym) bool {
-	return len(residualPseudonyms(pdfBytes, subs)) > 0
+func pseudonymResidue(src *Reader, pdfBytes []byte, subs []Pseudonym) bool {
+	return len(residualPseudonyms(src, pdfBytes, subs)) > 0
 }
 
 // redactResidualPseudonyms removes the text of every value in left, as a
 // redaction does, keeping the document's metadata (the redaction rules
 // scrub matches from it).
-func redactResidualPseudonyms(pdfBytes []byte, left []Pseudonym) ([]byte, error) {
-	r, err := NewReader(pdfBytes)
+func redactResidualPseudonyms(src *Reader, pdfBytes []byte, left []Pseudonym) ([]byte, error) {
+	r, err := src.derived(pdfBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -290,7 +292,7 @@ func redactResidualPseudonyms(pdfBytes []byte, left []Pseudonym) ([]byte, error)
 	if _, err := rd.WriteTo(&buf); err != nil {
 		return nil, err
 	}
-	if residualPseudonyms(buf.Bytes(), left) != nil {
+	if residualPseudonyms(r, buf.Bytes(), left) != nil {
 		return nil, fmt.Errorf("a value is still readable after redaction")
 	}
 	return buf.Bytes(), nil
@@ -311,14 +313,104 @@ func pseudonymizeAcrossLines(r *Reader, subs []Pseudonym) (pseudonymRerun, bool)
 	if err != nil {
 		return pseudonymRerun{}, false
 	}
-	fresh, err := NewReader(raw)
+	fresh, err := r.derived(raw)
 	if err != nil {
 		return pseudonymRerun{}, false
 	}
 	var buf bytes.Buffer
 	res, err := pseudonymize(fresh, &buf, subs, true)
-	if err != nil || pseudonymResidue(buf.Bytes(), subs) {
+	if err != nil || pseudonymResidue(r, buf.Bytes(), subs) {
 		return pseudonymRerun{}, false
 	}
 	return pseudonymRerun{out: buf.Bytes(), count: res.Total()}, true
+}
+
+// piiWindowPrefilter returns a test that tells, from the longest window of
+// words a PII search starts at, whether any shorter window starting there
+// can match: the plain and hyphen-closed joins of a shorter window are
+// substrings of the longer one's, bounded by spaces. The test is loose (a
+// credit-card candidate without its checksum, which a longer run of digit
+// groups can fail where a shorter one passes) and is nil, meaning every
+// window is tried, when a pattern is anchored to the start or end of the
+// text.
+//
+// Without it every word of a page was tried as the start of up to twelve
+// windows, each joined three ways and searched with every rule: scrubbing
+// the report of a 120-page conversion took 27 s.
+func piiWindowPrefilter(cfg piiResolvedConfig, literals []string) func(string) bool {
+	for _, re := range cfg.patterns {
+		if regexpAnchored(re) {
+			return nil
+		}
+	}
+	return func(s string) bool {
+		texts := []string{s}
+		for _, v := range piiTextViews(s) {
+			texts = append(texts, v.text)
+		}
+		for _, t := range texts {
+			if cfg.creditCard && piiCreditCardCandidateRe.MatchString(t) {
+				return true
+			}
+			for _, re := range cfg.patterns {
+				if re.MatchString(t) {
+					return true
+				}
+			}
+			for _, lit := range literals {
+				if len(literalRanges(t, lit, matchWords)) > 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+// piiWindowCannotMatch reports whether no window words[start:e], e <= end,
+// can match: the prefilter finds nothing in the window's joins, and no pair
+// of its words is an OCR split joined without a space (whose join is not a
+// substring of the longer one's).
+func piiWindowCannotMatch(words []ConvertedWord, start, end int, may func(string) bool) bool {
+	if may == nil {
+		return false
+	}
+	for k := start + 1; k < end; k++ {
+		if tightPIIJoin(words[k-1], words[k]) {
+			return false
+		}
+	}
+	joined, _ := joinConvertedWordsWindow(words, start, end, false)
+	if may(joined) {
+		return false
+	}
+	if windowHasTrailingHyphen(words, start, end) {
+		if joinedH, _ := joinConvertedWordsWindow(words, start, end, true); may(joinedH) {
+			return false
+		}
+	}
+	return true
+}
+
+// regexpAnchored reports whether re matches at the start or end of the text
+// or of a line (^, $, \A, \z), or cannot be parsed to tell.
+func regexpAnchored(re *regexp.Regexp) bool {
+	tree, err := syntax.Parse(re.String(), syntax.Perl)
+	if err != nil {
+		return true
+	}
+	var walk func(*syntax.Regexp) bool
+	walk = func(n *syntax.Regexp) bool {
+		switch n.Op {
+		case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText:
+			return true
+		}
+		for _, s := range n.Sub {
+			if walk(s) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(tree)
 }

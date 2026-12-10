@@ -44,8 +44,19 @@ func scrubScanConvertReportPII(rep *ScanConvertReport, opts PIIRedactOptions) (*
 // while also scrubbing explicit literal strings and using replacement (which
 // defaults to "[REDACTED]" when empty).
 func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactOptions, literals []string, replacement string) (*ScanConvertReport, int) {
+	out, n, _ := scrubReportPIIContext(context.Background(), rep, opts, literals, replacement)
+	return out, n
+}
+
+// scrubScanConvertReportPIIContext is scrubScanConvertReportPII stopping
+// once ctx is cancelled.
+func scrubScanConvertReportPIIContext(ctx context.Context, rep *ScanConvertReport, opts PIIRedactOptions) (*ScanConvertReport, int, error) {
+	return scrubReportPIIContext(ctx, rep, opts, nil, defaultPIIScrubReplacement)
+}
+
+func scrubReportPIIContext(ctx context.Context, rep *ScanConvertReport, opts PIIRedactOptions, literals []string, replacement string) (*ScanConvertReport, int, error) {
 	if rep == nil {
-		return nil, 0
+		return nil, 0, nil
 	}
 	if replacement == "" {
 		replacement = defaultPIIScrubReplacement
@@ -68,10 +79,11 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 	})
 
 	if len(cfg.patterns) == 0 && !cfg.creditCard && len(cleanLits) == 0 {
-		return cloned, 0
+		return cloned, 0, nil
 	}
 
 	totalScrubbed := 0
+	mayMatch := piiWindowPrefilter(cfg, cleanLits)
 	scrubField := func(dst *string) {
 		if dst == nil || *dst == "" {
 			return
@@ -84,6 +96,9 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 	}
 
 	for pi := range cloned.Pages {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
 		pg := &cloned.Pages[pi]
 
 		for bi := range pg.Blocks {
@@ -129,6 +144,11 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 		// maxPIIWordSpan words) so 6-7 word grouped IBANs are never truncated.
 		usedWord := make([]bool, len(pg.Words))
 		for start := 0; start < len(pg.Words); start++ {
+			if start%64 == 63 {
+				if err := ctx.Err(); err != nil {
+					return nil, 0, err
+				}
+			}
 			if usedWord[start] || pg.Words[start].Text == replacement {
 				continue
 			}
@@ -148,6 +168,9 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 			}
 			matched := false
 			findSpans := func(t string) [][2]int { return findPIISpansInString(t, cfg, cleanLits) }
+			if piiWindowCannotMatch(pg.Words, start, maxEnd, mayMatch) {
+				continue
+			}
 			for end := maxEnd; end >= start+2; end-- {
 				joined, sp, ok := matchPIIWordWindow(pg.Words, start, end, findSpans)
 				if ok {
@@ -196,7 +219,7 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 		scrubField(&cloned.CrossPageLinks[ci].Kind)
 	}
 
-	return cloned, totalScrubbed
+	return cloned, totalScrubbed, nil
 }
 
 func resolvePIIScrubConfigTolerant(opts PIIRedactOptions) piiResolvedConfig {
@@ -736,6 +759,13 @@ type piiPseudoMatch struct {
 // cleanly without leaving original bytes behind, and returns (out, tokenMap,
 // count, err) where tokenMap maps each emitted token back to its original text.
 func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOptions) (out []byte, tokenMap map[string]string, count int, err error) {
+	return applyPIIPseudonymizationToPDFBytesContext(context.Background(), pdfBytes, opts)
+}
+
+// applyPIIPseudonymizationToPDFBytesContext is
+// applyPIIPseudonymizationToPDFBytes stopping page by page once ctx is
+// cancelled.
+func applyPIIPseudonymizationToPDFBytesContext(ctx context.Context, pdfBytes []byte, opts PIIPseudonymizeOptions) (out []byte, tokenMap map[string]string, count int, err error) {
 	if len(pdfBytes) == 0 {
 		return nil, nil, 0, errors.New("gopdf: empty PDF input for PII pseudonymization")
 	}
@@ -749,6 +779,7 @@ func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOpt
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("gopdf: opening PDF for PII pseudonymization: %w", err)
 	}
+	r.withContext(ctx)
 
 	tokenMap = make(map[string]string)
 	if len(rules) == 0 && !wantCreditCard && len(opts.Literals) == 0 {
@@ -916,8 +947,8 @@ func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOpt
 	// a line break runs through ("555-321-\n7788") passes the check
 	// untouched and its line-crossing pass never runs. Look again the way
 	// the values were found, and run that pass if one is still readable.
-	if residual := residualPseudonyms(out, subs); len(residual) > 0 {
-		if r2, rerr := NewReader(out); rerr == nil {
+	if residual := residualPseudonyms(r, out, subs); len(residual) > 0 {
+		if r2, rerr := r.derived(out); rerr == nil {
 			if again, ok := pseudonymizeAcrossLines(r2, residual); ok {
 				out = again.out
 				count += again.count
@@ -925,8 +956,8 @@ func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOpt
 		}
 		// A value neither pass could replace is redacted rather than left
 		// readable: a leaked value is the worse failure.
-		if left := residualPseudonyms(out, subs); len(left) > 0 {
-			redacted, rerr := redactResidualPseudonyms(out, left)
+		if left := residualPseudonyms(r, out, subs); len(left) > 0 {
+			redacted, rerr := redactResidualPseudonyms(r, out, left)
 			if rerr != nil {
 				return nil, nil, 0, fmt.Errorf("gopdf: pseudonymizing PII: %d value(s) a line break runs through could not be replaced or redacted: %w", len(left), rerr)
 			}
@@ -1364,10 +1395,10 @@ func parsePrivateKeyPEM(pemBytes []byte) (crypto.Signer, error) {
 // holding duplicate full-PDF byte slices in heap RAM. Callers must invoke the
 // returned cleanup function once finished reading outPath.
 func applyPIIRedactionStreamed(doc *Document, opts PIIRedactOptions, tempDir string) (outPath string, nMarks int, cleanup func(), err error) {
-	return applyPIIRedactionStreamedWithAreas(doc, opts, nil, tempDir)
+	return applyPIIRedactionStreamedWithAreas(context.Background(), doc, opts, nil, tempDir)
 }
 
-func applyPIIRedactionStreamedWithAreas(doc *Document, opts PIIRedactOptions, extraAreas []piiPageArea, tempDir string) (outPath string, nMarks int, cleanup func(), err error) {
+func applyPIIRedactionStreamedWithAreas(ctx context.Context, doc *Document, opts PIIRedactOptions, extraAreas []piiPageArea, tempDir string) (outPath string, nMarks int, cleanup func(), err error) {
 	if doc == nil {
 		return "", 0, nil, errors.New("gopdf: nil Document for streamed PII redaction")
 	}
@@ -1391,8 +1422,11 @@ func applyPIIRedactionStreamedWithAreas(doc *Document, opts PIIRedactOptions, ex
 		return "", 0, nil, err
 	}
 
-	if err := doc.Save(inPath); err != nil {
+	if err := doc.saveContext(ctx, inPath); err != nil {
 		_ = os.Remove(inPath)
+		if ctx.Err() != nil {
+			return "", 0, nil, ctx.Err()
+		}
 		return "", 0, nil, fmt.Errorf("gopdf: saving document to redaction spool: %w", err)
 	}
 
@@ -1405,6 +1439,7 @@ func applyPIIRedactionStreamedWithAreas(doc *Document, opts PIIRedactOptions, ex
 		_ = os.Remove(inPath)
 		return "", 0, nil, fmt.Errorf("gopdf: opening spooled PDF for redaction: %w", err)
 	}
+	r.withContext(ctx)
 
 	rd := Redact(r)
 	rd.StripMetadata(opts.StripMetadata)

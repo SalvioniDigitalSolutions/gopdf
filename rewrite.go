@@ -176,7 +176,12 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 		refValid:       rw.refIsLive,
 	}
 	offsets := make(map[int]int64, len(nums)+1)
-	for _, num := range nums {
+	for i, num := range nums {
+		if i%64 == 0 {
+			if err := rw.r.ctxErr(); err != nil {
+				return ow.n, err
+			}
+		}
 		obj, err := rw.object(num)
 		if err != nil || obj == nil {
 			// Write a placeholder so the number stays defined rather

@@ -137,7 +137,7 @@ func Pseudonymize(r *Reader, w io.Writer, subs []Pseudonym) (PseudonymizeResult,
 	if merr != nil {
 		return res, err
 	}
-	fresh, ferr := NewReader(raw)
+	fresh, ferr := r.derived(raw)
 	if ferr != nil {
 		return res, err
 	}
@@ -244,7 +244,7 @@ func pseudonymize(r *Reader, w io.Writer, subs []Pseudonym, acrossLines bool) (P
 	if _, err := u.WriteTo(&updated); err != nil {
 		return PseudonymizeResult{}, err
 	}
-	reread, err := NewReader(updated.Bytes())
+	reread, err := r.derived(updated.Bytes())
 	if err != nil {
 		return PseudonymizeResult{}, fmt.Errorf(
 			"gopdf: the substituted document could not be read back: %w", err)
@@ -276,7 +276,7 @@ func pseudonymize(r *Reader, w io.Writer, subs []Pseudonym, acrossLines bool) (P
 	if _, err := rw.writeTo(&final); err != nil {
 		return PseudonymizeResult{}, err
 	}
-	if err := checkPseudonymized(final.Bytes(), clean, out); err != nil {
+	if err := checkPseudonymized(r, final.Bytes(), clean, out); err != nil {
 		return PseudonymizeResult{}, err
 	}
 	if _, err := w.Write(final.Bytes()); err != nil {
@@ -305,8 +305,8 @@ func PseudonymizeFile(src, dst string, subs []Pseudonym) (PseudonymizeResult, er
 // can still be found — on the page, in a string anywhere in the object
 // graph, or in a metadata packet — and that what was meant to replace it
 // arrived.
-func checkPseudonymized(out []byte, subs []Pseudonym, res PseudonymizeResult) error {
-	r, err := NewReader(out)
+func checkPseudonymized(src *Reader, out []byte, subs []Pseudonym, res PseudonymizeResult) error {
+	r, err := src.derived(out)
 	if err != nil {
 		return fmt.Errorf("gopdf: the pseudonymized document could not be read back: %w", err)
 	}

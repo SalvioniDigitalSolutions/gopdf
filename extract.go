@@ -36,6 +36,9 @@ func (r *Reader) PageText(index int) (string, error) {
 // PageTextWithOptions extracts the text of a page (0-based index) using the
 // provided extraction options (such as /E abbreviation expansion).
 func (r *Reader) PageTextWithOptions(index int, opts ExtractOpts) (string, error) {
+	if err := r.ctxErr(); err != nil {
+		return "", err
+	}
 	if index < 0 || index >= len(r.pages) {
 		return "", fmt.Errorf("gopdf: page %d out of range", index)
 	}

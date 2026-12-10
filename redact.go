@@ -313,7 +313,7 @@ func (rd *Redactor) checkRemoved(out []byte) error {
 	if len(rd.literals) == 0 && len(rd.patterns) == 0 {
 		return nil
 	}
-	r, err := NewReader(out)
+	r, err := rd.r.derived(out)
 	if err != nil {
 		return fmt.Errorf("gopdf: the redacted document could not be read back: %w", err)
 	}
@@ -409,7 +409,7 @@ func (rd *Redactor) checkAttachments(out []byte) error {
 	if len(rd.literals) == 0 && len(rd.patterns) == 0 {
 		return nil
 	}
-	r, err := NewReader(out)
+	r, err := rd.r.derived(out)
 	if err != nil {
 		return nil // the document itself was already checked
 	}
@@ -756,6 +756,9 @@ func (rd *Redactor) buildPlan() error {
 		}
 	}
 	rd.settleCopiedForms()
+	if err := rd.r.ctxErr(); err != nil {
+		return err
+	}
 	if err := rd.planUnscannedForms(); err != nil {
 		return err
 	}
@@ -1200,6 +1203,9 @@ func redactString(text string, literals []string, patterns []*regexp.Regexp, mod
 
 // planPage works out every change to one page.
 func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
+	if err := rd.r.ctxErr(); err != nil {
+		return err
+	}
 	pi := rd.r.pages[page]
 	areas := rd.areas[page]
 

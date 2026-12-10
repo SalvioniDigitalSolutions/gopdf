@@ -2,6 +2,7 @@ package gopdf
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/x509"
 	"errors"
@@ -16,6 +17,11 @@ import (
 //
 // A Reader is not safe for concurrent use.
 type Reader struct {
+	// ctx, when set, stops the passes that read the document page by
+	// page (text extraction, updating, redaction, rewriting) once it is
+	// cancelled. The converter sets it; see readerCtxErr.
+	ctx context.Context
+
 	data    []byte
 	src     io.ReaderAt // non-nil for lazy streaming readers (NewReaderFrom / OpenStreaming)
 	srcSize int64
@@ -1248,4 +1254,32 @@ func (r *Reader) pageContent(page Dict) ([]byte, error) {
 		}
 	}
 	return bytes.Join(parts, []byte("\n")), nil
+}
+
+// ctxErr returns the error of the reader's context once it is cancelled.
+func (r *Reader) ctxErr() error {
+	if r == nil || r.ctx == nil {
+		return nil
+	}
+	return r.ctx.Err()
+}
+
+// withContext sets the context that stops r's page passes and returns r.
+func (r *Reader) withContext(ctx context.Context) *Reader {
+	if r != nil {
+		r.ctx = ctx
+	}
+	return r
+}
+
+// derived opens data, a document produced from r, with r's context.
+func (r *Reader) derived(data []byte) (*Reader, error) {
+	d, err := NewReader(data)
+	if err != nil {
+		return nil, err
+	}
+	if r != nil {
+		d.ctx = r.ctx
+	}
+	return d, nil
 }
