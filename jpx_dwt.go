@@ -7,7 +7,13 @@ package gopdf
 
 // decode decodes every tile and assembles the picture.
 func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
-	img.width, img.height = d.xsiz-d.xo, d.ysiz-d.yo
+	// At a reduced resolution every coordinate on the reference grid is
+	// divided by two for each level dropped, rounding up, which is where
+	// the standard puts the samples of a lower resolution.
+	r := uint(d.reduce)
+	xsiz, ysiz := jpxCeilPow2(d.xsiz, r), jpxCeilPow2(d.ysiz, r)
+	xo, yo := jpxCeilPow2(d.xo, r), jpxCeilPow2(d.yo, r)
+	img.width, img.height = xsiz-xo, ysiz-yo
 	// Each component is decoded on its own grid, which is coarser than
 	// the picture's where the component is subsampled.
 	type grid struct {
@@ -16,8 +22,9 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 	}
 	grids := make([]grid, len(d.comps))
 	for i, c := range d.comps {
-		g := grid{x0: jpxCeilDiv(d.xo, c.dx), y0: jpxCeilDiv(d.yo, c.dy)}
-		g.w, g.h = jpxCeilDiv(d.xsiz, c.dx)-g.x0, jpxCeilDiv(d.ysiz, c.dy)-g.y0
+		g := grid{x0: jpxCeilPow2(jpxCeilDiv(d.xo, c.dx), r), y0: jpxCeilPow2(jpxCeilDiv(d.yo, c.dy), r)}
+		g.w = jpxCeilPow2(jpxCeilDiv(d.xsiz, c.dx), r) - g.x0
+		g.h = jpxCeilPow2(jpxCeilDiv(d.ysiz, c.dy), r) - g.y0
 		if g.w <= 0 || g.h <= 0 {
 			return nil, errJPX
 		}
@@ -39,6 +46,21 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 		if d.workOut {
 			// A picture decoded part of the way is not the picture.
 			return nil, errJPXBudget
+		}
+
+		// The resolutions above the ones kept are read past and never
+		// decoded, and each tile-component shrinks to the bounds of the
+		// highest resolution it keeps.
+		if d.reduce > 0 {
+			for _, tc := range t.comps {
+				keep := len(tc.res) - d.reduce
+				if keep < 1 {
+					return nil, errJPX // chooseReduce saw to this; never trust it blindly
+				}
+				tc.res = tc.res[:keep]
+				top := tc.res[keep-1]
+				tc.x0, tc.y0, tc.x1, tc.y1 = top.x0, top.y0, top.x1, top.y1
+			}
 		}
 
 		ints := make([][]int32, len(t.comps))
@@ -162,9 +184,9 @@ func (d *jpxDecoder) decode(img *jpxImage) (*jpxImage, error) {
 		}
 		plane := make([]int32, img.width*img.height)
 		for y := 0; y < img.height; y++ {
-			gy := max(0, min(g.h-1, (d.yo+y)/c.dy-g.y0))
+			gy := max(0, min(g.h-1, (yo+y)/c.dy-g.y0))
 			for x := 0; x < img.width; x++ {
-				gx := max(0, min(g.w-1, (d.xo+x)/c.dx-g.x0))
+				gx := max(0, min(g.w-1, (xo+x)/c.dx-g.x0))
 				plane[y*img.width+x] = g.data[gy*g.w+gx]
 			}
 		}

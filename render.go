@@ -119,9 +119,15 @@ func (r *Reader) RenderPage(page int, opts RenderOpts) (image.Image, error) {
 // has no substitute). A page that reports missing glyphs is a page with
 // holes in it, and the count is the only way to tell that apart from a
 // page that simply had little text.
+//
+// ImagesMissing is how many images the page asked to be drawn and could
+// not be, because their data could not be decoded. Each one is a hole
+// the size of the picture; on a scanned page it is usually the whole
+// page, which is otherwise indistinguishable from a blank sheet.
 type RenderReport struct {
-	Glyphs  int
-	Missing int
+	Glyphs        int
+	Missing       int
+	ImagesMissing int
 }
 
 // RenderPageDetail draws a page and says what it managed, which matters
@@ -189,13 +195,14 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 
 	subRuns := maxSubRuns
 	nestedRuns := maxNestedSubRuns
-	patCells := 0
+	patCells, imgMissing := 0, 0
 	rn := &renderer{r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
 		pageRotate: pi.rotate, dpiScale: dpiScale,
 		hidden:          hiddenLayersFor(r, opts.OCConfig, opts.OCEvent),
 		subRunBudget:    &subRuns,
 		nestedRunBudget: &nestedRuns,
 		patternCells:    &patCells,
+		imagesMissing:   &imgMissing,
 		gsLoaded:        make(map[any]any),
 		htThresholds:    make(map[*rawStream][]byte),
 		iccCache:        make(map[Ref]*iccColorProfile),
@@ -215,7 +222,7 @@ func (r *Reader) RenderPageDetail(page int, opts RenderOpts) (img image.Image, r
 	if opts.IncludeAnnotations {
 		rn.drawAnnotations(pi.dict, base, 0)
 	}
-	rep = RenderReport{Glyphs: rn.text.drawn, Missing: rn.text.missing}
+	rep = RenderReport{Glyphs: rn.text.drawn, Missing: rn.text.missing, ImagesMissing: imgMissing}
 	return dst, rep, nil
 }
 
@@ -510,6 +517,9 @@ type renderer struct {
 	// govern colour inheritance and vector/image operators represent text.
 	inType3     bool
 	ignoreColor bool
+	// imagesMissing counts the images that could not be decoded and so
+	// were not drawn, shared with every sub-renderer like patternCells.
+	imagesMissing *int
 }
 
 // newCanvas makes a surface for a mask group: black where a luminosity
@@ -1801,6 +1811,29 @@ func (rn *renderer) doXObject(res Dict, name Name, gs renderState, depth int) {
 	}
 }
 
+// imagePixelBudget is how many pixels an image drawn through ctm is
+// worth decoding when it is too large to decode whole: four times the
+// device pixels it covers, so the picture is still sampled at about
+// twice the resolution it is shown at, and never less than a megapixel.
+func (rn *renderer) imagePixelBudget(ctm matrix) int64 {
+	x0, y0 := math.Inf(1), math.Inf(1)
+	x1, y1 := math.Inf(-1), math.Inf(-1)
+	for _, c := range [][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}} {
+		x, y := ctm.apply(c[0], c[1])
+		x0, y0, x1, y1 = math.Min(x0, x), math.Min(y0, y), math.Max(x1, x), math.Max(y1, y)
+	}
+	w := math.Min(math.Max(x1-x0, 1), float64(rn.w))
+	h := math.Min(math.Max(y1-y0, 1), float64(rn.h))
+	return max(int64(4*w*h), 1<<20)
+}
+
+// noteImageMissing records an image that could not be drawn.
+func (rn *renderer) noteImageMissing() {
+	if rn.imagesMissing != nil {
+		*rn.imagesMissing++
+	}
+}
+
 // drawImage paints a raster image into the unit square of the transform.
 // res is the resource dictionary in force, which a colour space given by
 // name is looked up in.
@@ -1850,8 +1883,9 @@ func (rn *renderer) drawImage(stm *rawStream, entry any, gs renderState, res Dic
 	if !rn.chargePattern(img.Width*img.Height/8) || !rn.chargePaint(&box, limit) {
 		return
 	}
-	src, err := img.Decode()
+	src, err := img.decodeAtMost(rn.imagePixelBudget(gs.ctm))
 	if err != nil {
+		rn.noteImageMissing()
 		return
 	}
 	ink := [3]uint8{uint8(clamp01(gs.fill[0]) * 255), uint8(clamp01(gs.fill[1]) * 255), uint8(clamp01(gs.fill[2]) * 255)}

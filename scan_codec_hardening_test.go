@@ -1261,15 +1261,19 @@ func TestScanAcquireRotatedCTMShiftedCropBoxAndUserUnit(t *testing.T) {
 	checkQuad("BL(Yellow)", 110, 225, 240, 220, 20)
 	checkQuad("BR(Green)", 340, 225, 20, 220, 20)
 
-	// 3. Quirky/corrupt image stream must NOT abort acquireScannedPageImage (falls back cleanly to RenderPage).
+	// 3. A corrupt full-page image stream must not panic, and must not be
+	// acquired as the blank sheet RenderPage is left with once the image
+	// is skipped: converting that replaced the page with white paper and
+	// reported success. It is reported instead, and the converter keeps
+	// the original page (best effort) or stops.
 	badPDF := rawImagePage(t, []byte{0xDE, 0xAD, 0xBE, 0xEF},
 		"/Width 100 /Height 100 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /DCTDecode",
 		"q 612 0 0 792 0 0 cm /Im0 Do Q")
 	rBad := NewReaderOrFail(t, badPDF)
 	infoBad := classifyPage(rBad, 0)
-	fallbackImg, _, err := acquireScannedPageImage(rBad, 0, infoBad, 72, false)
-	if err != nil || fallbackImg == nil || fallbackImg.Bounds().Dx() <= 0 {
-		t.Fatalf("acquireScannedPageImage should fall back cleanly on corrupt image, got img=%v err=%v", fallbackImg, err)
+	blankImg, _, err := acquireScannedPageImage(rBad, 0, infoBad, 72, false)
+	if err == nil {
+		t.Fatalf("acquireScannedPageImage acquired %v from a page whose only image cannot be decoded", blankImg.Bounds())
 	}
 }
 

@@ -27,6 +27,12 @@ import (
 
 var errJPX = errors.New("gopdf: malformed JPEG 2000 stream")
 
+// errJPXTooLarge is a well-formed picture with more samples than a
+// decoded stream may hold. It is kept apart from errJPX so that a caller
+// who can make do with fewer pixels — a renderer, the scan converter —
+// can ask for the picture at a lower resolution instead of losing it.
+var errJPXTooLarge = errors.New("gopdf: JPEG 2000 picture has more samples than a decoded image may hold")
+
 // jpxUnsupported names a feature of the standard that is met and not
 // decoded, so a caller is told what stood in the way.
 func jpxUnsupported(what string) error {
@@ -209,6 +215,14 @@ type jpxDecoder struct {
 	// first and on packetSteps after; laying structure out never does.
 	sampleSteps int
 	workOut     bool // the work budget ran out; decoding fails with errJPXBudget
+	// reducible lets parse accept a picture larger than jpxSampleLimit,
+	// to be decoded at a lower resolution chosen after the headers are
+	// read: the highest at which it has no more than pixelCap pixels (and
+	// stays within jpxSampleLimit). reduce is the number of resolution
+	// levels dropped.
+	reducible bool
+	pixelCap  int64
+	reduce    int
 	// ppm holds packet headers the main header carries on behalf of the
 	// tile-parts, one length-prefixed run for each in the order they come.
 	ppm     map[int][]byte
@@ -303,16 +317,85 @@ func (d *jpxDecoder) spend(n int) bool {
 // decodeJPX decodes a JPEG 2000 picture, bare or wrapped in its file
 // format.
 func decodeJPX(data []byte) (*jpxImage, error) {
+	return decodeJPXCapped(data, 0, false)
+}
+
+// decodeJPXReduced decodes a JPEG 2000 picture at the highest resolution
+// at which it has no more than maxPixels pixels and its samples stay
+// within the cap every decoded stream is held to, dropping as few of the
+// wavelet's resolution levels as that takes. Each level dropped halves
+// the width and the height. A picture that fits is decoded whole, exactly as
+// decodeJPX would; one that would not fit even at the lowest resolution
+// its levels allow reports errJPXTooLarge.
+//
+// The levels dropped are never decoded: their code-blocks are read past
+// and their coefficients are never allocated, so the memory a picture
+// costs is that of the picture returned, not the one stored.
+func decodeJPXReduced(data []byte, maxPixels int64) (*jpxImage, error) {
+	return decodeJPXCapped(data, maxPixels, true)
+}
+
+// jpxSampleLimit is the most samples a picture may decode to: the cap
+// every decoded stream is held to. It is a variable only so that tests
+// can exercise a picture over it without one of sixty-four megabytes.
+var jpxSampleLimit int64 = jpxMaxSamples
+
+func decodeJPXCapped(data []byte, maxPixels int64, reducible bool) (*jpxImage, error) {
 	img := &jpxImage{alpha: -1}
 	cs, err := jpxCodestream(data, img)
 	if err != nil {
 		return nil, err
 	}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: jpxWorkBudget(len(cs))}
+	d := &jpxDecoder{
+		tiles:       map[int]*jpxTile{},
+		budget:      jpxMaxPartBytes,
+		packetSteps: jpxWorkBudget(len(cs)),
+		pixelCap:    maxPixels,
+		reducible:   reducible,
+	}
 	if err := d.parse(cs); err != nil {
 		return nil, err
 	}
+	if reducible {
+		if err := d.chooseReduce(); err != nil {
+			return nil, err
+		}
+	}
 	return d.decode(img)
+}
+
+// chooseReduce picks the fewest resolution levels to drop for the
+// picture to fit within the cap. No more can be dropped than the
+// shallowest tile-component has: below its lowest resolution there is
+// nothing left of it.
+func (d *jpxDecoder) chooseReduce() error {
+	most := d.main.minLevels()
+	for _, t := range d.tiles {
+		most = min(most, t.params.minLevels())
+	}
+	limit := jpxSampleLimit / int64(len(d.comps))
+	if d.pixelCap > 0 && d.pixelCap < limit {
+		limit = d.pixelCap
+	}
+	for r := 0; r <= most; r++ {
+		w := int64(jpxCeilPow2(d.xsiz, uint(r)) - jpxCeilPow2(d.xo, uint(r)))
+		h := int64(jpxCeilPow2(d.ysiz, uint(r)) - jpxCeilPow2(d.yo, uint(r)))
+		if w > 0 && h > 0 && w*h <= limit {
+			d.reduce = r
+			return nil
+		}
+	}
+	return errJPXTooLarge
+}
+
+// minLevels is the fewest decomposition levels any component is coded
+// with.
+func (p *jpxParams) minLevels() int {
+	m := 32
+	for _, c := range p.cod {
+		m = min(m, c.levels)
+	}
+	return m
 }
 
 // --- the file of boxes ---
@@ -561,13 +644,18 @@ func (d *jpxDecoder) parse(cs []byte) error {
 		return err
 	}
 	// The work that decoding samples takes is allowed for in proportion
-	// to the samples there are; readSIZ has held them to jpxMaxSamples.
+	// to the samples there are; readSIZ has held them to jpxSampleLimit.
 	// Layout is not: what a stream lays out is still paid for by bytes.
+	// A picture that may be decoded at reduced resolution is not held to
+	// that limit, but only the resolutions kept are decoded, and those
+	// are, so it is allowed no more than a picture at the limit.
+	var samples int64
 	for _, c := range d.comps {
 		w := jpxCeilDiv(d.xsiz, c.dx) - jpxCeilDiv(d.xo, c.dx)
 		h := jpxCeilDiv(d.ysiz, c.dy) - jpxCeilDiv(d.yo, c.dy)
-		d.sampleSteps += jpxWorkPerSample * max(w, 0) * max(h, 0)
+		samples += int64(max(w, 0)) * int64(max(h, 0))
 	}
+	d.sampleSteps = jpxWorkPerSample * int(min64(samples, jpxSampleLimit))
 	if _, err := d.applyHeaderPart(&d.main, segs[1:], true, true); err != nil {
 		return err
 	}
@@ -761,8 +849,11 @@ func (d *jpxDecoder) readSIZ(b []byte) error {
 		return errJPX
 	}
 	w, h := xsiz-xo, ysiz-yo
-	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim || w*h > jpxMaxSamples/int64(n) {
+	if w <= 0 || h <= 0 || w > jpxMaxDim || h > jpxMaxDim {
 		return errJPX
+	}
+	if !d.reducible && w*h > jpxSampleLimit/int64(n) {
+		return errJPXTooLarge
 	}
 	if xt <= 0 || yt <= 0 || xto > xo || yto > yo ||
 		xto+xt <= xo || yto+yt <= yo {
@@ -1370,4 +1461,11 @@ func jpxReadMCO(p *jpxParams, b []byte) error {
 		p.mco[i] = int(b[1+i])
 	}
 	return nil
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
 }

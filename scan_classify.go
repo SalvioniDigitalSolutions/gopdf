@@ -603,9 +603,12 @@ func acquireHybridRasterImage(r *Reader, page int, info pageClassInfo, targetDPI
 func renderPageForScan(r *Reader, page, pageRotate int, opts RenderOpts) (out *image.NRGBA, err error) {
 	rot := ((pageRotate % 360) + 360) % 360
 	if rot == 0 {
-		img, rerr := r.RenderPage(page, opts)
+		img, rep, rerr := r.RenderPageDetail(page, opts)
 		if rerr != nil {
 			return nil, rerr
+		}
+		if err := scanImagesMissing(page, rep.ImagesMissing); err != nil {
+			return nil, err
 		}
 		return toNRGBA(img), nil
 	}
@@ -649,15 +652,32 @@ func renderPageForScan(r *Reader, page, pageRotate int, opts RenderOpts) (out *i
 		return nil, err
 	}
 	base := matrix{scale, 0, 0, -scale, -vis.LLX * scale, vis.URY * scale}
+	imgMissing := 0
 	rn := &renderer{
 		r: r, dst: dst, w: w, h: h, opts: opts, baseCTM: base,
-		hidden: hiddenLayers(r),
+		hidden:        hiddenLayers(r),
+		imagesMissing: &imgMissing,
 	}
 	rn.run(content, pi.resources, base, newRenderState(), 0)
 	if opts.IncludeAnnotations {
 		rn.drawAnnotations(pi.dict, base, 0)
 	}
+	if err := scanImagesMissing(page, imgMissing); err != nil {
+		return nil, err
+	}
 	return rotate90(dst, rot), nil
+}
+
+// scanImagesMissing refuses a page render that left images out. On a
+// scanned page an image that could not be decoded is usually the scan
+// itself, and the render is then a blank sheet: converting that would
+// replace the page with white paper and report success. Failing instead
+// lets the converter keep the original page (best effort) or stop.
+func scanImagesMissing(page, n int) error {
+	if n == 0 {
+		return nil
+	}
+	return fmt.Errorf("gopdf: page %d: %d image(s) could not be decoded, so the page cannot be converted without losing them", page+1, n)
 }
 
 // tryNativeScanDecode decodes a single full-page scan image directly and
@@ -678,7 +698,10 @@ func tryNativeScanDecode(im ImageRef, pageRotate int) (out *image.NRGBA, ok bool
 	if !axisAligned && !rot90Aligned {
 		return nil, false
 	}
-	decoded, err := im.Decode()
+	// A picture too large to decode whole is decoded at a lower
+	// resolution: the converter scales every page down to
+	// defaultMaxScanSide on its long side anyway.
+	decoded, err := im.decodeAtMost(int64(defaultMaxScanSide) * int64(defaultMaxScanSide))
 	if err != nil || decoded == nil {
 		return nil, false
 	}
