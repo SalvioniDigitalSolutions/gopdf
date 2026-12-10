@@ -72,11 +72,9 @@ func encodeJBIG2GenericMMR(mask []byte, w, h int) ([]byte, error) {
 	copy(regPayload[18:], mmrData)
 	writeJBIG2Segment(&out, 1, 39, 1, regPayload)
 
-	// Segment 2: End of Page Segment (type 49, §7.4.9).
-	writeJBIG2Segment(&out, 2, 49, 1, nil)
-
-	// Segment 3: End of File Segment (type 51, §7.4.11).
-	writeJBIG2Segment(&out, 3, 51, 0, nil)
+	// No end-of-page or end-of-file segment: ISO 32000-1 §7.4.7 says they
+	// shall not be used in a PDF's embedded JBIG2 stream (Poppler reports
+	// them as unknown segments).
 
 	return out.Bytes(), nil
 }

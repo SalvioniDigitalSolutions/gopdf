@@ -96,12 +96,14 @@ func TestJBIG2EncodeRoundTripPixelIdentical(t *testing.T) {
 				t.Fatalf("encodeJBIG2GenericMMR: %v", err)
 			}
 
-			// Verify exact segment structure: 48 (PageInfo), 39 (Immediate Lossless Generic), 49 (EOP), 51 (EOF).
+			// Verify exact segment structure: 48 (PageInfo), 39 (Immediate Lossless Generic).
+			// ISO 32000-1 §7.4.7: the embedded stream carries no end-of-page or
+			// end-of-file segment.
 			segs, err := parseJBIG2Segments(encoded)
 			if err != nil {
 				t.Fatalf("parseJBIG2Segments: %v", err)
 			}
-			wantKinds := []int{48, 39, 49, 51}
+			wantKinds := []int{48, 39}
 			if len(segs) != len(wantKinds) {
 				t.Fatalf("got %d segments, want %d", len(segs), len(wantKinds))
 			}
