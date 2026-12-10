@@ -78,7 +78,7 @@ func TestPDFUAConverterTagsLinksAndHighlights(t *testing.T) {
 					rep.TotalLinks, rep.TotalLowConfidence)
 			}
 			r := NewReaderOrFail(t, out)
-			issues := r.CheckPDFUA()
+			issues := CheckPDFUA(r)
 			if ua2 {
 				issues = r.CheckPDFUA2()
 			}
@@ -267,14 +267,14 @@ func pdfuaUpdate(t *testing.T, base []byte, edit func(u *Updater, r *Reader)) st
 	if _, err := u.WriteTo(&buf); err != nil {
 		t.Fatalf("incremental update: %v", err)
 	}
-	return pdfuaRules(NewReaderOrFail(t, buf.Bytes()).CheckPDFUA())
+	return pdfuaRules(CheckPDFUA(NewReaderOrFail(t, buf.Bytes())))
 }
 
 // Regression: CheckPDFUA used to call a file with untagged annotations
 // verified.
 func TestCheckPDFUAReportsUntaggedAnnotations(t *testing.T) {
 	base, _ := pdfuaAnnotConvert(t, false)
-	if got := pdfuaRules(NewReaderOrFail(t, base).CheckPDFUA()); got != "" {
+	if got := pdfuaRules(CheckPDFUA(NewReaderOrFail(t, base))); got != "" {
 		t.Fatalf("baseline converter output is not clean:\n%s", got)
 	}
 
@@ -441,7 +441,7 @@ func TestPDFUAWriterTagsOtherAnnotations(t *testing.T) {
 	doc := New()
 	doc.SetInfo(Info{Title: "Annotations"})
 	doc.docLang = "en"
-	doc.SetPDFUA(true)
+	doc.SetPDFUA1(true)
 	p := doc.AddPageSize(Letter)
 	p.op("/P << /MCID 0 >> BDC 0 0 1 rg 50 600 300 50 re f EMC")
 	doc.structElems = append(doc.structElems, docStructElem{role: "P", page: p, mcid: 0})
@@ -474,7 +474,7 @@ func TestPDFUAWriterTagsOtherAnnotations(t *testing.T) {
 		t.Errorf("a second WriteTo wrote different bytes")
 	}
 	r := NewReaderOrFail(t, out)
-	for _, iss := range r.CheckPDFUA() {
+	for _, iss := range CheckPDFUA(r) {
 		switch iss.Rule {
 		case "Annot", "Link", "Form", "Tabs":
 			t.Errorf("CheckPDFUA: %v", iss)

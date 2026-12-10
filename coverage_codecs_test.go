@@ -292,7 +292,7 @@ func TestSignatureVerifyExtraVariants(t *testing.T) {
 	h256.Write(fileBytes[20:])
 	fileDigest := h256.Sum(nil)
 
-	signedForm, carriedForm, err := buildSignedAttributes(fileDigest, time.Now())
+	signedForm, carriedForm, err := buildSignedAttributes(fileDigest, time.Now(), nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}

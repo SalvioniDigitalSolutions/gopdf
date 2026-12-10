@@ -103,8 +103,15 @@ func indexOf(list []int, v int) int {
 // rebuildPageTree writes the flattened /Pages node and pins each surviving
 // page's inherited attributes onto the page itself.
 func (u *Updater) rebuildPageTree() error {
-	if u.pageOrder == nil {
+	if u.pageOrder == nil && len(u.appendedPages) == 0 {
 		return nil
+	}
+	order := u.pageOrder
+	if order == nil {
+		order = make([]int, u.r.NumPages())
+		for i := range order {
+			order[i] = i
+		}
 	}
 	root, _ := u.r.resolve(u.r.trailer["Root"]).(Dict)
 	pagesRef, ok := root["Pages"].(Ref)
@@ -116,9 +123,12 @@ func (u *Updater) rebuildPageTree() error {
 		return fmt.Errorf("gopdf: malformed page tree root")
 	}
 
-	kids := make(Array, 0, len(u.pageOrder))
-	for _, idx := range u.pageOrder {
-		num, _ := u.r.pageObjectNumber(idx)
+	kids := make(Array, 0, len(order)+len(u.appendedPages))
+	for _, idx := range order {
+		num, ok := u.r.pageObjectNumber(idx)
+		if !ok {
+			return fmt.Errorf("gopdf: page %d is not an indirect object", idx)
+		}
 		pi := u.r.pages[idx]
 		dict := cloneDict(u.pageDict(num, idx))
 		// Attributes that used to come from an ancestor must now be
@@ -132,11 +142,25 @@ func (u *Updater) rebuildPageTree() error {
 				pi.mediaBox[0], pi.mediaBox[1], pi.mediaBox[2], pi.mediaBox[3],
 			}
 		}
+		if _, ok := dict["CropBox"]; !ok && pi.cropBox != nil {
+			dict["CropBox"] = Array{
+				pi.cropBox[0], pi.cropBox[1], pi.cropBox[2], pi.cropBox[3],
+			}
+		}
 		if _, ok := dict["Rotate"]; !ok && pi.rotate != 0 {
 			dict["Rotate"] = int64(pi.rotate)
 		}
 		u.set(num, dict)
-		kids = append(kids, Ref{Num: num})
+		kids = append(kids, u.refFor(num))
+		for _, ap := range u.appendedPages {
+			if ap.afterPage == idx {
+				if pd, ok := u.changed[ap.pageNum].(Dict); ok {
+					pd["Parent"] = pagesRef
+					u.set(ap.pageNum, pd)
+				}
+				kids = append(kids, Ref{Num: ap.pageNum})
+			}
+		}
 	}
 
 	newRoot := cloneDict(pagesDict)

@@ -101,7 +101,7 @@ var jpxSignCtx = [3][3][2]uint8{
 type jpxT1 struct {
 	w, h, fw int
 	fl, nb   []uint8
-	mag      []int32
+	mag      []int64
 	cx       [19]mqContext
 	mq       *mqDecoder
 	raw      jpxRawBits
@@ -154,7 +154,7 @@ func (t *jpxT1) decodeBlock(blk *jpxBlock, orient, style, roi int) {
 	t.fw = t.w + 2
 	n := t.fw * (t.h + 2)
 	if cap(t.fl) < n {
-		t.fl, t.nb, t.mag = make([]uint8, n), make([]uint8, n), make([]int32, n)
+		t.fl, t.nb, t.mag = make([]uint8, n), make([]uint8, n), make([]int64, n)
 	}
 	t.fl, t.nb, t.mag = t.fl[:n], t.nb[:n], t.mag[:n]
 	clear(t.fl)
@@ -168,7 +168,7 @@ func (t *jpxT1) decodeBlock(blk *jpxBlock, orient, style, roi int) {
 	for si := range blk.segs {
 		seg := &blk.segs[si]
 		// Below the fourth plane a bypassing block sends its first two
-		// passes of each plane raw.
+		// passes of each plane raw (ISO/IEC 15444-1 Table D.9).
 		raw := style&0x01 != 0 && plane <= blk.numbps+roi-4 && kind < 2
 		if raw {
 			t.raw = jpxRawBits{data: seg.data}
@@ -205,7 +205,7 @@ func (t *jpxT1) decodeBlock(blk *jpxBlock, orient, style, roi int) {
 		// magnitudes here carry one bit below the binary point.
 		thresh := int64(2) << uint(roi)
 		for i, m := range t.mag {
-			if int64(m) >= thresh {
+			if m >= thresh {
 				t.mag[i] = m >> uint(roi)
 			}
 		}
@@ -214,7 +214,7 @@ func (t *jpxT1) decodeBlock(blk *jpxBlock, orient, style, roi int) {
 
 // become marks a coefficient significant, reads its sign, and tells its
 // neighbours.
-func (t *jpxT1) become(i, y int, raw bool, value int32) {
+func (t *jpxT1) become(i, y int, raw bool, value int64) {
 	fl, fw := t.fl, t.fw
 	var neg int
 	if raw {
@@ -260,7 +260,7 @@ func (t *jpxT1) become(i, y int, raw bool, value int32) {
 }
 
 func (t *jpxT1) significance(plane uint, raw bool) {
-	one := int32(1) << plane
+	one := int64(1) << plane
 	value := one | one>>1
 	zc := &jpxZC[t.orient]
 	for k := 0; k < t.h; k += 4 {
@@ -286,7 +286,7 @@ func (t *jpxT1) significance(plane uint, raw bool) {
 }
 
 func (t *jpxT1) refinement(plane uint, raw bool) {
-	half := int32(1) << plane >> 1
+	half := int64(1) << plane >> 1
 	for k := 0; k < t.h; k += 4 {
 		for x := 0; x < t.w; x++ {
 			for y := k; y < k+4 && y < t.h; y++ {
@@ -319,7 +319,7 @@ func (t *jpxT1) refinement(plane uint, raw bool) {
 }
 
 func (t *jpxT1) cleanup(plane uint) {
-	one := int32(1) << plane
+	one := int64(1) << plane
 	value := one | one>>1
 	zc := &jpxZC[t.orient]
 	fw := t.fw

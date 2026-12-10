@@ -329,6 +329,18 @@ func (rd *Redactor) checkRemoved(out []byte) error {
 		text.WriteString(r.annotationText(i))
 		text.WriteString("\n")
 	}
+	if st := r.StructText(); st != "" {
+		text.WriteString(st)
+		text.WriteString("\n")
+	}
+	if stStr := structTreeStrings(r); stStr != "" {
+		text.WriteString(stStr)
+		text.WriteString("\n")
+	}
+	if outStr := outlineStrings(r); outStr != "" {
+		text.WriteString(outStr)
+		text.WriteString("\n")
+	}
 	// A word the document split across a line break is one word, and the
 	// matcher joins the halves before deciding anything about them. The
 	// check has to read the page the same way or the two disagree in
@@ -401,11 +413,7 @@ func (rd *Redactor) checkAttachments(out []byte) error {
 	if err != nil {
 		return nil // the document itself was already checked
 	}
-	for _, a := range r.Attachments() {
-		data, err := a.Data()
-		if err != nil {
-			continue
-		}
+	checkBlob := func(name string, data []byte) error {
 		text := string(data)
 		for _, lit := range rd.literals {
 			if !containsBounded(text, lit, rd.mode()) {
@@ -413,18 +421,153 @@ func (rd *Redactor) checkAttachments(out []byte) error {
 			}
 			return fmt.Errorf("gopdf: %q is still in the attached file %q, which "+
 				"redaction does not reach into; remove that attachment before "+
-				"redacting, and the output has been withheld", lit, a.Name)
+				"redacting, and the output has been withheld", lit, name)
 		}
 		for _, re := range rd.patterns {
 			if m := re.FindString(text); m != "" {
 				return fmt.Errorf("gopdf: %q in the attached file %q still matches "+
 					"%v; redaction does not reach into an attachment, so remove "+
 					"that attachment before redacting, and the output has been "+
-					"withheld", m, a.Name, re)
+					"withheld", m, name, re)
+			}
+		}
+		return nil
+	}
+	checked := make(map[*rawStream]bool)
+	for _, a := range r.Attachments() {
+		if a.stream != nil {
+			checked[a.stream] = true
+		}
+		if data, err := a.Data(); err == nil {
+			if err := checkBlob(a.Name, data); err != nil {
+				return err
+			}
+		}
+		for _, rf := range a.RelatedFiles {
+			if rf.stream != nil {
+				checked[rf.stream] = true
+			}
+			if data, err := rf.Data(); err == nil {
+				rfName := rf.Name
+				if rfName == "" {
+					rfName = a.Name
+				}
+				if err := checkBlob(rfName, data); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	for _, entry := range collectEmbeddedStreams(r) {
+		if checked[entry.stream] {
+			continue
+		}
+		checked[entry.stream] = true
+		data, err := r.decodeStream(entry.stream.dict, entry.stream.data)
+		if err != nil {
+			continue
+		}
+		name := entry.name
+		if name == "" {
+			name = "associated file"
+		}
+		if err := checkBlob(name, data); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// structTreeStrings collects /Alt, /ActualText, /E, and /T strings from the
+// document's /StructTreeRoot hierarchy for redaction verification.
+func structTreeStrings(r *Reader) string {
+	cat := r.Catalog()
+	if cat == nil || cat["StructTreeRoot"] == nil {
+		return ""
+	}
+	var sb strings.Builder
+	seen := make(map[int]bool)
+	visited := 0
+	const maxNodes = 1 << 15
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > 64 || visited >= maxNodes {
+			return
+		}
+		if ref, ok := v.(Ref); ok {
+			if seen[ref.Num] {
+				return
+			}
+			seen[ref.Num] = true
+		}
+		visited++
+		switch t := r.resolve(v).(type) {
+		case Dict:
+			for _, key := range []Name{"Alt", "ActualText", "E", "T"} {
+				if s, ok := r.resolve(t[key]).(String); ok {
+					if dec := decodeTextString(s); dec != "" {
+						sb.WriteString(dec)
+						sb.WriteByte('\n')
+					}
+				}
+			}
+			if k, has := t["K"]; has {
+				walk(k, depth+1)
+			}
+		case Array:
+			for _, elem := range t {
+				walk(elem, depth+1)
+			}
+		}
+	}
+	walk(cat["StructTreeRoot"], 0)
+	return sb.String()
+}
+
+// outlineStrings collects /Title strings from the document's /Outlines tree
+// for redaction verification.
+func outlineStrings(r *Reader) string {
+	cat := r.Catalog()
+	if cat == nil || cat["Outlines"] == nil {
+		return ""
+	}
+	var sb strings.Builder
+	seen := make(map[int]bool)
+	visited := 0
+	const maxNodes = 1 << 14
+	var walk func(v any, depth int)
+	walk = func(v any, depth int) {
+		if depth > 64 || visited >= maxNodes {
+			return
+		}
+		for cur := v; cur != nil && visited < maxNodes; {
+			if ref, ok := cur.(Ref); ok {
+				if seen[ref.Num] {
+					return
+				}
+				seen[ref.Num] = true
+			}
+			visited++
+			d, ok := r.resolve(cur).(Dict)
+			if !ok {
+				return
+			}
+			if s, ok := r.resolve(d["Title"]).(String); ok {
+				if dec := decodeTextString(s); dec != "" {
+					sb.WriteString(dec)
+					sb.WriteByte('\n')
+				}
+			}
+			if first, has := d["First"]; has {
+				walk(first, depth+1)
+			}
+			cur = d["Next"]
+		}
+	}
+	if root, ok := r.resolve(cat["Outlines"]).(Dict); ok {
+		walk(root["First"], 0)
+	}
+	return sb.String()
 }
 
 // --- planning ---
@@ -474,6 +617,16 @@ func (rd *Redactor) addDocumentSpellings() {
 // file for anyone who looked.
 func (rd *Redactor) dropAttachments() {
 	r := rd.r
+	if cat := r.Catalog(); cat != nil {
+		if af, hasAF := cat["AF"]; hasAF {
+			dropAFValueRW(rd.rw, af)
+			newRoot := rd.pendingRoot(cat)
+			delete(newRoot, "AF")
+			if num := refNumOr(r.trailer["Root"]); num != 0 {
+				rd.rw.replace[num] = newRoot
+			}
+		}
+	}
 	names, _ := r.resolve(r.Catalog()["Names"]).(Dict)
 	if names != nil {
 		if _, has := names["EmbeddedFiles"]; has {
@@ -491,38 +644,10 @@ func (rd *Redactor) dropAttachments() {
 		}
 		dropTree(r, rd.rw, names["EmbeddedFiles"], 0)
 	}
-	// Remove catalog-level PDF/A-3 / PDF 2.0 Associated Files (/AF) so no
-	// dangling file specification references or associated-only streams survive.
-	if af, has := r.Catalog()["AF"]; has {
-		if arr, ok := r.resolve(af).(Array); ok {
-			for _, item := range arr {
-				dropFilespec(r, rd.rw, item)
-			}
-		} else {
-			dropFilespec(r, rd.rw, af)
-		}
-		if num := refNumOr(af); num != 0 {
-			rd.rw.drop[num] = true
-		}
-		cat := rd.pendingRoot(r.Catalog())
-		delete(cat, "AF")
-		if num := refNumOr(r.trailer["Root"]); num != 0 {
-			rd.rw.replace[num] = cat
-		}
-	}
-	// And the ones a page carries as a paperclip (or page-level /AF).
+	// And the ones a page carries as a paperclip or page-level /AF.
 	for page := 0; page < len(r.pages); page++ {
-		if af, has := r.pages[page].dict["AF"]; has {
-			if arr, ok := r.resolve(af).(Array); ok {
-				for _, item := range arr {
-					dropFilespec(r, rd.rw, item)
-				}
-			} else {
-				dropFilespec(r, rd.rw, af)
-			}
-			if num := refNumOr(af); num != 0 {
-				rd.rw.drop[num] = true
-			}
+		if af, hasAF := r.pages[page].dict["AF"]; hasAF {
+			dropAFValueRW(rd.rw, af)
 			if num, ok := r.pageObjectNumber(page); ok && num != 0 {
 				pd, _ := rd.rw.replace[num].(Dict)
 				if pd == nil {
@@ -574,24 +699,9 @@ func dropTree(r *Reader, rw *rewriter, v any, depth int) {
 	}
 }
 
-// dropFilespec marks a file specification and its stream for removal.
+// dropFilespec marks a file specification and its /EF and /RF streams for removal.
 func dropFilespec(r *Reader, rw *rewriter, v any) {
-	if num := refNumOr(v); num != 0 {
-		rw.drop[num] = true
-	}
-	spec, ok := r.resolve(v).(Dict)
-	if !ok {
-		return
-	}
-	ef, ok := r.resolve(spec["EF"]).(Dict)
-	if !ok {
-		return
-	}
-	for _, key := range []Name{"F", "UF", "DOS", "Mac", "Unix"} {
-		if num := refNumOr(ef[key]); num != 0 {
-			rw.drop[num] = true
-		}
-	}
+	dropFilespecRW(rw, v)
 }
 
 // settleCopiedForms deals with the originals of the forms pages rewrote
@@ -613,6 +723,7 @@ func (rd *Redactor) settleCopiedForms() {
 			rd.rw.drop[num] = true
 			continue
 		}
+		data = rd.cleanContent(data)
 		rd.rw.replace[num] = compressedStreamWith(cloneDict(base.dict), data)
 	}
 }
@@ -633,6 +744,7 @@ func (rd *Redactor) buildPlan() error {
 	// report holds whatever the report said. There is no option to keep
 	// them.
 	rd.dropAttachments()
+	rd.hardenCatalog()
 	byImage := make(map[Ref][]rect)
 	for _, img := range rd.images {
 		byImage[img.ref] = nil // nil means the whole image
@@ -644,17 +756,31 @@ func (rd *Redactor) buildPlan() error {
 		}
 	}
 	rd.settleCopiedForms()
+	if err := rd.planUnscannedForms(); err != nil {
+		return err
+	}
 	if err := rd.planImages(byImage); err != nil {
 		return err
 	}
 	if rd.stripMeta {
 		rd.stripDocumentMetadata()
 	}
-	// Strings neither the page rewrite nor metadata strip reaches: object-graph
-	// strings (/Outlines, /StructTreeRoot, AcroForm fields, /Link /URI,
-	// annotations), inline marked-content dictionaries (/ActualText, /Alt, /E),
-	// XFA XML packets, and rendered annotation appearances. Both literal and
-	// pattern rules run here.
+	// Strings neither the page rewrite nor the metadata strip reaches.
+	// scrubRedactedStrings deletes the matches from the strings of the
+	// object graph (/StructTreeRoot /Alt, /ActualText, /E; /Outlines
+	// /Title; annotations; form values) and from the text streams nothing
+	// marks as text (/JS streams, XFA packets, Flate-compressed XMP). The
+	// scrubber then covers the rest: object-graph strings such as /Link
+	// /URI and AcroForm /V arrays and /Opt, the inline dictionaries of
+	// marked content (/ActualText, /Alt, /E), XFA XML, and rendered
+	// annotation appearances. Both literal and pattern rules run in each,
+	// and matches are deleted, since a redaction has no replacement to
+	// offer.
+	if len(rd.literals) > 0 || len(rd.patterns) > 0 {
+		if err := rd.scrubRedactedStrings(); err != nil {
+			return err
+		}
+	}
 	if sc := rd.scrubber(); !sc.empty() {
 		if err := scrubObjectStringsWith(rd.rw, sc); err != nil {
 			return err
@@ -669,12 +795,407 @@ func (rd *Redactor) buildPlan() error {
 			return err
 		}
 	}
-	// Every image the document still reaches sheds its alternates and
-	// its own XMP, whether or not a page drew it into a redacted area.
+	// Every image and page sheds its alternates, thumbnails, private data
+	// and XMP, and the entire reachable graph sheds all PDF 2.0 /AF
+	// Associated Files (Catalog, Pages, StructTreeRoot, XObjects, Annots,
+	// marked-content properties).
 	if err := stripLeakRoutesInGraph(rd.rw); err != nil {
 		return err
 	}
+	if err := stripAssociatedFilesInGraph(rd.rw); err != nil {
+		return err
+	}
 	return nil
+}
+
+// planUnscannedForms removes the literal and pattern matches from every
+// form XObject the page scans did not reach: one a page lists in its
+// resources but never paints, the luminosity group of a soft mask, an
+// appearance stream. What such a form shows is still in the file, and a
+// soft mask's text is even drawn — as the shape of what it masks.
+func (rd *Redactor) planUnscannedForms() error {
+	if len(rd.literals) == 0 && len(rd.patterns) == 0 {
+		return nil
+	}
+	live, err := rd.rw.reachableFromTrailer()
+	if err != nil {
+		return err
+	}
+	nums := make([]int, 0, len(live))
+	for num := range live {
+		nums = append(nums, num)
+	}
+	sort.Ints(nums)
+	for _, num := range nums {
+		if _, done := rd.rw.replace[num]; done || rd.rw.drop[num] {
+			continue // already rewritten by a page scan, or going
+		}
+		stm, ok := rd.r.resolve(Ref{Num: num}).(*rawStream)
+		if !ok || rd.r.resolve(stm.dict["Subtype"]) != Name("Form") {
+			continue
+		}
+		data, err := rd.r.decodeStream(stm.dict, stm.data)
+		if err != nil {
+			continue
+		}
+		target := &editTarget{content: data, resources: stm.dict["Resources"], stream: stm}
+		box := [4]float64{-1e6, -1e6, 1e6, 1e6}
+		sc := &runScanner{
+			r:         rd.r,
+			mediaBox:  &box,
+			targets:   []*editTarget{target},
+			seen:      make(map[Ref]bool),
+			infos:     make(map[any]*fontInfo),
+			adoptForm: func(any) *rawStream { return nil }, // nested forms get their own turn
+		}
+		sc.scan(target, stm.dict["Resources"], identityMatrix, 0)
+		matched := rd.matchesInChains(sc.runs)
+		for _, run := range sc.runs {
+			ranges := mergeRanges(matched[run], len(run.Text))
+			if len(ranges) == 0 || run.target != target {
+				continue
+			}
+			repl, removed, err := redactedOps(run, ranges)
+			if err != nil {
+				repl, removed = []byte(""), run.Text
+			}
+			target.splices = append(target.splices, splice{run.start, run.end, repl})
+			run.replaced = true
+			rd.removedText = append(rd.removedText, removed)
+		}
+		out, err := applySplices(target.content, target.settledSplices())
+		if err != nil {
+			return err
+		}
+		out = rd.cleanContent(out)
+		if len(target.splices) == 0 && bytes.Equal(out, data) {
+			continue
+		}
+		rd.rw.replace[num] = compressedStreamWith(stm.dict, out)
+	}
+	return nil
+}
+
+// cleanContent removes from a rewritten content stream what no page
+// scan reads: the comments, and the strings of the inline dictionaries
+// of marked content (/Alt, /ActualText, /E) where no text is shown —
+// scrubContentStrings applies the literals there but not the patterns.
+func (rd *Redactor) cleanContent(data []byte) []byte {
+	data = rd.dropTaintedComments(data)
+	if len(rd.patterns) == 0 {
+		return data
+	}
+	toks, truncated := tokenizeContentLimited(data)
+	if truncated {
+		return data
+	}
+	var scrub func(v any, depth int) (any, bool)
+	scrub = func(v any, depth int) (any, bool) {
+		if depth > maxCopyDepth {
+			return v, false
+		}
+		switch t := v.(type) {
+		case String:
+			text := decodeTextString(t)
+			got := redactString(text, rd.literals, rd.patterns, rd.mode())
+			if got == text {
+				return t, false
+			}
+			return String(textStringBytes(got)), true
+		case Dict:
+			var out Dict
+			for _, k := range sortedKeys(t) {
+				if cp, ch := scrub(t[k], depth+1); ch {
+					if out == nil {
+						out = cloneDict(t)
+					}
+					out[k] = cp
+				}
+			}
+			if out == nil {
+				return t, false
+			}
+			return out, true
+		case Array:
+			var out Array
+			for i, e := range t {
+				if cp, ch := scrub(e, depth+1); ch {
+					if out == nil {
+						out = append(Array{}, t...)
+					}
+					out[i] = cp
+				}
+			}
+			if out == nil {
+				return t, false
+			}
+			return out, true
+		}
+		return v, false
+	}
+	var out bytes.Buffer
+	cursor := 0
+	for _, t := range toks {
+		d, ok := t.val.(Dict)
+		if !ok {
+			continue
+		}
+		nd, ch := scrub(d, 0)
+		if !ch {
+			continue
+		}
+		out.Write(data[cursor:t.start])
+		writeValue(&out, nd, &writeCtx{})
+		cursor = t.end
+	}
+	if cursor == 0 {
+		return data
+	}
+	out.Write(data[cursor:])
+	return out.Bytes()
+}
+
+// dropTaintedComments removes the comments of a content stream that hold
+// what the redaction takes out. A comment draws nothing, so no page scan
+// sees it, but its bytes are in the file for anyone who decompresses it.
+func (rd *Redactor) dropTaintedComments(data []byte) []byte {
+	if len(rd.literals) == 0 && len(rd.patterns) == 0 || bytes.IndexByte(data, '%') < 0 {
+		return data
+	}
+	toks, truncated := tokenizeContentLimited(data)
+	if truncated {
+		return data
+	}
+	var out []byte
+	cursor, prevEnd := 0, 0
+	afterID := false
+	gap := func(end int) {
+		g := data[prevEnd:end]
+		if afterID || bytes.IndexByte(g, '%') < 0 {
+			return
+		}
+		text := string(g)
+		if redactString(text, rd.literals, rd.patterns, rd.mode()) == text {
+			return
+		}
+		out = append(out, data[cursor:prevEnd]...)
+		out = append(out, '\n')
+		cursor = end
+	}
+	for _, t := range toks {
+		gap(t.start)
+		op, isOp := t.val.(opKeyword)
+		afterID = isOp && op == "ID" // inline image data follows, not a comment
+		prevEnd = t.end
+	}
+	gap(len(data))
+	if out == nil {
+		return data
+	}
+	return append(out, data[cursor:]...)
+}
+
+// scrubRedactedStrings deletes matches of rd.literals (honoring rd.mode()) and
+// rd.patterns from strings across the reachable object graph (such as
+// /StructTreeRoot /Alt and /ActualText, /Outlines /Title, annotations, and
+// form values), leaving binary signature blobs and CIDSystemInfo intact.
+func (rd *Redactor) scrubRedactedStrings() error {
+	live, err := rd.rw.reachableFromTrailer()
+	if err != nil {
+		return err
+	}
+	mode := rd.mode()
+	var walk func(v any, depth int) (any, bool)
+	walk = func(v any, depth int) (any, bool) {
+		if depth > maxCopyDepth {
+			return v, false
+		}
+		switch t := v.(type) {
+		case String:
+			text := decodeTextString(t)
+			got := redactString(text, rd.literals, rd.patterns, mode)
+			if got == text {
+				return t, false
+			}
+			return String(textStringBytes(got)), true
+		case Dict:
+			isSig := r_isSignature(t)
+			_, hasSup := t["Supplement"]
+			isCIDInfo := hasSup && (t["Registry"] != nil || t["Ordering"] != nil)
+			if isCIDInfo {
+				return t, false
+			}
+			var out Dict
+			for _, k := range sortedKeys(t) {
+				if isSig && (k == "Contents" || k == "ByteRange") {
+					continue
+				}
+				cp, ch := walk(t[k], depth+1)
+				if !ch {
+					continue
+				}
+				if out == nil {
+					out = cloneDict(t)
+				}
+				out[k] = cp
+			}
+			if out == nil {
+				return t, false
+			}
+			if isAnnotation(t) {
+				delete(out, "AP")
+				out["NeedAppearances"] = true
+			}
+			return out, true
+		case Array:
+			var out Array
+			for i, elem := range t {
+				cp, ch := walk(elem, depth+1)
+				if !ch {
+					continue
+				}
+				if out == nil {
+					out = append(Array{}, t...)
+				}
+				out[i] = cp
+			}
+			if out == nil {
+				return t, false
+			}
+			return out, true
+		case *rawStream:
+			d, ch := walk(t.dict, depth+1)
+			nd, _ := d.(Dict)
+			if nd == nil {
+				nd = t.dict
+			}
+			if (t.dict["Subtype"] == Name("XML") || t.dict["Type"] == Name("Metadata")) && t.dict["Filter"] == nil {
+				orig := string(t.data)
+				got := redactString(orig, rd.literals, rd.patterns, mode)
+				if got != orig {
+					return &rawStream{dict: nd, data: []byte(got)}, true
+				}
+			} else if t.dict["Subtype"] == Name("XML") || t.dict["Type"] == Name("Metadata") {
+				// A compressed packet holds the same text once inflated.
+				if got, ok := rd.scrubStreamText(t); ok {
+					return compressedStreamWith(nd, got), true
+				}
+			}
+			if ch {
+				return &rawStream{dict: nd, data: t.data}, true
+			}
+			return t, false
+		}
+		return v, false
+	}
+	// A script given as a stream rather than a string (/JS stream), and
+	// the XML packets of an XFA form (/AcroForm /XFA), are text as much as
+	// a string is, and nothing marks the stream itself. scrubXFA reaches
+	// the latter only for literals, not for patterns.
+	jsStreams := map[int]bool{}
+	for num := range live {
+		obj, err := rd.rw.object(num)
+		if err != nil {
+			continue
+		}
+		var find func(v any, depth int)
+		find = func(v any, depth int) {
+			if depth > maxCopyDepth {
+				return
+			}
+			switch t := v.(type) {
+			case Dict:
+				if ref, ok := t["JS"].(Ref); ok {
+					jsStreams[ref.Num] = true
+				}
+				xfa := t["XFA"]
+				if ref, ok := xfa.(Ref); ok {
+					jsStreams[ref.Num] = true
+					if arr, err := rd.rw.object(ref.Num); err == nil {
+						xfa = arr
+					}
+				}
+				if arr, ok := xfa.(Array); ok {
+					for _, e := range arr {
+						if ref, ok := e.(Ref); ok {
+							jsStreams[ref.Num] = true
+						}
+					}
+				}
+				for _, e := range t {
+					find(e, depth+1)
+				}
+			case Array:
+				for _, e := range t {
+					find(e, depth+1)
+				}
+			}
+		}
+		find(obj, 0)
+	}
+	for num := range live {
+		obj, err := rd.rw.object(num)
+		if err != nil || obj == nil {
+			continue
+		}
+		if out, changed := walk(obj, 0); changed {
+			rd.rw.replace[num] = out
+			obj = out
+		}
+		if stm, ok := obj.(*rawStream); ok && jsStreams[num] {
+			if got, ok := rd.scrubStreamText(stm); ok {
+				rd.rw.replace[num] = compressedStreamWith(stm.dict, got)
+			}
+		}
+	}
+	return nil
+}
+
+// scrubStreamText returns a text stream's decoded bytes with every match
+// removed, reporting whether anything was.
+func (rd *Redactor) scrubStreamText(stm *rawStream) ([]byte, bool) {
+	data, err := rd.r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		return nil, false
+	}
+	got := redactString(string(data), rd.literals, rd.patterns, rd.mode())
+	if got == string(data) {
+		return nil, false
+	}
+	return []byte(got), true
+}
+
+func redactString(text string, literals []string, patterns []*regexp.Regexp, mode matchMode) string {
+	if text == "" {
+		return text
+	}
+	var ranges [][2]int
+	for _, lit := range literals {
+		if lit == "" {
+			continue
+		}
+		ranges = append(ranges, literalRanges(text, lit, mode)...)
+	}
+	for _, re := range patterns {
+		if re == nil {
+			continue
+		}
+		for _, loc := range re.FindAllStringIndex(text, -1) {
+			ranges = append(ranges, [2]int{loc[0], loc[1]})
+		}
+	}
+	if len(ranges) == 0 {
+		return text
+	}
+	merged := mergeRanges(ranges, len(text))
+	var b strings.Builder
+	prev := 0
+	for _, rg := range merged {
+		b.WriteString(text[prev:rg[0]])
+		prev = rg[1]
+	}
+	b.WriteString(text[prev:])
+	return b.String()
 }
 
 // planPage works out every change to one page.
@@ -855,6 +1376,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 	if err != nil {
 		return err
 	}
+	newContent = rd.cleanContent(newContent)
 	bars := rd.bars[page]
 	for _, a := range areas {
 		bars = append(bars, redactBar{box: a, label: rd.label})
@@ -904,6 +1426,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 			if err != nil {
 				return err
 			}
+			data = rd.cleanContent(data)
 		}
 		st := &formState{dict: cloneDict(stm.dict), data: data}
 		formStates[ref] = st
@@ -957,6 +1480,7 @@ func (rd *Redactor) planPage(page int, byImage map[Ref][]rect) error {
 		}
 	}
 
+	rd.stripFileAttachmentAnnots(pageDict)
 	if !rd.keepAnnots && len(areas) > 0 {
 		rd.dropAnnotations(page, pageDict, areas)
 	}
@@ -1120,6 +1644,37 @@ func prefixWidth(run *TextRun, s string) float64 {
 }
 
 func (rd *Redactor) mark(m RedactionMark) { rd.marks = append(rd.marks, m) }
+
+// stripFileAttachmentAnnots removes every /FileAttachment annotation (inline
+// or indirect) from pageDict's /Annots array and drops its filespec streams.
+func (rd *Redactor) stripFileAttachmentAnnots(pageDict Dict) {
+	arr, ok := rd.r.resolve(pageDict["Annots"]).(Array)
+	if !ok {
+		return
+	}
+	kept := make(Array, 0, len(arr))
+	removed := false
+	for _, entry := range arr {
+		ad, ok := rd.r.resolve(entry).(Dict)
+		if ok && rd.r.resolve(ad["Subtype"]) == Name("FileAttachment") {
+			removed = true
+			if num := refNumOr(entry); num != 0 {
+				rd.rw.drop[num] = true
+			}
+			dropFilespec(rd.r, rd.rw, ad["FS"])
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if !removed {
+		return
+	}
+	if len(kept) == 0 {
+		delete(pageDict, "Annots")
+	} else {
+		pageDict["Annots"] = kept
+	}
+}
 
 // dropAnnotations removes annotations that fall inside a redacted area.
 func (rd *Redactor) dropAnnotations(page int, pageDict Dict, areas []rect) {
@@ -1398,6 +1953,22 @@ func encodeStencilStream(m image.Image, regions []rect) *rawStream {
 // of the document; the destinations stay, because a heading a link
 // points at is not metadata. Embedded files always go, with the
 // attachments (dropAttachments).
+func (rd *Redactor) hardenCatalog() {
+	rootRef, ok := rd.r.trailer["Root"].(Ref)
+	if !ok {
+		return
+	}
+	root, ok := rd.r.resolve(rootRef).(Dict)
+	if !ok {
+		return
+	}
+	newRoot := rd.pendingRoot(root)
+	if _, has := newRoot["PieceInfo"]; has {
+		delete(newRoot, "PieceInfo")
+		rd.rw.replace[rootRef.Num] = newRoot
+	}
+}
+
 func (rd *Redactor) stripDocumentMetadata() {
 	rootRef, ok := rd.r.trailer["Root"].(Ref)
 	if !ok {
@@ -1669,12 +2240,23 @@ func redactedOps(run *TextRun, ranges [][2]int) ([]byte, string, error) {
 // each move before it, and a table's header row taken partly out drew
 // what it kept in the next column. ok is false when the codes do not
 // account for the run.
-func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText string, ok bool) {
-	step := run.codeStep
-	if step < 1 {
-		step = 1
+// codeByteLen returns the raw input byte length of code index i in run.codes.
+func (run *TextRun) codeByteLen(i int) int {
+	if i >= 0 && i < len(run.codeBytes) && run.codeBytes[i] > 0 {
+		return run.codeBytes[i]
 	}
-	if len(run.codeText)*step != len(run.codes) {
+	if run.codeStep >= 1 {
+		return run.codeStep
+	}
+	return 1
+}
+
+func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText string, ok bool) {
+	totalBytes := 0
+	for i := range run.codeText {
+		totalBytes += run.codeByteLen(i)
+	}
+	if totalBytes != len(run.codes) {
 		return nil, "", false
 	}
 	var b, removed strings.Builder
@@ -1694,8 +2276,11 @@ func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText s
 			fmt.Fprintf(&b, " %s ", fl(-d))
 		}
 	}
-	pen, at := 0.0, 0
+	pen, at, byteOff := 0.0, 0, 0
 	for i, n := range run.codeText {
+		cb := run.codeByteLen(i)
+		start, end := byteOff, byteOff+cb
+		byteOff = end
 		gone := false
 		for _, r := range ranges {
 			// As codeSlice decides what a range holds.
@@ -1706,7 +2291,7 @@ func placedRedactedOps(run *TextRun, ranges [][2]int) (ops []byte, removedText s
 		}
 		if !gone {
 			move(run.codeAt[i] - pen)
-			kept = append(kept, run.codes[i*step:(i+1)*step]...)
+			kept = append(kept, run.codes[start:end]...)
 			pen = run.codeAt[i] + run.codeW[i]
 		}
 		at += n
@@ -1729,14 +2314,12 @@ var errNoCodes = errors.New("gopdf: the run's character codes are unknown")
 // each code produced, so a ligature or a multi-character code maps
 // correctly rather than by assuming one code per character.
 func (run *TextRun) codeSlice(lo, hi int) []byte {
-	step := run.codeStep
-	if step < 1 {
-		step = 1
-	}
 	var out []byte
-	at := 0
+	at, byteOff := 0, 0
 	for i, n := range run.codeText {
-		start, end := i*step, (i+1)*step
+		cb := run.codeByteLen(i)
+		start, end := byteOff, byteOff+cb
+		byteOff = end
 		if end > len(run.codes) {
 			break
 		}

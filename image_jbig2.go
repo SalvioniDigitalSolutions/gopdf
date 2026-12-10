@@ -484,6 +484,8 @@ func parseJBIG2Segments(data []byte) ([]jbig2Segment, error) {
 			switch gflags := data[q+17]; {
 			case gflags&1 != 0:
 				end, from = []byte{0x00, 0x00}, 18 // MMR
+			case gflags&6 == 0 && gflags&0x10 != 0:
+				from = 18 + 24 // extended template 0 has 12 AT pixels
 			case gflags&6 == 0:
 				from = 18 + 8 // template 0 has four pixels
 			}
@@ -582,11 +584,17 @@ func (d *jbig2Decoder) genericSegment(s jbig2Segment) error {
 		}
 		region = &bitmap{w: info.w, h: info.h, pix: pix}
 	} else {
-		if flags&0x10 != 0 {
-			return errors.New("gopdf: JBIG2 generic region uses the extended " +
-				"template, which is not decoded")
+		extTemplate := flags&0x10 != 0
+		var at [][2]int
+		var ok bool
+		if extTemplate {
+			if template != 0 {
+				return errJBIG2
+			}
+			at, ok = readATPixels(data, &p, 12)
+		} else {
+			at, ok = genericAT(data, &p, template)
 		}
-		at, ok := genericAT(data, &p, template)
 		if !ok {
 			return errJBIG2
 		}
@@ -612,6 +620,10 @@ func genericAT(data []byte, p *int, template int) ([][2]int, bool) {
 	if template == 0 {
 		n = 4
 	}
+	return readATPixels(data, p, n)
+}
+
+func readATPixels(data []byte, p *int, n int) ([][2]int, bool) {
 	if *p+2*n > len(data) {
 		return nil, false
 	}
@@ -737,6 +749,13 @@ func genericContext(b *bitmap, x, y, template int, at [][2]int) int {
 
 	switch template {
 	case 0:
+		if len(at) == 12 {
+			// ITU-T T.88 Amendment 2 (Figure 3b): 4 fixed causal 8-neighbors
+			// (-1,0), (-1,-1), (0,-1), (1,-1) and 12 adaptive template pixels A1..A12.
+			return a(3)<<15 | a(11)<<14 | a(10)<<13 | a(9)<<12 | a(2)<<11 |
+				a(1)<<10 | a(8)<<9 | px(-1, -1)<<8 | px(0, -1)<<7 | px(1, -1)<<6 | a(7)<<5 | a(0)<<4 |
+				a(6)<<3 | a(5)<<2 | a(4)<<1 | px(-1, 0)
+		}
 		return a(3)<<15 | px(-1, -2)<<14 | px(0, -2)<<13 | px(1, -2)<<12 | a(2)<<11 |
 			a(1)<<10 | px(-2, -1)<<9 | px(-1, -1)<<8 | px(0, -1)<<7 | px(1, -1)<<6 | px(2, -1)<<5 | a(0)<<4 |
 			px(-4, 0)<<3 | px(-3, 0)<<2 | px(-2, 0)<<1 | px(-1, 0)

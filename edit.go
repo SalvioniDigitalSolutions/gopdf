@@ -68,13 +68,15 @@ type TextRun struct {
 	fillOp      string  // the fill-colour operation in force, verbatim
 	replaced    bool
 
-	// codes holds the character codes the run originally drew, and
-	// codeText how many bytes of Text each of them produced. Together
-	// they let a range of the text be mapped back to the codes behind
-	// it, so characters can be removed without re-encoding the rest.
-	codes    []byte
-	codeStep int
-	codeText []int
+	// codes holds the character codes the run originally drew, codeText
+	// how many bytes of Text each of them produced, and codeBytes how many
+	// raw input bytes in codes each code consumed. Together they let a
+	// range of the text be mapped back to the codes behind it, so
+	// characters can be removed without re-encoding the rest.
+	codes     []byte
+	codeStep  int
+	codeText  []int
+	codeBytes []int
 	// op is the show-text operator that drew this run. A lone Tj has
 	// nothing around its string to preserve, so it can be rewritten
 	// freely; a TJ array carries the kerns that justify a line, and only
@@ -580,6 +582,7 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		var advanceEm float64
 		var encoded []byte
 		var codeText []int
+		var codeBytes []int
 		var codeAt, codeW []float64
 		placed := true
 		// A show-text operation can carry gaps of its own. An operation
@@ -597,26 +600,46 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 		for pi, piece := range pieces {
 			switch v := piece.(type) {
 			case String:
-				part, spans := fi.decoder.decodeSpans(v)
+				part, spans, cBytes := fi.decoder.decodeSpans(v)
 				// Each code's place, as stringWidth below measures the
 				// whole string (that sum is left as it is: it moves the
 				// text matrix).
-				if cs := fi.codes(v); placed && len(cs) == len(spans) {
+				if placed {
+					off := 0
 					pen := advanceEm
-					for _, c := range cs {
+					okPlaced := true
+					pieceAt := make([]float64, 0, len(spans))
+					pieceW := make([]float64, 0, len(spans))
+					for _, cb := range cBytes {
+						if cb <= 0 || off+cb > len(v) {
+							okPlaced = false
+							break
+						}
+						cs := fi.codes(v[off : off+cb])
+						if len(cs) == 0 {
+							okPlaced = false
+							break
+						}
 						w := 0.0
 						if st.fontSize != 0 {
-							w = fi.codeWidth(c) + st.charSpacing*1000/st.fontSize
-							if !fi.cid && c == 32 {
-								w += st.wordSpacing * 1000 / st.fontSize
+							for _, c := range cs {
+								w += fi.codeWidth(c) + st.charSpacing*1000/st.fontSize
+								if !fi.cid && c == 32 {
+									w += st.wordSpacing * 1000 / st.fontSize
+								}
 							}
 						}
-						codeAt = append(codeAt, pen)
-						codeW = append(codeW, w)
+						pieceAt = append(pieceAt, pen)
+						pieceW = append(pieceW, w)
 						pen += w
+						off += cb
 					}
-				} else {
-					placed = false
+					if okPlaced && len(pieceAt) == len(spans) {
+						codeAt = append(codeAt, pieceAt...)
+						codeW = append(codeW, pieceW...)
+					} else {
+						placed = false
+					}
 				}
 				at := text.Len()
 				if pendingGap > 0 && text.Len() > 0 && part != "" {
@@ -676,7 +699,12 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 					}
 				}
 				codeText = append(codeText, spans...)
-				encoded = append(encoded, v...)
+				codeBytes = append(codeBytes, cBytes...)
+				consumed := 0
+				for _, cb := range cBytes {
+					consumed += cb
+				}
+				encoded = append(encoded, v[:consumed]...)
 				fi.observe(v)
 				advanceEm += fi.stringWidth(v, st.charSpacing, st.wordSpacing, st.fontSize)
 			default:
@@ -714,6 +742,7 @@ func (sc *runScanner) scan(target *editTarget, resources any, base matrix, depth
 			codes:       encoded,
 			codeStep:    codeStepFor(fi),
 			codeText:    codeText,
+			codeBytes:   codeBytes,
 			spaceAt:     spaceAt,
 			tightAt:     tightAt,
 			renderMode:  st.renderMode,

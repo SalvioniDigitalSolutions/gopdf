@@ -49,6 +49,7 @@ type SubFormat uint32
 const (
 	Group3 SubFormat = iota
 	Group4
+	Group32D // ITU-T T.4 mixed 1D/2D (PDF CCITTFaxDecode with K > 0)
 )
 
 // AutoDetectHeight is passed as the height argument to NewReader to indicate
@@ -329,6 +330,11 @@ type reader struct {
 	// trigger if the image height is not known in advance.
 	truncated bool
 
+	// hasPendingTag / pendingTag carry a pre-read Group32D row tag consumed
+	// while probing for RTC under AutoDetectHeight.
+	hasPendingTag bool
+	pendingTag    uint64
+
 	// readErr is a sticky error for the Read method.
 	readErr error
 }
@@ -355,31 +361,68 @@ func (z *reader) Read(p []byte) (int, error) {
 		// Decode the next row, if necessary.
 		if z.atStartOfRow {
 			if z.rowsRemaining < 0 {
-				// We do not know the image height in advance. See if the next
-				// code is an EOL. If it is, it is consumed. If it isn't, the
-				// bitReader shouldn't advance along the bit stream, and we
-				// simply decode another row of pixel data.
-				//
-				// For the Group4 subFormat, we may need to align to a byte
-				// boundary. For the Group3 subFormat, the previous z.decodeRow
-				// call (or z.startDecode call) has already consumed one of the
-				// 6 consecutive EOL's. The next EOL is actually the second of
-				// 6, in the middle, and we shouldn't align at that point.
-				if z.align && (z.subFormat == Group4) {
-					z.br.alignToByteBoundary()
-				}
-
-				if err := z.decodeEOL(); err == errMissingEOL {
-					// No-op. It's another row of pixel data.
-				} else if err != nil {
-					z.readErr = err
-					break
-				} else {
-					if z.readErr = z.finishDecode(true); z.readErr != nil {
+				if z.subFormat == Group32D {
+					// ITU-T T.4 Group 3 2D frames every row with [fill] EOL +
+					// 1-bit tag (1=1D, 0=2D) and terminates the page with RTC
+					// (6 consecutive EOL+1 codes). Consume any leading EOL and
+					// tag, and distinguish a 1D row from RTC by probing for a
+					// second consecutive EOL (no valid 1D Huffman code starts
+					// with 11 zero bits).
+					err := decodeEOLFill(&z.br)
+					if err == errMissingEOL && z.align {
+						z.br.alignToByteBoundary()
+					}
+					if err == nil {
+						tag, terr := z.br.nextBit()
+						if terr != nil {
+							z.readErr = terr
+							break
+						}
+						if tag == 1 {
+							if e2 := decodeEOLFill(&z.br); e2 == nil {
+								if z.readErr = z.finishDecode(true); z.readErr != nil {
+									break
+								}
+								z.readErr = io.EOF
+								break
+							} else if e2 != errMissingEOL {
+								z.readErr = e2
+								break
+							}
+						}
+						z.hasPendingTag = true
+						z.pendingTag = tag
+					} else if err != errMissingEOL {
+						z.readErr = err
 						break
 					}
-					z.readErr = io.EOF
-					break
+				} else {
+					// We do not know the image height in advance. See if the next
+					// code is an EOL. If it is, it is consumed. If it isn't, the
+					// bitReader shouldn't advance along the bit stream, and we
+					// simply decode another row of pixel data.
+					//
+					// For the Group4 subFormat, we may need to align to a byte
+					// boundary. For the Group3 subFormat, the previous z.decodeRow
+					// call (or z.startDecode call) has already consumed one of the
+					// 6 consecutive EOL's. The next EOL is actually the second of
+					// 6, in the middle, and we shouldn't align at that point.
+					if z.align && (z.subFormat == Group4) {
+						z.br.alignToByteBoundary()
+					}
+
+					if err := z.decodeEOL(); err == errMissingEOL {
+						// No-op. It's another row of pixel data.
+					} else if err != nil {
+						z.readErr = err
+						break
+					} else {
+						if z.readErr = z.finishDecode(true); z.readErr != nil {
+							break
+						}
+						z.readErr = io.EOF
+						break
+					}
 				}
 
 			} else if z.rowsRemaining == 0 {
@@ -429,12 +472,15 @@ func (z *reader) penColor() byte {
 func (z *reader) startDecode() error {
 	switch z.subFormat {
 	case Group3:
-		if err := z.decodeEOL(); err != nil {
+		// A leading EOL is usual but optional (PDF EndOfLine false).
+		if err := z.decodeEOL(); err != nil && err != errMissingEOL {
 			return err
 		}
 
-	case Group4:
-		// No-op.
+	case Group4, Group32D:
+		// Group32D reads each row's EOL+tag inside decodeRow so both
+		// streams with a leading EOL and those starting directly with
+		// a tag bit are handled cleanly.
 
 	default:
 		return errUnsupportedSubFormat
@@ -475,6 +521,25 @@ func (z *reader) finishDecode(alreadySeenEOL bool) error {
 		}
 		numberOfEOLs = 1
 
+	case Group32D:
+		// Consume optional trailing RTC (6 x EOL+1), tolerating truncation
+		// when all expected rows have already been decoded.
+		if !alreadySeenEOL {
+			return nil
+		}
+		if _, err := z.br.nextBit(); err != nil {
+			return nil
+		}
+		for i := 0; i < 4; i++ {
+			if err := decodeEOLFill(&z.br); err != nil {
+				return nil
+			}
+			if _, err := z.br.nextBit(); err != nil {
+				return nil
+			}
+		}
+		return nil
+
 	default:
 		return errUnsupportedSubFormat
 	}
@@ -483,15 +548,20 @@ func (z *reader) finishDecode(alreadySeenEOL bool) error {
 		numberOfEOLs--
 	}
 	for ; numberOfEOLs > 0; numberOfEOLs-- {
-		if err := z.decodeEOL(); err != nil {
+		if err := z.decodeEOL(); err == errMissingEOL {
+			// Every row is in; a trailer cut short (PDF EndOfBlock
+			// false) takes none of them away.
+			return nil
+		} else if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// decodeEOL consumes an EOL and any fill bits ahead of it.
 func (z *reader) decodeEOL() error {
-	return decodeEOL(&z.br)
+	return decodeEOLFill(&z.br)
 }
 
 func (z *reader) decodeRow(finalRow bool) error {
@@ -499,7 +569,9 @@ func (z *reader) decodeRow(finalRow bool) error {
 	z.atStartOfRow = true
 	z.penColorIsWhite = true
 
-	if z.align {
+	// A Group32D row aligns only where it has no EOL, below: aligning
+	// ahead of the fill bits and EOL could cut into the EOL.
+	if z.align && z.subFormat != Group32D {
 		z.br.alignToByteBoundary()
 	}
 
@@ -511,33 +583,108 @@ func (z *reader) decodeRow(finalRow bool) error {
 			}
 		}
 		err := z.decodeEOL()
-		if finalRow && (err == errMissingEOL) {
+		if err == errMissingEOL {
+			// Rows need not end in an EOL (PDF EndOfLine false); a
+			// stream without them has no RTC either.
 			z.truncated = true
 			return nil
 		}
 		return err
 
 	case Group4:
-		for ; z.wi < len(z.curr); z.atStartOfRow = false {
-			mode, err := decode(&z.br, modeDecodeTable[:])
+		return z.decodeRow2D()
+
+	case Group32D:
+		var tag uint64
+		if z.hasPendingTag {
+			tag = z.pendingTag
+			z.hasPendingTag = false
+		} else {
+			// Optional EOL (with optional fill zero bits) followed by the
+			// 1-bit T.4 tag: 1 = 1D row, 0 = 2D row.
+			// The EOL is looked for before aligning: fill bits ahead of it
+			// are skipped with it, and aligning first could cut into it.
+			// Without one, the line starts on the next byte boundary.
+			if err := decodeEOLFill(&z.br); err == errMissingEOL && z.align {
+				z.br.alignToByteBoundary()
+			} else if err != nil && err != errMissingEOL {
+				return err
+			}
+			var err error
+			tag, err = z.br.nextBit()
 			if err != nil {
 				return err
 			}
-			rm := readerMode{}
-			if mode < uint32(len(readerModes)) {
-				rm = readerModes[mode]
-			}
-			if rm.function == nil {
-				return errInvalidMode
-			}
-			if err := rm.function(z, rm.arg); err != nil {
-				return err
-			}
 		}
-		return nil
+		if tag == 1 {
+			for ; z.wi < len(z.curr); z.atStartOfRow = false {
+				if err := z.decodeRun(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return z.decodeRow2D()
 	}
 
 	return errUnsupportedSubFormat
+}
+
+func (z *reader) decodeRow2D() error {
+	for ; z.wi < len(z.curr); z.atStartOfRow = false {
+		mode, err := decode(&z.br, modeDecodeTable[:])
+		if err != nil {
+			return err
+		}
+		rm := readerMode{}
+		if mode < uint32(len(readerModes)) {
+			rm = readerModes[mode]
+		}
+		if rm.function == nil {
+			return errInvalidMode
+		}
+		if err := rm.function(z, rm.arg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// decodeEOLFill consumes a T.4 EOL (11 or more zero bits followed by a 1 bit).
+// If fewer than 11 leading zeros are present, it unreads the bits and returns
+// errMissingEOL.
+func decodeEOLFill(b *bitReader) error {
+	nBitsRead, bitsRead := uint32(0), uint64(0)
+	for nBitsRead < 11 {
+		bit, err := b.nextBit()
+		if err != nil {
+			if err == io.EOF {
+				err = errMissingEOL
+			}
+			return err
+		}
+		bitsRead |= bit << (63 - nBitsRead)
+		nBitsRead++
+		if bit&1 != 0 {
+			b.bits = (b.bits >> nBitsRead) | bitsRead
+			b.nBits += nBitsRead
+			return errMissingEOL
+		}
+	}
+	// Seen 11 consecutive zeros: consume arbitrary fill zero bits until the
+	// terminating 1 (EOF naturally bounds the loop per ITU-T T.4).
+	for {
+		bit, err := b.nextBit()
+		if err != nil {
+			if err == io.EOF {
+				return errMissingEOL
+			}
+			return err
+		}
+		if bit&1 != 0 {
+			return nil
+		}
+	}
 }
 
 func (z *reader) decodeRun() error {

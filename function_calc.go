@@ -3,6 +3,8 @@ package gopdf
 import (
 	"math"
 	"strconv"
+	"sync"
+	"sync/atomic"
 )
 
 // Evaluating a PostScript calculator function (ISO 32000-1, 7.10.5).
@@ -44,21 +46,42 @@ type calcStep struct {
 
 // calcStackMax bounds the stack. The standard asks a reader for a
 // hundred; "copy" with a large count is the only way past any bound.
-const calcStackMax = 1024
+const (
+	calcStackMax        = 1024
+	calcMaxProgramBytes = 64 << 10 // 64 KiB max calculator source text
+	// calcMaxTokens bounds a program's length. A program is run for every
+	// colour asked of it — every pixel of an image in a space it tints,
+	// hundreds of thousands of points of a function shading — so its
+	// length multiplies everything; and its text, being repetitive,
+	// compresses to nothing, so a stream of a few bytes could hold a
+	// program of millions of operators. The ones producers write run to
+	// dozens.
+	calcMaxTokens      = 4096     // max tokens per Type 4 program
+	calcMaxSteps       = 4096     // max compiled steps per Type 4 program
+	calcMaxWorkPerEval = 8192     // max interpreter work units per evalN call
+	calcMaxTotalWork   = 64 << 20 // cumulative budget for work beyond calcFreeWorkPerEval
+	// calcFreeWorkPerEval is how much work an evaluation may do without
+	// spending the cumulative budget. A function is evaluated once per
+	// pixel or sample, so an ordinary program run over a large image adds
+	// up to far more than any fixed total; charging it would turn the end
+	// of the image into the range's minimum. Only programs heavier than
+	// this, which no producer writes, spend the budget, and the work of
+	// the rest stays proportional to the pixels evaluated.
+	calcFreeWorkPerEval = 1024
+)
 
-// calcMaxTokens bounds a program's length. A program is run for every
-// colour asked of it — every pixel of an image in a space it tints,
-// hundreds of thousands of points of a function shading — so its length
-// multiplies everything; and its text, being repetitive, compresses to
-// nothing, so a stream of a few bytes could hold a program of millions
-// of operators. The ones producers write run to dozens.
-const calcMaxTokens = 4096
+var calcMachinePool = sync.Pool{
+	New: func() any {
+		return &calcMachine{stack: make([]calcValue, 0, 64)}
+	},
+}
 
 // calculator is a compiled program with its domain and range.
 type calculator struct {
-	prog   []calcStep
-	domain []float64
-	rng    []float64
+	prog      []calcStep
+	domain    []float64
+	rng       []float64
+	totalWork atomic.Int64
 }
 
 func loadCalculator(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunction {
@@ -69,25 +92,34 @@ func loadCalculator(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunc
 	if len(domain) < 2 || len(rng) < 2 {
 		return nil // both are required of this kind
 	}
+	nIn := len(domain) / 2
+	nOut := len(rng) / 2
+	if !allFinite(domain[:2*nIn]) || !allFinite(rng[:2*nOut]) {
+		return nil
+	}
 	data, err := r.decodeStream(stm.dict, stm.data)
-	if err != nil {
+	if err != nil || len(data) > calcMaxProgramBytes {
 		return nil
 	}
 	prog, ok := compileCalculator(data)
 	if !ok {
 		return nil
 	}
-	return &calculator{prog: prog, domain: domain, rng: rng}
+	return &calculator{prog: prog, domain: domain[:2*nIn], rng: rng[:2*nOut]}
 }
 
 // compileCalculator reads a program's text. It reports false for
 // anything that is not one.
 func compileCalculator(data []byte) ([]calcStep, bool) {
+	if len(data) > calcMaxProgramBytes {
+		return nil, false
+	}
 	toks, ok := calculatorTokens(data)
 	if !ok || len(toks) < 2 || toks[0] != "{" {
 		return nil, false
 	}
-	prog, next, ok := compileCalcBlock(toks, 1, 0)
+	stepCount := 0
+	prog, next, ok := compileCalcBlock(toks, 1, 0, &stepCount)
 	if !ok || next != len(toks) {
 		return nil, false
 	}
@@ -109,12 +141,10 @@ func calculatorTokens(data []byte) ([]string, bool) {
 				i++
 			}
 			continue
-		}
-		if len(toks) >= calcMaxTokens {
-			return nil, false
-		}
-		switch {
 		case c == '{' || c == '}':
+			if len(toks) >= calcMaxTokens {
+				return nil, false
+			}
 			toks = append(toks, string(c))
 			i++
 			continue
@@ -122,6 +152,9 @@ func calculatorTokens(data []byte) ([]string, bool) {
 		j := i
 		for j < len(data) && !isCalcDelimiter(data[j]) {
 			j++
+		}
+		if len(toks) >= calcMaxTokens {
+			return nil, false
 		}
 		toks = append(toks, string(data[i:j]))
 		i = j
@@ -139,11 +172,19 @@ func isCalcDelimiter(c byte) bool {
 
 // compileCalcBlock compiles the tokens after an opening brace up to the
 // brace that closes it, and returns the position after that brace.
-func compileCalcBlock(toks []string, at, depth int) ([]calcStep, int, bool) {
+func compileCalcBlock(toks []string, at, depth int, stepCount *int) ([]calcStep, int, bool) {
 	if depth > 64 {
 		return nil, 0, false
 	}
 	var out []calcStep
+	addStep := func(s calcStep) bool {
+		*stepCount++
+		if *stepCount > calcMaxSteps {
+			return false
+		}
+		out = append(out, s)
+		return true
+	}
 	for at < len(toks) {
 		tok := toks[at]
 		switch {
@@ -151,39 +192,51 @@ func compileCalcBlock(toks []string, at, depth int) ([]calcStep, int, bool) {
 			return out, at + 1, true
 		case tok == "{":
 			// A procedure is only ever an operand of a conditional.
-			first, next, ok := compileCalcBlock(toks, at+1, depth+1)
+			first, next, ok := compileCalcBlock(toks, at+1, depth+1, stepCount)
 			if !ok || next >= len(toks) {
 				return nil, 0, false
 			}
 			if toks[next] == "if" {
-				out = append(out, calcStep{op: "if", then: first})
+				if !addStep(calcStep{op: "if", then: first}) {
+					return nil, 0, false
+				}
 				at = next + 1
 				continue
 			}
 			if toks[next] != "{" {
 				return nil, 0, false
 			}
-			second, after, ok := compileCalcBlock(toks, next+1, depth+1)
+			second, after, ok := compileCalcBlock(toks, next+1, depth+1, stepCount)
 			if !ok || after >= len(toks) || toks[after] != "ifelse" {
 				return nil, 0, false
 			}
-			out = append(out, calcStep{op: "ifelse", then: first, other: second})
+			if !addStep(calcStep{op: "ifelse", then: first, other: second}) {
+				return nil, 0, false
+			}
 			at = after + 1
 			continue
 		case tok == "if" || tok == "ifelse":
 			return nil, 0, false // a conditional without its procedures
 		case tok == "true":
-			out = append(out, calcStep{val: calcValue{1, calcBool}})
+			if !addStep(calcStep{val: calcValue{1, calcBool}}) {
+				return nil, 0, false
+			}
 		case tok == "false":
-			out = append(out, calcStep{val: calcValue{0, calcBool}})
+			if !addStep(calcStep{val: calcValue{0, calcBool}}) {
+				return nil, 0, false
+			}
 		case calculatorOps[tok]:
-			out = append(out, calcStep{op: tok})
+			if !addStep(calcStep{op: tok}) {
+				return nil, 0, false
+			}
 		default:
 			v, ok := parseCalcNumber(tok)
 			if !ok {
 				return nil, 0, false
 			}
-			out = append(out, calcStep{val: v})
+			if !addStep(calcStep{val: v}) {
+				return nil, 0, false
+			}
 		}
 		at++
 	}
@@ -240,10 +293,23 @@ func (f *calculator) evalN(in []float64) []float64 {
 	for i := range out {
 		out[i] = clampRange(0, f.rng[2*i], f.rng[2*i+1])
 	}
-	if len(in) < nIn {
+	if len(in) < nIn || f.totalWork.Load() >= calcMaxTotalWork {
 		return out
 	}
-	m := &calcMachine{stack: make([]calcValue, 0, 32)}
+	m := calcMachinePool.Get().(*calcMachine)
+	m.stack = m.stack[:0]
+	m.work = 0
+	defer func() {
+		if m.work > calcFreeWorkPerEval {
+			f.totalWork.Add(int64(m.work - calcFreeWorkPerEval))
+		}
+		if cap(m.stack) > calcStackMax {
+			m.stack = make([]calcValue, 0, 64)
+		} else {
+			m.stack = m.stack[:0]
+		}
+		calcMachinePool.Put(m)
+	}()
 	for i := 0; i < nIn; i++ {
 		m.stack = append(m.stack, calcValue{clampRange(in[i], f.domain[2*i], f.domain[2*i+1]), calcReal})
 	}
@@ -251,16 +317,24 @@ func (f *calculator) evalN(in []float64) []float64 {
 		return out
 	}
 	top := m.stack[len(m.stack)-nOut:]
-	for i, v := range top {
-		if v.kind == calcBool || math.IsNaN(v.v) {
+	for _, v := range top {
+		if v.kind == calcBool || math.IsNaN(v.v) || math.IsInf(v.v, 0) {
 			return out
 		}
+	}
+	for i, v := range top {
 		out[i] = clampRange(v.v, f.rng[2*i], f.rng[2*i+1])
 	}
 	return out
 }
 
 func clampRange(v, lo, hi float64) float64 {
+	if math.IsNaN(lo) || math.IsInf(lo, 0) {
+		lo = 0
+	}
+	if math.IsNaN(hi) || math.IsInf(hi, 0) {
+		hi = lo
+	}
 	if lo > hi {
 		lo, hi = hi, lo
 	}
@@ -273,10 +347,21 @@ func clampRange(v, lo, hi float64) float64 {
 	return v
 }
 
-type calcMachine struct{ stack []calcValue }
+type calcMachine struct {
+	stack []calcValue
+	work  int
+}
+
+func (m *calcMachine) charge(n int) bool {
+	m.work += n
+	return m.work <= calcMaxWorkPerEval
+}
 
 func (m *calcMachine) run(prog []calcStep) bool {
 	for i := range prog {
+		if !m.charge(1) {
+			return false
+		}
 		s := &prog[i]
 		switch s.op {
 		case "":
@@ -565,6 +650,9 @@ func (m *calcMachine) apply(op string) bool {
 			return false
 		}
 		ni := int(n)
+		if !m.charge(ni) {
+			return false
+		}
 		m.stack = append(m.stack, m.stack[len(m.stack)-ni:]...)
 		return true
 	case "index":
@@ -583,17 +671,26 @@ func (m *calcMachine) apply(op string) bool {
 		if n == 0 {
 			return true
 		}
-		// The top n values turn j places towards the top.
+		if !m.charge(int(n)) {
+			return false
+		}
+		// The top n values turn j places towards the top, rotated in-place
+		// via three reversals with zero heap allocations.
 		part := m.stack[len(m.stack)-int(n):]
 		k := int(((j % n) + n) % n)
 		if k == 0 {
 			return true
 		}
-		turned := make([]calcValue, 0, len(part))
-		turned = append(turned, part[len(part)-k:]...)
-		turned = append(turned, part[:len(part)-k]...)
-		copy(part, turned)
+		reverseCalcValues(part)
+		reverseCalcValues(part[:k])
+		reverseCalcValues(part[k:])
 		return true
 	}
 	return false
+}
+
+func reverseCalcValues(s []calcValue) {
+	for l, r := 0, len(s)-1; l < r; l, r = l+1, r-1 {
+		s[l], s[r] = s[r], s[l]
+	}
 }

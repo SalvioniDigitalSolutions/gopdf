@@ -569,7 +569,7 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 		doc.SetPDFA(opts.PDFA)
 	}
 	if opts.PDFUA {
-		doc.SetPDFUA(true)
+		doc.SetPDFUA1(true)
 	}
 	if opts.PDFUA2 {
 		doc.SetPDFUA2(true)
@@ -2161,7 +2161,7 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 		}
 	}
 	if pdfua {
-		issues := r2.CheckPDFUA()
+		issues := CheckPDFUA(r2)
 		if len(issues) == 0 {
 			report.PDFUAVerified = true
 		} else if !bestEffort {

@@ -240,7 +240,7 @@ func TestPDFA3CombinedWithPDFUA(t *testing.T) {
 	doc := New()
 	doc.SetInfo(Info{Title: "Accessible PDF/A-3u Report", Author: "Tester"})
 	doc.SetPDFA(PDFA3u)
-	doc.SetPDFUA(true)
+	doc.SetPDFUA1(true)
 	doc.docLang = "en-US"
 
 	p := doc.AddPageSize(Letter)
@@ -260,7 +260,7 @@ func TestPDFA3CombinedWithPDFUA(t *testing.T) {
 	if issues := r.CheckPDFA(PDFA3u); len(issues) != 0 {
 		t.Errorf("CheckPDFA(PDFA3u) issues: %v", issues)
 	}
-	if issues := r.CheckPDFUA(); len(issues) != 0 {
+	if issues := CheckPDFUA(r); len(issues) != 0 {
 		t.Errorf("CheckPDFUA() issues: %v", issues)
 	}
 	verifyXMLWellFormed(t, r.XMP().Raw)
@@ -445,7 +445,7 @@ func TestStructTreePerElementLang(t *testing.T) {
 			doc.CompressObjects = compressObjs
 			doc.SetInfo(Info{Title: "Multilingual Tagged PDF"})
 			doc.SetPDFA(PDFA3u)
-			doc.SetPDFUA(true)
+			doc.SetPDFUA1(true)
 			doc.docLang = "en-US"
 
 			p := doc.AddPageSize(Letter)
@@ -502,7 +502,7 @@ func TestStructTreePerElementLang(t *testing.T) {
 			if issues := r.CheckPDFA(PDFA3u); len(issues) != 0 {
 				t.Errorf("CheckPDFA(PDFA3u) issues: %v", issues)
 			}
-			if issues := r.CheckPDFUA(); len(issues) != 0 {
+			if issues := CheckPDFUA(r); len(issues) != 0 {
 				t.Errorf("CheckPDFUA() issues: %v", issues)
 			}
 

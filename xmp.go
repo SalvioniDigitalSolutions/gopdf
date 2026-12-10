@@ -28,6 +28,11 @@ type XMP struct {
 	Creator, Producer                string
 	// Created and Modified are the packet's own timestamps.
 	Created, Modified time.Time
+	// PDFAPart, PDFAConformance, PDFARev, PDFXVersion, PDFUAPart, and PDFUARev
+	// carry archival, prepress, and accessibility identification when declared
+	// in the XMP packet.
+	PDFAPart, PDFAConformance, PDFARev, PDFXVersion string
+	PDFUAPart, PDFUARev, PDFVTVersion               string
 	// Raw is the packet as it stands, for anything this does not model.
 	// It is empty for a document that has no packet.
 	Raw []byte
@@ -57,6 +62,13 @@ func (r *Reader) XMP() XMP {
 	out.Keywords = xmpValue(text, "pdf:Keywords")
 	out.Created = parseXMPDate(xmpValue(text, "xmp:CreateDate"))
 	out.Modified = parseXMPDate(xmpValue(text, "xmp:ModifyDate"))
+	out.PDFAPart = xmpValue(text, "pdfaid:part")
+	out.PDFAConformance = xmpValue(text, "pdfaid:conformance")
+	out.PDFARev = xmpValue(text, "pdfaid:rev")
+	out.PDFXVersion = xmpValue(text, "pdfxid:GTS_PDFXVersion")
+	out.PDFUAPart = xmpValue(text, "pdfuaid:part")
+	out.PDFUARev = xmpValue(text, "pdfuaid:rev")
+	out.PDFVTVersion = xmpValue(text, "pdfvtid:GTS_PDFVTVersion")
 	return out
 }
 
@@ -66,6 +78,11 @@ func (r *Reader) XMP() XMP {
 func xmpValue(text, name string) string {
 	if v, ok := betweenTags(text, "<"+name+">", "</"+name+">"); ok {
 		return unescapeXML(strings.TrimSpace(v))
+	}
+	if v, ok := betweenTags(text, "<"+name+" ", "</"+name+">"); ok {
+		if i := strings.IndexByte(v, '>'); i >= 0 {
+			return unescapeXML(strings.TrimSpace(v[i+1:]))
+		}
 	}
 	// The attribute form: name="value", quoted either way.
 	for _, q := range []string{`"`, `'`} {
@@ -158,7 +175,8 @@ func (d *Document) buildXMP() any {
 	if info.Producer == "" {
 		info.Producer = "gopdf"
 	}
-	packet := xmpPacket(info, d.CreationDate, pdfaXMP(d.pdfa))
+	extra := pdfaXMP(d.pdfa) + pdfxXMP(d.pdfx) + pdfvtXMP(d.pdfvt) + pdfuaXMP(d.pdfua) + pdfaExtensionXMP(d.pdfa, d.pdfx, d.pdfua)
+	packet := xmpPacket(info, d.CreationDate, extra)
 	ref := rawRef(len(d.raw))
 	d.raw = append(d.raw, &rawStream{
 		dict: Dict{"Type": Name("Metadata"), "Subtype": Name("XML")},

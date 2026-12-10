@@ -20,13 +20,10 @@ import (
 //     by the code itself where the font is a symbol font, whose cmap is
 //     conventionally keyed at F000.
 //   - A simple PostScript font (embedded Type 1 /FontFile or bare CFF
-//     /FontFile3) addresses glyphs by name through the PDF /Encoding
-//     (predefined base encoding plus /Differences) falling back to the
-//     font program's own built-in encoding.
-//   - A simple font with a bare CFF program is addressed by glyph name: the
-//     name its /Differences gives a code, or else the name the program's
-//     own encoding gives it (cffCodeNames), looked up among the program's
-//     glyph names.
+//     /FontFile3) addresses glyphs by name through /Differences and the
+//     PDF /Encoding (predefined base encoding, falling back to the font
+//     program's own built-in encoding, and matching by rune for
+//     non-symbolic bare CFF fonts with a named base encoding).
 
 // glyphFont turns character codes into outlines.
 type glyphFont struct {
@@ -100,7 +97,7 @@ func loadGlyphFont(r *Reader, dict Dict, substitute func(FontRequest) []byte) *g
 	switch {
 	case g.loadProgram(r, fd, "FontFile2"):
 	case g.loadProgram(r, fd, "FontFile3"):
-	case g.loadType1Program(r, fd):
+	case g.loadType1Program(r, fd, dict):
 	}
 	if composite {
 		g.cmap = loadEncodingCMap(r, dict["Encoding"])
@@ -108,6 +105,7 @@ func loadGlyphFont(r *Reader, dict Dict, substitute func(FontRequest) []byte) *g
 	} else {
 		g.encoding = fontEncoding(r, dict)
 		g.names = encodingNames(r, dict["Encoding"])
+		g.baseNamed = namesBaseEncoding(r, dict["Encoding"])
 		if g.t1 != nil || (g.cff != nil && g.ttf == nil) {
 			var base *[256]string
 			switch {
@@ -121,7 +119,6 @@ func loadGlyphFont(r *Reader, dict Dict, substitute func(FontRequest) []byte) *g
 			g.glyphNameTable = resolveEncodingGlyphNames(r, dict["Encoding"], base)
 			g.hasGlyphNames = true
 		}
-		g.baseNamed = namesBaseEncoding(r, dict["Encoding"])
 	}
 	if g.addressable() {
 		return g
@@ -152,7 +149,7 @@ func (g *glyphFont) addressable() bool {
 	if g.cff != nil && g.ttf == nil {
 		// A bare CFF is indexed by glyph name, which a name-keyed
 		// program spells out and a broken one may not.
-		return len(g.cffGlyphs) > 0
+		return len(g.cffGlyphs) > 0 || len(g.cff.nameToGID) > 0
 	}
 	// A TrueType program can be addressed by its character map, by the
 	// glyph names the document gives, or — where it has no map at all —
@@ -232,8 +229,8 @@ func (g *glyphFont) namedGlyph(name string) (uint16, bool) {
 	return 0, false
 }
 
-// loadType1Program reads an embedded Type 1 font program from /FontFile.
-func (g *glyphFont) loadType1Program(r *Reader, fd Dict) bool {
+// loadType1Program reads an embedded Type 1 (or MMType1) font program from /FontFile.
+func (g *glyphFont) loadType1Program(r *Reader, fd Dict, fontDict Dict) bool {
 	stm, ok := r.resolve(fd["FontFile"]).(*rawStream)
 	if !ok {
 		return false
@@ -247,6 +244,11 @@ func (g *glyphFont) loadType1Program(r *Reader, fd Dict) bool {
 	t1, err := parseType1Outlines(data, len1, len2)
 	if err != nil {
 		return false
+	}
+	if r.resolve(fontDict["Subtype"]) == Name("MMType1") {
+		if bf, ok := r.resolve(fontDict["BaseFont"]).(Name); ok {
+			t1.applyMMInstance(string(bf))
+		}
 	}
 	g.t1 = t1
 	g.unitScale = t1.fontMatrix
@@ -299,8 +301,17 @@ func (g *glyphFont) loadProgram(r *Reader, fd Dict, key Name) bool {
 	}
 	if f.cff {
 		// An OpenType font with PostScript outlines keeps them in a table
-		// of its own, and its character map still applies.
-		cff, err := parseCFFOutlines(f.tables["CFF "])
+		// of its own (CFF or CFF2), and its character map still applies.
+		var cff *cffOutlines
+		if f.cff2 {
+			var coords []float64
+			if f.varData != nil {
+				coords = f.varData.varCoords
+			}
+			cff, err = parseCFF2Outlines(f.tables["CFF2"], coords)
+		} else {
+			cff, err = parseCFFOutlines(f.tables["CFF "])
+		}
 		if err != nil {
 			return false
 		}
@@ -337,7 +348,16 @@ func (g *glyphFont) loadSubstitute(r *Reader, dict, fd Dict,
 		return false
 	}
 	if f.cff {
-		cff, err := parseCFFOutlines(f.tables["CFF "])
+		var cff *cffOutlines
+		if f.cff2 {
+			var coords []float64
+			if f.varData != nil {
+				coords = f.varData.varCoords
+			}
+			cff, err = parseCFF2Outlines(f.tables["CFF2"], coords)
+		} else {
+			cff, err = parseCFFOutlines(f.tables["CFF "])
+		}
 		if err != nil {
 			return false
 		}
@@ -458,32 +478,63 @@ func (g *glyphFont) gid(code uint32) (uint16, bool) {
 		return cid, true
 	}
 
-	// Embedded Type 1 simple fonts address glyphs by name.
+	// Embedded Type 1 and bare CFF simple fonts address glyphs by name.
 	if g.t1 != nil {
 		return g.psNamedGID(code, g.t1.nameToGID, &g.t1.encoding, g.t1.hasEncoding)
 	}
-	if g.cffGlyphs != nil && g.ttf == nil {
-		// A bare CFF program: the name /Differences gives the code, or
-		// the name the program's own encoding gives it. A name the
-		// program lacks draws nothing, as in a viewer — never a glyph
-		// guessed by a numbering convention, which in a program with
-		// names of its own picks a glyph at random.
-		// Where the dictionary names a base encoding, a non-symbolic
-		// font's codes are what that encoding says, found by character.
-		name := g.names[code]
-		if name == "" && g.baseNamed && !g.symbolic && g.encoding != nil && code < 256 {
-			if ru := g.encoding[code]; ru != 0 {
-				if gid, ok := g.cffRunes[ru]; ok {
+	if g.cff != nil && g.ttf == nil {
+		lookupCFF := func(name string) (uint16, bool) {
+			if name == "" || name == ".notdef" {
+				return 0, false
+			}
+			if gid, ok := g.cffGlyphs[name]; ok {
+				return gid, true
+			}
+			if gid, ok := g.cff.nameToGID[name]; ok {
+				return gid, true
+			}
+			return 0, false
+		}
+		// An explicit /Differences entry overrides everything; if the program
+		// lacks that glyph, draw nothing rather than falling back to another glyph.
+		if name := g.names[code]; name != "" {
+			return lookupCFF(name)
+		}
+		// Where the dictionary names a base encoding, resolve through that
+		// explicit PDF /Encoding regardless of the Symbolic flag (ISO 32000-1 §9.6.6.2).
+		if g.baseNamed && code < 256 {
+			if g.hasGlyphNames {
+				if gid, ok := lookupCFF(g.glyphNameTable[code]); ok {
 					return gid, true
+				}
+			}
+			if g.encoding != nil {
+				if ru := g.encoding[code]; ru != 0 {
+					if gid, ok := g.cffRunes[ru]; ok {
+						return gid, true
+					}
 				}
 			}
 			return 0, false
 		}
-		if name == "" && code < 256 {
-			name = g.cffCodes[int(code)]
-		}
-		if gid, ok := g.cffGlyphs[name]; ok && name != "" && name != ".notdef" {
-			return gid, true
+		// Otherwise use the program's own encoding (or resolved table).
+		if code < 256 {
+			if gid, ok := lookupCFF(g.cffCodes[int(code)]); ok {
+				return gid, true
+			}
+			if g.hasGlyphNames {
+				if gid, ok := lookupCFF(g.glyphNameTable[code]); ok {
+					return gid, true
+				}
+			}
+			if g.cff.hasEncoding {
+				if gid, ok := lookupCFF(g.cff.encodingNames[code]); ok {
+					return gid, true
+				}
+			}
+			if !g.hasGlyphNames && g.cff.encoding[code] != 0 {
+				return g.cff.encoding[code], true
+			}
 		}
 		return 0, false
 	}
@@ -543,19 +594,21 @@ func (g *glyphFont) psNamedGID(code uint32, nameToGID map[string]uint16,
 		return 0, false
 	}
 	if name := g.names[code]; name != "" {
-		if gid, ok := nameToGID[name]; ok {
-			return gid, true
+		if name == ".notdef" {
+			return 0, false
 		}
+		gid, ok := nameToGID[name]
+		return gid, ok
 	}
 	if code < 256 {
 		if g.hasGlyphNames {
-			if name := g.glyphNameTable[code]; name != "" {
+			if name := g.glyphNameTable[code]; name != "" && name != ".notdef" {
 				if gid, ok := nameToGID[name]; ok {
 					return gid, true
 				}
 			}
 		} else if hasBuiltin {
-			if name := builtin[code]; name != "" {
+			if name := builtin[code]; name != "" && name != ".notdef" {
 				if gid, ok := nameToGID[name]; ok {
 					return gid, true
 				}

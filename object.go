@@ -77,6 +77,13 @@ type writeCtx struct {
 	// four fifths of its size. A document authored here writes its own
 	// numbers, to three decimals.
 	exactReals bool
+	// zeroRefGen normalizes literal Ref generations to 0 when rewriting a
+	// file from scratch with all objects emitted at generation 0.
+	zeroRefGen bool
+	// refValid, when non-nil alongside refsAreLiteral, checks whether a
+	// literal Ref resolves to a live object; stale or invalid Refs are
+	// serialized as null so zeroRefGen cannot resurrect wrong-generation refs.
+	refValid func(Ref) bool
 }
 
 // exactReal writes v with the fewest digits that read back as v, never
@@ -168,7 +175,15 @@ func writeValue(w io.Writer, v any, ctx *writeCtx) {
 		fmt.Fprintf(w, "%d 0 R", ctx.font(t))
 	case Ref:
 		if ctx != nil && ctx.refsAreLiteral {
-			fmt.Fprintf(w, "%d %d R", t.Num, t.Gen)
+			if ctx.refValid != nil && !ctx.refValid(t) {
+				io.WriteString(w, "null")
+				break
+			}
+			gen := t.Gen
+			if ctx.zeroRefGen {
+				gen = 0
+			}
+			fmt.Fprintf(w, "%d %d R", t.Num, gen)
 		} else {
 			// A reference that was never rewritten would dangle.
 			io.WriteString(w, "null")

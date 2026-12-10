@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"unicode/utf16"
 )
@@ -16,6 +17,9 @@ import (
 // A Reader is not safe for concurrent use.
 type Reader struct {
 	data    []byte
+	src     io.ReaderAt // non-nil for lazy streaming readers (NewReaderFrom / OpenStreaming)
+	srcSize int64
+	closer  io.Closer
 	xref    map[int]xrefEntry
 	trailer Dict
 	cache   map[int]any
@@ -28,7 +32,7 @@ type Reader struct {
 	crypt      *stdCrypt
 	encryptNum int
 	pubCert    *x509.Certificate
-	pubKeyDec  crypto.Decrypter
+	pubKeyDec  crypto.PrivateKey
 
 	// startXref is the offset of the most recent cross-reference section
 	// and xrefIsStream records its form, so an incremental update can
@@ -82,11 +86,14 @@ type xrefEntry struct {
 	stmIdx   int
 }
 
-// objStm is a parsed /ObjStm container.
+// objStm is a parsed /ObjStm container (ISO 32000-1 §7.5.7).
 type objStm struct {
-	data    []byte
-	first   int
-	offsets map[int]int // object number -> offset after first
+	data       []byte
+	first      int
+	offsets    map[int]int // object number -> offset after first
+	byIndexNum []int       // header entry index -> object number
+	byIndexOff []int       // header entry index -> offset after first
+	extends    int         // optional /Extends object stream number (0 if none)
 }
 
 // pageInfo is one leaf of the page tree with inherited attributes applied.
@@ -99,7 +106,11 @@ type pageInfo struct {
 	rotate    int
 }
 
-const maxObjects = 1 << 23
+const (
+	maxObjects        = 1 << 23
+	maxObjStmPrealloc = 4096
+	maxObjStmEntries  = 1 << 19
+)
 
 // Open reads a PDF file from disk. Encrypted files open when they have an
 // empty user password; otherwise Open returns ErrPasswordRequired and the
@@ -148,6 +159,33 @@ func NewReaderPassword(data []byte, password string) (*Reader, error) {
 	return r, nil
 }
 
+// newReaderWithCrypt parses an encrypted PDF using a pre-constructed stdCrypt
+// (used internally when linearizing a freshly serialized public-key PDF).
+func newReaderWithCrypt(data []byte, crypt *stdCrypt) (*Reader, error) {
+	if !bytes.Contains(head(data, 1024), []byte("%PDF-")) {
+		return nil, errors.New("gopdf: not a PDF file")
+	}
+	r := &Reader{
+		data:    data,
+		xref:    make(map[int]xrefEntry),
+		trailer: make(Dict),
+		cache:   make(map[int]any),
+		loading: make(map[int]bool),
+		objStms: make(map[int]*objStm),
+	}
+	if err := r.parseXrefChain(); err != nil {
+		return nil, err
+	}
+	if encRef, ok := r.trailer["Encrypt"].(Ref); ok {
+		r.encryptNum = encRef.Num
+	}
+	r.crypt = crypt
+	if err := r.loadPages(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 // load reads the cross-reference table and the page tree. A file whose
 // table is missing, unparseable or simply wrong is repaired by scanning
 // for the objects, which is the only way some real files can be read at
@@ -156,7 +194,7 @@ func NewReaderPassword(data []byte, password string) (*Reader, error) {
 func (r *Reader) load(password string) error {
 	err := r.parseXrefChain()
 	if err == nil {
-		if r.patchXref() {
+		if r.src == nil && r.patchXref() {
 			r.repaired = true
 		}
 		err = r.finishLoad(password)
@@ -168,6 +206,9 @@ func (r *Reader) load(password string) error {
 		return err // repairing cannot supply credentials
 	}
 	if rerr := r.repair(password); rerr != nil {
+		if errors.Is(rerr, ErrPasswordRequired) || errors.Is(rerr, ErrCertificateRequired) {
+			return rerr
+		}
 		return err
 	}
 	r.repaired = true
@@ -176,6 +217,11 @@ func (r *Reader) load(password string) error {
 
 // repair throws away what was read and rebuilds it from a scan.
 func (r *Reader) repair(password string) error {
+	if r.src != nil && r.data == nil {
+		if _, err := r.materialize(); err != nil {
+			return err
+		}
+	}
 	r.xref = make(map[int]xrefEntry)
 	r.trailer = make(Dict)
 	r.cache = make(map[int]any)
@@ -183,14 +229,18 @@ func (r *Reader) repair(password string) error {
 	r.objStms = make(map[int]*objStm)
 	r.crypt, r.encryptNum = nil, 0
 	r.pages, r.pageRefs = nil, nil
-	if err := r.reconstructXref(); err != nil {
+	if err := r.reconstructXrefWithPassword(password); err != nil {
 		return err
 	}
 	return r.finishLoad(password)
 }
 
-// finishLoad sets up decryption and walks the page tree.
-func (r *Reader) finishLoad(password string) error {
+// initCrypt configures r.crypt from r.trailer["Encrypt"] if present and not
+// yet initialized.
+func (r *Reader) initCrypt(password string) error {
+	if r.crypt != nil {
+		return nil
+	}
 	if encRef := r.trailer["Encrypt"]; encRef != nil {
 		if ref, ok := encRef.(Ref); ok {
 			r.encryptNum = ref.Num
@@ -214,6 +264,14 @@ func (r *Reader) finishLoad(password string) error {
 		}
 		r.objStms = make(map[int]*objStm)
 	}
+	return nil
+}
+
+// finishLoad sets up decryption and walks the page tree.
+func (r *Reader) finishLoad(password string) error {
+	if err := r.initCrypt(password); err != nil {
+		return err
+	}
 	return r.loadPages()
 }
 
@@ -225,6 +283,30 @@ func (r *Reader) IsEncrypted() bool { return r.crypt != nil }
 // document reads normally, but it was damaged, and anything the scan
 // could not reach is gone.
 func (r *Reader) Repaired() bool { return r.repaired }
+
+// Version returns the effective PDF version string (such as "1.4", "1.7", or
+// "2.0"), honouring a catalog /Version entry when newer than the %PDF- header
+// (ISO 32000-1 §7.5.2, §7.7.2).
+func (r *Reader) Version() string {
+	hdr := ""
+	hdrBytes := r.headBytes(1024)
+	if idx := bytes.Index(hdrBytes, []byte("%PDF-")); idx >= 0 {
+		rest := hdrBytes[idx+5:]
+		end := 0
+		for end < len(rest) && end < 8 && (rest[end] >= '0' && rest[end] <= '9' || rest[end] == '.') {
+			end++
+		}
+		hdr = string(rest[:end])
+	}
+	if cat := r.Catalog(); cat != nil {
+		if v, ok := r.resolve(cat["Version"]).(Name); ok && len(v) > 0 {
+			if string(v) > hdr {
+				return string(v)
+			}
+		}
+	}
+	return hdr
+}
 
 func head(b []byte, n int) []byte {
 	if len(b) < n {
@@ -261,6 +343,10 @@ func (r *Reader) Info() Info {
 		s, _ := r.resolve(info[key]).(String)
 		return decodeTextString(s)
 	}
+	trapped := ""
+	if tr, ok := r.resolve(info["Trapped"]).(Name); ok {
+		trapped = string(tr)
+	}
 	out := Info{
 		Title:    get("Title"),
 		Author:   get("Author"),
@@ -268,8 +354,9 @@ func (r *Reader) Info() Info {
 		Keywords: get("Keywords"),
 		Creator:  get("Creator"),
 		Producer: get("Producer"),
+		Trapped:  trapped,
 	}
-	if out == (Info{}) {
+	if (out == Info{Trapped: trapped}) {
 		if x := r.XMP(); len(x.Raw) > 0 {
 			out = Info{
 				Title:    x.Title,
@@ -278,6 +365,7 @@ func (r *Reader) Info() Info {
 				Keywords: x.Keywords,
 				Creator:  x.Creator,
 				Producer: x.Producer,
+				Trapped:  trapped,
 			}
 		}
 	}
@@ -369,25 +457,48 @@ func (r *Reader) parseXrefChain() error {
 	visited := make(map[int64]bool)
 	first := true
 	for off >= 0 {
-		if visited[off] || off >= int64(len(r.data)) {
+		if visited[off] || off >= r.fileSize() {
 			break
 		}
 		visited[off] = true
-		p := &parser{data: r.data, pos: int(off), r: r}
-		p.skipWS()
 		var trailer Dict
-		isTable := bytes.HasPrefix(r.data[p.pos:], []byte("xref"))
-		if first {
-			r.xrefIsStream = !isTable
-			first = false
-		}
-		if isTable {
-			trailer, err = r.parseClassicXref(p)
+		var isTable bool
+		if r.src != nil {
+			probe, err := r.readAtRange(off, 32)
+			if err != nil {
+				return err
+			}
+			pp := &parser{data: probe, pos: 0, r: r}
+			pp.skipWS()
+			isTable = bytes.HasPrefix(probe[pp.pos:], []byte("xref"))
+			if first {
+				r.xrefIsStream = !isTable
+				first = false
+			}
+			if isTable {
+				trailer, err = r.parseClassicXrefStream(off)
+			} else {
+				trailer, err = r.parseXrefStreamAt(int(off))
+			}
+			if err != nil {
+				return err
+			}
 		} else {
-			trailer, err = r.parseXrefStreamAt(int(off))
-		}
-		if err != nil {
-			return err
+			p := &parser{data: r.data, pos: int(off), r: r}
+			p.skipWS()
+			isTable = bytes.HasPrefix(r.data[p.pos:], []byte("xref"))
+			if first {
+				r.xrefIsStream = !isTable
+				first = false
+			}
+			if isTable {
+				trailer, err = r.parseClassicXref(p)
+			} else {
+				trailer, err = r.parseXrefStreamAt(int(off))
+			}
+			if err != nil {
+				return err
+			}
 		}
 		for k, v := range trailer {
 			if _, ok := r.trailer[k]; !ok {
@@ -406,10 +517,7 @@ func (r *Reader) parseXrefChain() error {
 }
 
 func (r *Reader) findStartXref() (int64, error) {
-	tail := r.data
-	if len(tail) > 2048 {
-		tail = tail[len(tail)-2048:]
-	}
+	tail := r.tailBytes(2048)
 	i := bytes.LastIndex(tail, []byte("startxref"))
 	if i < 0 {
 		return 0, errors.New("gopdf: startxref not found")
@@ -438,7 +546,7 @@ func (r *Reader) parseClassicXref(p *parser) (Dict, error) {
 	}
 	for {
 		p.skipWS()
-		if bytes.HasPrefix(r.data[p.pos:], []byte("trailer")) {
+		if bytes.HasPrefix(p.data[p.pos:], []byte("trailer")) {
 			break
 		}
 		start, err := p.expectInt()
@@ -590,7 +698,7 @@ func (r *Reader) object(num int) (any, error) {
 	if entry.inObjStm {
 		// Objects inside an object stream are covered by the container's
 		// encryption and must not be decrypted again.
-		v, err = r.objStmObject(entry.stmNum, num)
+		v, err = r.objStmObject(entry.stmNum, num, entry.stmIdx)
 	} else {
 		var gen int
 		v, gen, err = r.parseIndirectAt(entry.offset)
@@ -625,9 +733,14 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		}
 		return t, nil
 	case Dict:
-		isSig := r.resolveShallow(t["Type"]) == Name("Sig") || (t["ByteRange"] != nil && t["Contents"] != nil)
+		// A signature dictionary: typed /Sig or /DocTimeStamp, or untyped
+		// with the /ByteRange, /Contents and /Filter or /SubFilter a
+		// signature carries.
+		isSigDict := t["Type"] == Name("Sig") || t["Type"] == Name("DocTimeStamp") ||
+			(t["ByteRange"] != nil && t["Contents"] != nil && (t["SubFilter"] != nil || t["Filter"] != nil))
 		for k, e := range t {
-			if isSig && k == "Contents" {
+			// ISO 32000-1 §7.6.1: signature /Contents is never encrypted.
+			if isSigDict && k == "Contents" {
 				continue
 			}
 			cp, err := r.decryptObject(e, num, gen)
@@ -638,16 +751,19 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 		}
 		return t, nil
 	case *rawStream:
-		if r.resolveShallow(t.dict["Type"]) == Name("XRef") {
-			return t, nil
-		}
-		if !r.crypt.encryptMetadata && r.resolveShallow(t.dict["Type"]) == Name("Metadata") {
+		// ISO 32000-1 §7.5.8.2: cross-reference streams and their dictionary
+		// strings (such as /ID and /AuthCode /MAC) are never encrypted.
+		if r.resolve(t.dict["Type"]) == Name("XRef") {
 			return t, nil
 		}
 		if _, err := r.decryptObject(t.dict, num, gen); err != nil {
 			return nil, err
 		}
-		data, err := r.crypt.decrypt(num, gen, t.data, r.crypt.stmF)
+		method, err := r.streamCryptMethod(t.dict)
+		if err != nil {
+			return nil, err
+		}
+		data, err := r.crypt.decrypt(num, gen, t.data, method)
 		if err != nil {
 			return nil, err
 		}
@@ -657,21 +773,134 @@ func (r *Reader) decryptObject(v any, num, gen int) (any, error) {
 	}
 }
 
-// resolveShallow resolves a value without recursing into the object cache,
-// avoiding reentrancy while an object is still being decrypted.
-func (r *Reader) resolveShallow(v any) any {
-	if _, ok := v.(Ref); ok {
-		return nil
-	}
-	return v
+// streamCryptMethod resolves the per-stream encryption method per ISO 32000-1
+// §7.4.10 (/Filter /Crypt), §7.6.5 (/EFF, /EncryptMetadata), and /StmF.
+func (r *Reader) streamCryptMethod(d Dict) (cryptMethod, error) {
+	return r.streamCryptMethodWith(d, r.resolve)
 }
 
-// resolve follows indirect references until a direct value is reached.
-func (r *Reader) resolve(v any) any {
+// streamCryptMethodWith resolves the per-stream encryption method using the
+// provided resolver (allowing Updater and Linearize to resolve indirect
+// /Filter, /DecodeParms, and /Type entries in their own object graphs).
+func (r *Reader) streamCryptMethodWith(d Dict, resolve func(any) any) (cryptMethod, error) {
+	if r.crypt == nil {
+		return cryptNone, nil
+	}
+	if resolve == nil {
+		resolve = r.resolve
+	}
+	if resolve(d["Type"]) == Name("XRef") {
+		return cryptNone, nil
+	}
+	// Check if the stream explicitly starts with a /Crypt filter.
+	var firstFilter Name
+	var firstParms Dict
+	switch f := resolve(d["Filter"]).(type) {
+	case Name:
+		firstFilter = f
+		firstParms, _ = resolve(d["DecodeParms"]).(Dict)
+	case Array:
+		if len(f) > 0 {
+			firstFilter, _ = resolve(f[0]).(Name)
+		}
+		if pa, ok := resolve(d["DecodeParms"]).(Array); ok && len(pa) > 0 {
+			firstParms, _ = resolve(pa[0]).(Dict)
+		} else if pd, ok := resolve(d["DecodeParms"]).(Dict); ok {
+			firstParms = pd
+		}
+	}
+	if firstFilter == "Crypt" {
+		cfName := Name("Identity")
+		if firstParms != nil {
+			if n, ok := resolve(firstParms["Name"]).(Name); ok && n != "" {
+				cfName = n
+			}
+		}
+		if cfName == "Identity" {
+			return cryptNone, nil
+		}
+		if m, ok := r.crypt.filters[cfName]; ok {
+			return m, nil
+		}
+		return cryptNone, fmt.Errorf("gopdf: unknown crypt filter /%s", cfName)
+	}
+	switch resolve(d["Type"]) {
+	case Name("Metadata"):
+		if !r.crypt.encryptMetadata {
+			return cryptNone, nil
+		}
+	case Name("EmbeddedFile"):
+		return r.crypt.eff, nil
+	}
+	return r.crypt.stmF, nil
+}
+
+// refFor returns an indirect reference to object num carrying its current
+// generation number from the cross-reference table.
+func (r *Reader) refFor(num int) Ref {
+	if e, ok := r.xref[num]; ok && !e.inObjStm && e.offset >= 0 {
+		return Ref{Num: num, Gen: e.gen}
+	}
+	return Ref{Num: num}
+}
+
+// refMatchesXref reports whether ref identifies a live in-use object in r.xref
+// with a matching generation number (ISO 32000-1 §7.3.10, §7.5.7).
+func (r *Reader) refMatchesXref(ref Ref) bool {
+	entry, exists := r.xref[ref.Num]
+	if !exists {
+		return false
+	}
+	if entry.inObjStm {
+		return ref.Gen == 0
+	}
+	return entry.offset >= 0 && entry.gen == ref.Gen
+}
+
+// resolveErr follows indirect references up to 32 hops, enforcing strict
+// ISO 32000-1 §7.3.10 generation matching and returning object loading errors.
+func (r *Reader) resolveErr(v any) (any, error) {
+	for i := 0; i < 32; i++ {
+		ref, ok := v.(Ref)
+		if !ok {
+			return v, nil
+		}
+		if entry, exists := r.xref[ref.Num]; exists {
+			if entry.inObjStm {
+				if ref.Gen != 0 {
+					return nil, nil
+				}
+			} else if entry.offset < 0 || entry.gen != ref.Gen {
+				return nil, nil
+			}
+		}
+		obj, err := r.object(ref.Num)
+		if err != nil {
+			return nil, err
+		}
+		v = obj
+	}
+	return nil, nil
+}
+
+// resolveUnseen is resolve for walks of trees that must reach each object
+// once: every indirect reference followed is recorded in seen, and a value
+// reached through a reference already there reads as nil. Recording the
+// whole chain, not only the first reference, keeps an object reached
+// through two different objects that merely refer to it ("5 0 obj 7 0 R
+// endobj") from being walked twice.
+func (r *Reader) resolveUnseen(v any, seen map[Ref]bool) any {
 	for i := 0; i < 32; i++ {
 		ref, ok := v.(Ref)
 		if !ok {
 			return v
+		}
+		if seen[ref] {
+			return nil
+		}
+		seen[ref] = true
+		if _, exists := r.xref[ref.Num]; exists && !r.refMatchesXref(ref) {
+			return nil
 		}
 		obj, err := r.object(ref.Num)
 		if err != nil {
@@ -682,10 +911,22 @@ func (r *Reader) resolve(v any) any {
 	return nil
 }
 
+// resolve follows indirect references until a direct value is reached.
+func (r *Reader) resolve(v any) any {
+	val, err := r.resolveErr(v)
+	if err != nil {
+		return nil
+	}
+	return val
+}
+
 // parseIndirectAt parses "N G obj ... endobj" at a byte offset, returning
 // the contained value (or a *rawStream) and the object's generation
 // number, which per-object encryption keys depend on.
 func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
+	if r.src != nil {
+		return r.parseIndirectStreamAt(off)
+	}
 	if off < 0 || off >= int64(len(r.data)) {
 		return nil, 0, errSyntax
 	}
@@ -723,8 +964,12 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 	start := p.pos
 
 	length, hasLen := toInt(r.resolve(dict["Length"]))
+	validLen := hasLen && length >= 0 && length <= len(r.data)-start
 	var end int
-	if !hasLen || length < 0 || length > len(r.data)-start || !followedByEndstream(r.data, start+length) {
+	if validLen {
+		end = start + length
+	}
+	if !validLen || !followedByEndstream(r.data, end) {
 		// Broken /Length: recover by scanning for endstream.
 		i := bytes.Index(r.data[start:], []byte("endstream"))
 		if i < 0 {
@@ -741,6 +986,9 @@ func (r *Reader) parseIndirectAt(off int64) (any, int, error) {
 }
 
 func followedByEndstream(data []byte, pos int) bool {
+	if pos < 0 || pos > len(data) {
+		return false
+	}
 	for pos < len(data) && isWS(data[pos]) {
 		pos++
 	}
@@ -769,11 +1017,31 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 	if n < 0 || n > maxObjects || first < 0 || first > len(data) {
 		return nil, errSyntax
 	}
-	hint := n
-	if capHint := first / 3; hint > capHint {
-		hint = capHint
+	// Each "num off" pair in data[:first] requires at least 3 bytes plus a
+	// separator between pairs (4*k - 1 <= first), capping n and preventing
+	// unbounded eager pre-allocation from crafted /N values.
+	maxPairs := (first + 1) / 4
+	if n > maxPairs {
+		n = maxPairs
 	}
-	stm := &objStm{data: data, first: first, offsets: make(map[int]int, hint)}
+	if n > maxObjStmEntries {
+		return nil, errSyntax
+	}
+	initCap := n
+	if initCap > maxObjStmPrealloc {
+		initCap = maxObjStmPrealloc
+	}
+	stm := &objStm{
+		data:       data,
+		first:      first,
+		offsets:    make(map[int]int, initCap),
+		byIndexNum: make([]int, 0, initCap),
+		byIndexOff: make([]int, 0, initCap),
+	}
+	if extRef, ok := raw.dict["Extends"].(Ref); ok && extRef.Num != stmNum {
+		stm.extends = extRef.Num
+	}
+	maxOff := int64(len(data) - first)
 	hp := &parser{data: data[:first]}
 	for i := 0; i < n; i++ {
 		num, err1 := hp.expectInt()
@@ -782,32 +1050,69 @@ func (r *Reader) loadObjStm(stmNum int) (*objStm, error) {
 			break
 		}
 		if off < 0 {
+			// A negative offset is malformed, not merely out of range.
 			return nil, errSyntax
 		}
-		if off < int64(len(data)-first) {
-			stm.offsets[int(num)] = int(off)
+		objNum := -1
+		if num >= 0 && num <= int64(maxObjects) {
+			objNum = int(num)
 		}
+		objOff := -1
+		if off < maxOff {
+			objOff = int(off)
+		}
+		if objNum >= 0 && objOff >= 0 {
+			stm.offsets[objNum] = objOff
+		}
+		stm.byIndexNum = append(stm.byIndexNum, objNum)
+		stm.byIndexOff = append(stm.byIndexOff, objOff)
 	}
 	r.objStms[stmNum] = stm
 	return stm, nil
 }
 
-// objStmObject extracts an object from an /ObjStm container.
-func (r *Reader) objStmObject(stmNum, objNum int) (any, error) {
-	stm, err := r.loadObjStm(stmNum)
-	if err != nil {
-		return nil, err
+// objStmObject extracts an object from an /ObjStm container, following
+// /Extends chains per ISO 32000-1 §7.5.7 Table 16. The optional stmIdx is
+// the object's index in stmNum from the cross-reference entry; without it
+// the object is looked up by number only.
+func (r *Reader) objStmObject(stmNum, objNum int, stmIdxOpt ...int) (any, error) {
+	stmIdx := -1
+	if len(stmIdxOpt) > 0 {
+		stmIdx = stmIdxOpt[0]
 	}
-	off, ok := stm.offsets[objNum]
-	if !ok || off < 0 || off >= len(stm.data)-stm.first {
-		return nil, nil
+	seen := make(map[int]bool)
+	cur := stmNum
+	totalEntries := 0
+	for depth := 0; cur != 0 && depth < 32; depth++ {
+		if seen[cur] {
+			break
+		}
+		seen[cur] = true
+		stm, err := r.loadObjStm(cur)
+		if err != nil {
+			return nil, err
+		}
+		totalEntries += len(stm.byIndexNum)
+		if totalEntries > maxObjStmEntries {
+			return nil, errors.New("gopdf: object stream /Extends chain exceeds entry limit")
+		}
+		off := -1
+		if cur == stmNum && stmIdx >= 0 && stmIdx < len(stm.byIndexNum) && stm.byIndexNum[stmIdx] == objNum {
+			off = stm.byIndexOff[stmIdx]
+		} else if o, ok := stm.offsets[objNum]; ok {
+			off = o
+		}
+		if off >= 0 && stm.first >= 0 && stm.first <= len(stm.data) && off < len(stm.data)-stm.first {
+			p := &parser{data: stm.data, pos: stm.first + off, r: r}
+			v, err := p.next()
+			if err != nil {
+				return nil, errSyntax
+			}
+			return v, nil
+		}
+		cur = stm.extends
 	}
-	p := &parser{data: stm.data, pos: stm.first + off, r: r}
-	v, err := p.next()
-	if err != nil {
-		return nil, errSyntax
-	}
-	return v, nil
+	return nil, nil
 }
 
 // --- page tree ---
@@ -911,7 +1216,11 @@ func (r *Reader) mediaBox(v any) *[4]float64 {
 func (r *Reader) pageContent(page Dict) ([]byte, error) {
 	var parts [][]byte
 	appendStream := func(v any) error {
-		stm, ok := r.resolve(v).(*rawStream)
+		obj, err := r.resolveErr(v)
+		if err != nil {
+			return err
+		}
+		stm, ok := obj.(*rawStream)
 		if !ok {
 			return nil
 		}
@@ -922,15 +1231,19 @@ func (r *Reader) pageContent(page Dict) ([]byte, error) {
 		parts = append(parts, data)
 		return nil
 	}
-	switch c := r.resolve(page["Contents"]).(type) {
+	c, err := r.resolveErr(page["Contents"])
+	if err != nil {
+		return nil, err
+	}
+	switch ct := c.(type) {
 	case Array:
-		for _, e := range c {
+		for _, e := range ct {
 			if err := appendStream(e); err != nil {
 				return nil, err
 			}
 		}
 	default:
-		if err := appendStream(page["Contents"]); err != nil {
+		if err := appendStream(ct); err != nil {
 			return nil, err
 		}
 	}

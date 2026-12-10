@@ -108,7 +108,7 @@ func TestScanConvertPDFA3uSelfDescribingAssociatedFileAndFigures(t *testing.T) {
 	if issues := r2.CheckPDFA(PDFA3u); len(issues) > 0 {
 		t.Fatalf("CheckPDFA(PDFA3u) issues: %v", issues)
 	}
-	if issues := r2.CheckPDFUA(); len(issues) > 0 {
+	if issues := CheckPDFUA(r2); len(issues) > 0 {
 		t.Fatalf("CheckPDFUA() issues: %v", issues)
 	}
 	atts := r2.Attachments()

@@ -9,85 +9,54 @@ import (
 // PDF/UA-1 (ISO 14289-1) accessibility authoring, compliance inspection, and
 // digital signature inspection.
 
-// SetPDFUA enables or disables PDF/UA-1 (ISO 14289-1) accessibility metadata
-// on the document. When enabled, WriteTo emits:
+// SetPDFUA1 enables or disables PDF/UA-1 (ISO 14289-1) accessibility
+// metadata on a document that builds its own structure tree (as the scanned
+// document converter does). When enabled, WriteTo emits:
 //   - XMP metadata containing pdfuaid:part=1 (cleanly alongside pdfaid when
 //     SetPDFA is also enabled),
 //   - /ViewerPreferences << /DisplayDocTitle true >> on the /Catalog, and
 //   - /Tabs /S on every /Page dictionary.
-func (d *Document) SetPDFUA(enabled bool) {
-	d.pdfua = enabled
-	if enabled {
-		d.wantXMP = true
-	}
-}
-
-// pdfuaXMP returns the PDF/UA-1 identification XMP element when enabled.
-func pdfuaXMP(enabled bool) string {
-	if !enabled {
-		return ""
-	}
-	return "   <pdfuaid:part xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\">1</pdfuaid:part>\n"
+//
+// Unlike SetPDFUA, it does not turn on EnableTagging.
+func (d *Document) SetPDFUA1(enabled bool) {
+	d.setPDFUALevel(PDFUA1, enabled)
 }
 
 // SetPDFUA2 enables or disables PDF/UA-2 (ISO 14289-2, PDF 2.0) accessibility
-// metadata on the document. When enabled, WriteTo emits PDF 2.0, XMP metadata
-// declaring pdfuaid:part=2 and pdfuaid:rev=2024, /ViewerPreferences
-// /DisplayDocTitle true, and /Tabs /S on every page.
+// metadata on a document that builds its own structure tree. When enabled,
+// WriteTo emits PDF 2.0, XMP metadata declaring pdfuaid:part=2 and
+// pdfuaid:rev=2024, /ViewerPreferences /DisplayDocTitle true, and /Tabs /S on
+// every page. Unlike SetPDFUA, it does not turn on EnableTagging.
 func (d *Document) SetPDFUA2(enabled bool) {
-	d.pdfua2 = enabled
-	if enabled {
+	d.setPDFUALevel(PDFUA2, enabled)
+}
+
+func (d *Document) setPDFUALevel(level PDFUAConformance, enabled bool) {
+	switch {
+	case enabled:
+		d.pdfua = level
 		d.wantXMP = true
+	case d.pdfua == level:
+		d.pdfua = ""
 	}
 }
 
-// buildDocumentXMP builds the document's XMP metadata stream, combining both
+// buildDocumentXMP builds the document's XMP metadata stream, combining the
 // PDF/A (pdfaid) and PDF/UA-1 / PDF/UA-2 (pdfuaid) profile identifications.
 func (d *Document) buildDocumentXMP() any {
-	if !d.pdfua && !d.pdfua2 {
-		return d.buildXMP()
-	}
-	if !d.wantXMP {
-		return nil
-	}
-	info := d.info
-	if info.Producer == "" {
-		info.Producer = "gopdf"
-	}
-	uaXML := pdfuaXMP(d.pdfua)
-	if d.pdfua2 {
-		uaXML = pdfua2XMP()
-	}
-	extXML := ""
-	if d.pdfa != "" {
-		if part, _, _, _ := pdfaExtendedPartConfRev(d.pdfa); part == "1" || part == "2" || part == "3" {
-			extXML = pdfaUAExtensionSchemaXMP(d.pdfua2)
-		}
-	}
-	packet := xmpPacket(info, d.CreationDate, pdfaXMP(d.pdfa)+uaXML+extXML)
-	ref := rawRef(len(d.raw))
-	d.raw = append(d.raw, &rawStream{
-		dict: Dict{"Type": Name("Metadata"), "Subtype": Name("XML")},
-		data: packet,
-	})
-	return ref
-}
-
-// PDFUAIssue describes one PDF/UA-1 (ISO 14289-1) accessibility violation.
-// Page is a 0-based page index for page-level issues, or -1 for document-level
-// issues.
-type PDFUAIssue struct {
-	Page    int
-	Rule    string
-	Message string
+	return d.buildXMP()
 }
 
 // String formats the issue as a human-readable diagnostic.
 func (i PDFUAIssue) String() string {
-	if i.Page >= 0 {
-		return fmt.Sprintf("page %d: [%s] %s", i.Page+1, i.Rule, i.Message)
+	rule := i.Rule
+	if rule == "" {
+		rule = i.Code
 	}
-	return fmt.Sprintf("[%s] %s", i.Rule, i.Message)
+	if i.Page >= 0 {
+		return fmt.Sprintf("page %d: [%s] %s", i.Page+1, rule, i.Message)
+	}
+	return fmt.Sprintf("[%s] %s", rule, i.Message)
 }
 
 // CheckPDFUA checks r for core PDF/UA-1 (ISO 14289-1) accessibility
@@ -362,11 +331,6 @@ func checkPageFontsEmbeddedPDFUA(r *Reader, page int, add func(page int, rule, m
 		}
 	}
 	walkRes(r.InheritedPageValue(page, "Resources"), 0)
-}
-
-// CheckPDFUA checks the document against PDF/UA-1 accessibility requirements.
-func (r *Reader) CheckPDFUA() []PDFUAIssue {
-	return CheckPDFUA(r)
 }
 
 // hasPDFUAXMP reports whether raw XMP XML declares pdfuaid:part (value "1")

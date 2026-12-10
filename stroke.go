@@ -36,7 +36,10 @@ type strokeStyle struct {
 // has been scaled with it.
 func strokeOutline(p *rasterPath, st strokeStyle) *rasterPath {
 	w := st.width
-	if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+	if math.IsNaN(w) || math.IsInf(w, 0) {
+		return &rasterPath{}
+	}
+	if w <= 0 {
 		// A zero width means the thinnest line the device can draw.
 		w = 0.8
 	}
@@ -217,18 +220,16 @@ func addTriangle(out *rasterPath, a, b, c point) {
 // not show at the sizes a page uses.
 func addCircle(out *rasterPath, at point, r float64) {
 	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 ||
-		math.IsNaN(at.x) || math.IsInf(at.x, 0) || math.IsNaN(at.y) || math.IsInf(at.y, 0) {
+		math.IsNaN(at.x) || math.IsNaN(at.y) || math.IsInf(at.x, 0) || math.IsInf(at.y, 0) {
 		return
 	}
+	// Check r in float64 before converting to int so huge radii cannot overflow.
 	steps := 64
 	if r < 28 {
 		steps = 8 + int(r*2)
 	}
 	if steps < 8 {
 		steps = 8
-	}
-	if steps > 64 {
-		steps = 64
 	}
 	pts := make([]point, 0, steps)
 	for i := 0; i < steps; i++ {
@@ -293,26 +294,39 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 
 	// The pattern is walked a step at a time, so the steps are bounded.
 	// Every step of a segment as long as the picture is wide may be one
-	// that shows, so the bound is what the path's own segments need,
-	// each counted at most a picture's diagonal long; past that, or with
-	// no picture to measure by, a fixed allowance.
+	// that shows, so the allowance is what the path's own segments need,
+	// each counted at most a picture's diagonal long; with no picture to
+	// measure by, a fixed allowance.
+	//
+	// A path that needs more steps than that — a pattern finer against
+	// the path than anything a pixel can show, or a segment running far
+	// off the picture — is drawn whole rather than dashed. Cutting up to
+	// the allowance and dropping the rest left the far part of the line
+	// undrawn.
 	maxDashSegments := 100000
-	if st.canvasDiag > 0 {
-		need := 0.0
-		for _, s := range p.subs {
-			for i := 1; i < len(s.pts); i++ {
-				a, b := s.pts[i-1], s.pts[i]
-				l := math.Min(math.Hypot(b.x-a.x, b.y-a.y), st.canvasDiag)
-				if math.IsNaN(l) {
-					continue
-				}
-				need += (l/total + 2) * float64(len(pattern))
+	need, seen := 0.0, 0.0
+	for _, s := range p.subs {
+		n := len(s.pts)
+		if s.closed && n > 1 {
+			n++ // the closing segment
+		}
+		for i := 1; i < n; i++ {
+			a, b := s.pts[i-1], s.pts[i%len(s.pts)]
+			l := math.Hypot(b.x-a.x, b.y-a.y)
+			if !isFinite(l) {
+				continue
 			}
-			need += 2 * float64(len(pattern)) // the closing segment
+			need += (l/total + 2) * float64(len(pattern))
+			if st.canvasDiag > 0 {
+				seen += (math.Min(l, st.canvasDiag)/total + 2) * float64(len(pattern))
+			}
 		}
-		if need > float64(maxDashSegments) {
-			maxDashSegments = int(math.Min(need, 1<<26))
-		}
+	}
+	if seen > float64(maxDashSegments) {
+		maxDashSegments = int(math.Min(seen, 1<<26))
+	}
+	if need > float64(maxDashSegments) {
+		return p.subs
 	}
 	dashSteps := 0
 	var out []subpath
@@ -335,27 +349,46 @@ func applyDash(p *rasterPath, st strokeStyle) []subpath {
 			if math.IsNaN(segLen) || math.IsInf(segLen, 0) || segLen <= 1e-9 {
 				continue
 			}
-			if segLen/total > 10000 {
-				return p.subs
-			}
 			pos := 0.0
 			for segLen-pos > 1e-9 {
 				dashSteps++
 				if dashSteps > maxDashSegments {
 					return p.subs
 				}
+				if left <= 1e-9 {
+					// A dash of no length (§8.4.3.6): under a round or
+					// square cap it is a dot, so it is kept as a single
+					// point; the pattern then moves on without advancing.
+					at := point{a.x + (b.x-a.x)*pos/segLen, a.y + (b.y-a.y)*pos/segLen}
+					if on {
+						if len(cur) > 1 {
+							out = append(out, subpath{pts: cur})
+						} else {
+							out = append(out, subpath{pts: []point{at}})
+						}
+					}
+					on = !on
+					idx = (idx + 1) % len(pattern)
+					left = pattern[idx]
+					if on {
+						cur = []point{at}
+					} else {
+						cur = nil
+					}
+					continue
+				}
 				step := math.Min(left, segLen-pos)
-				prevPos := pos
-				pos += step
+				nextPos := pos + step
+				if nextPos <= pos || math.IsNaN(nextPos) || math.IsInf(nextPos, 0) {
+					break
+				}
+				pos = nextPos
 				left -= step
 				at := point{a.x + (b.x-a.x)*pos/segLen, a.y + (b.y-a.y)*pos/segLen}
 				if on {
 					cur = append(cur, at)
 				}
 				if left > 1e-9 {
-					if step > 0 && pos == prevPos {
-						break
-					}
 					continue
 				}
 				// The pattern moves on.
@@ -401,7 +434,7 @@ func dashStart(pattern []float64, phase float64) (idx int, on bool, left float64
 	on = true
 	idx = 0
 	left = pattern[0]
-	if phase <= 0 {
+	if math.IsNaN(phase) || math.IsInf(phase, 0) || phase <= 0 {
 		return idx, on, left
 	}
 	guard := 0

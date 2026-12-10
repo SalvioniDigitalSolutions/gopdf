@@ -46,91 +46,100 @@ func evalScalarFunction(fn pdfFunction, x float64) float64 {
 	return x
 }
 
-// maxFunctionDepth caps nested function definitions (arrays and stitching
-// sub-functions) so cyclic or deeply nested objects cannot overflow the stack.
-const maxFunctionDepth = 24
+const (
+	maxFunctionDepth  = 16
+	maxFunctionNodes  = 512
+	maxFunctionVisits = 1024
+	maxFunctionArray  = 64
+)
+
+type funcLoadState struct {
+	active map[Ref]bool
+	memo   map[Ref]pdfFunction
+	nodes  int
+	visits int
+}
+
+func newFuncLoadState() *funcLoadState {
+	return &funcLoadState{
+		active: make(map[Ref]bool),
+		memo:   make(map[Ref]pdfFunction),
+	}
+}
 
 // loadFunction reads whatever function an object describes, or an array
 // of them, one per output component.
 func loadFunction(r *Reader, v any) pdfFunction {
-	return loadFunctionDepth(r, v, 0, nil)
+	return loadFunctionWithState(r, v, 0, false, newFuncLoadState())
 }
 
-func loadFunctionDepth(r *Reader, v any, depth int, visited map[int]bool) pdfFunction {
-	if depth >= maxFunctionDepth {
+func loadFunctionWithState(r *Reader, v any, depth int, inArray bool, st *funcLoadState) pdfFunction {
+	if r == nil || depth > maxFunctionDepth || st.visits >= maxFunctionVisits {
 		return nil
 	}
-	var seenRefs []int
-	cur := v
-	for i := 0; i < 32; i++ {
-		ref, ok := cur.(Ref)
-		if !ok {
-			break
-		}
-		if r == nil {
+	st.visits++
+	ref, isRef := v.(Ref)
+	if isRef {
+		if st.active[ref] {
 			return nil
 		}
-		if ref.Num != 0 {
-			if visited[ref.Num] {
-				for _, num := range seenRefs {
-					delete(visited, num)
+		if cached, ok := st.memo[ref]; ok {
+			if inArray {
+				if _, isArr := cached.(*sideBySide); isArr {
+					return nil
 				}
-				return nil
 			}
-			if visited == nil {
-				visited = make(map[int]bool)
-			}
-			visited[ref.Num] = true
-			seenRefs = append(seenRefs, ref.Num)
+			return cached
 		}
-		obj, err := r.object(ref.Num)
-		if err != nil {
-			for _, num := range seenRefs {
-				delete(visited, num)
+		st.active[ref] = true
+		defer delete(st.active, ref)
+	}
+	if st.nodes >= maxFunctionNodes {
+		return nil
+	}
+	st.nodes++
+
+	var res pdfFunction
+	switch t := r.resolve(v).(type) {
+	case Array:
+		if inArray {
+			return nil
+		}
+		if len(t) == 0 || len(t) > maxFunctionArray {
+			if isRef {
+				st.memo[ref] = nil
 			}
 			return nil
 		}
-		cur = obj
-	}
-	defer func() {
-		for _, num := range seenRefs {
-			delete(visited, num)
-		}
-	}()
-	if _, stillRef := cur.(Ref); stillRef {
-		return nil
-	}
-	switch t := cur.(type) {
-	case Array:
 		// An array of functions, each giving one component.
-		var parts []pdfFunction
+		parts := make([]pdfFunction, 0, len(t))
 		for _, e := range t {
-			f := loadFunctionDepth(r, e, depth+1, visited)
+			f := loadFunctionWithState(r, e, depth+1, true, st)
 			if f == nil {
+				if isRef {
+					st.memo[ref] = nil
+				}
 				return nil
 			}
 			parts = append(parts, f)
 		}
-		if len(parts) == 0 {
-			return nil
-		}
-		return &sideBySide{parts: parts}
+		res = &sideBySide{parts: parts}
 	case Dict:
-		return loadFunctionDictDepth(r, t, nil, depth, visited)
+		res = loadFunctionDictWithState(r, t, nil, depth, st)
 	case *rawStream:
-		return loadFunctionDictDepth(r, t.dict, t, depth, visited)
+		res = loadFunctionDictWithState(r, t.dict, t, depth, st)
 	}
-	return nil
+	if isRef {
+		st.memo[ref] = res
+	}
+	return res
 }
 
 func loadFunctionDict(r *Reader, d Dict, stm *rawStream) pdfFunction {
-	return loadFunctionDictDepth(r, d, stm, 0, nil)
+	return loadFunctionDictWithState(r, d, stm, 0, newFuncLoadState())
 }
 
-func loadFunctionDictDepth(r *Reader, d Dict, stm *rawStream, depth int, visited map[int]bool) pdfFunction {
-	if depth >= maxFunctionDepth {
-		return nil
-	}
+func loadFunctionDictWithState(r *Reader, d Dict, stm *rawStream, depth int, st *funcLoadState) pdfFunction {
 	kind, _ := toInt(r.resolve(d["FunctionType"]))
 	domain := floatArray(r, d["Domain"])
 	switch kind {
@@ -139,7 +148,7 @@ func loadFunctionDictDepth(r *Reader, d Dict, stm *rawStream, depth int, visited
 	case 2:
 		return loadExponential(r, d, domain)
 	case 3:
-		return loadStitching(r, d, domain, depth, visited)
+		return loadStitchingWithState(r, d, domain, depth, st)
 	case 4:
 		return loadCalculator(r, d, stm, domain)
 	}
@@ -178,7 +187,7 @@ func loadExponential(r *Reader, d Dict, domain []float64) pdfFunction {
 		c1: floatArray(r, d["C1"]),
 		n:  1,
 	}
-	if v, ok := toFloat(r.resolve(d["N"])); ok && v != 0 {
+	if v, ok := toFloat(r.resolve(d["N"])); ok && v != 0 && !math.IsNaN(v) && !math.IsInf(v, 0) {
 		f.n = v
 	}
 	if len(f.c0) == 0 {
@@ -186,6 +195,16 @@ func loadExponential(r *Reader, d Dict, domain []float64) pdfFunction {
 	}
 	if len(f.c1) == 0 {
 		f.c1 = []float64{1}
+	}
+	for i, v := range f.c0 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			f.c0[i] = 0
+		}
+	}
+	for i, v := range f.c1 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			f.c1[i] = 0
+		}
 	}
 	f.d0, f.d1 = domainOr(domain)
 	return f
@@ -196,9 +215,13 @@ func (f *exponential) eval(t float64) []float64 {
 	x := t
 	if f.n != 1 {
 		x = math.Pow(t, f.n)
-	}
-	if math.IsNaN(x) || math.IsInf(x, 0) {
-		x = 0
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			if math.IsInf(x, 1) {
+				x = 1
+			} else {
+				x = 0
+			}
+		}
 	}
 	n := len(f.c0)
 	if len(f.c1) < n {
@@ -206,9 +229,18 @@ func (f *exponential) eval(t float64) []float64 {
 	}
 	out := make([]float64, n)
 	for i := 0; i < n; i++ {
-		v := f.c0[i] + x*(f.c1[i]-f.c0[i])
+		diff := f.c1[i] - f.c0[i]
+		var v float64
+		if math.IsInf(diff, 0) {
+			v = (1-x)*f.c0[i] + x*f.c1[i]
+		} else {
+			v = f.c0[i] + x*diff
+		}
 		if math.IsNaN(v) || math.IsInf(v, 0) {
-			v = 0
+			v = f.c0[i]
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				v = 0
+			}
 		}
 		out[i] = v
 	}
@@ -224,20 +256,20 @@ type stitching struct {
 	fallback []float64
 }
 
-func loadStitching(r *Reader, d Dict, domain []float64, depth int, visited map[int]bool) pdfFunction {
-	if depth >= maxFunctionDepth {
-		return nil
-	}
+func loadStitchingWithState(r *Reader, d Dict, domain []float64, depth int, st *funcLoadState) pdfFunction {
 	arr, ok := r.resolve(d["Functions"]).(Array)
-	if !ok || len(arr) == 0 {
+	if !ok || len(arr) == 0 || len(arr) > maxFunctionNodes {
 		return nil
 	}
 	f := &stitching{
 		bounds: floatArray(r, d["Bounds"]),
 		encode: floatArray(r, d["Encode"]),
 	}
+	if !allFinite(f.bounds) || !allFinite(f.encode) {
+		return nil
+	}
 	for _, e := range arr {
-		sub := loadFunctionDepth(r, e, depth+1, visited)
+		sub := loadFunctionWithState(r, e, depth+1, true, st)
 		if sub == nil {
 			return nil
 		}
@@ -277,7 +309,16 @@ func (f *stitching) eval(t float64) []float64 {
 	}
 	x := e0
 	if subhi != sublo {
-		x = e0 + (t-sublo)/(subhi-sublo)*(e1-e0)
+		u := normalize(t, sublo, subhi)
+		span := e1 - e0
+		if math.IsInf(span, 0) {
+			x = (1-u)*e0 + u*e1
+		} else {
+			x = e0 + u*span
+		}
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			x = e0
+		}
 	}
 	return f.funcs[i].eval(x)
 }
@@ -290,6 +331,7 @@ type sampled struct {
 	samples []float64 // already scaled to 0..1, the first input varying fastest
 	nOut    int
 	sizes   []int
+	order   int       // 1 = multilinear (default), 3 = cubic spline (ISO 32000-1 Table 40)
 	domain  []float64 // a pair for each input
 	encode  []float64 // a pair for each input: where the domain lands in the table
 	decode  []float64 // a pair for each output
@@ -298,76 +340,96 @@ type sampled struct {
 
 // sampledMaxInputs bounds the inputs of a table: interpolating takes two
 // entries to the power of their number.
-const sampledMaxInputs = 8
+// sampledMaxSamples caps total samples in one Type 0 function (8 MiB max).
+const (
+	sampledMaxInputs  = 8
+	sampledMaxSamples = 1 << 20
+)
+
+func allFinite(vals []float64) bool {
+	for _, v := range vals {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return true
+}
 
 func loadSampled(r *Reader, d Dict, stm *rawStream, domain []float64) pdfFunction {
 	if stm == nil {
 		return nil
 	}
-	data, err := r.decodeStream(stm.dict, stm.data)
-	if err != nil {
-		return nil
-	}
 	sizes := floatArray(r, d["Size"])
 	bps, _ := toInt(r.resolve(d["BitsPerSample"]))
 	rng := floatArray(r, d["Range"])
-	if len(sizes) < 1 || len(sizes) > sampledMaxInputs || len(rng) < 2 {
-		return nil
-	}
+	// ISO 32000-1 Table 40: valid BitsPerSample values are 1, 2, 4, 8, 12, 16, 24, 32.
 	switch bps {
 	case 1, 2, 4, 8, 12, 16, 24, 32:
 	default:
 		return nil
 	}
-	nOut := len(rng) / 2
-	const maxSampledTotal int64 = 1 << 24
-	if int64(nOut) > maxSampledTotal {
+	if len(sizes) < 1 || len(sizes) > sampledMaxInputs || len(rng) < 2 {
 		return nil
 	}
-	f := &sampled{nOut: nOut, rng: rng[:2*nOut]}
-	total := int64(nOut)
+	nOut := len(rng) / 2
+	if !allFinite(rng[:2*nOut]) {
+		return nil
+	}
+	order := 1
+	if ord, ok := toInt(r.resolve(d["Order"])); ok && ord == 3 {
+		order = 3
+	}
+	f := &sampled{nOut: nOut, order: order, rng: rng[:2*nOut]}
+	total := nOut
+	if total <= 0 || total > sampledMaxSamples {
+		return nil
+	}
 	for _, s := range sizes {
-		if math.IsNaN(s) || math.IsInf(s, 0) || s < 1 || s > 1<<20 {
+		if math.IsNaN(s) || math.IsInf(s, 0) || s < 1 || s > float64(sampledMaxSamples) {
 			return nil
 		}
 		n := int(s)
-		if n <= 0 || n > 1<<20 {
+		if n <= 0 || n > sampledMaxSamples/total {
 			return nil
 		}
 		f.sizes = append(f.sizes, n)
-		if total > maxSampledTotal/int64(n) {
-			return nil
-		}
-		total *= int64(n)
-	}
-	if uint64(len(data))*8 < uint64(total)*uint64(bps) {
-		return nil
+		total *= n
 	}
 	m := len(f.sizes)
 	for i := 0; i < m; i++ {
 		lo, hi := 0.0, 1.0
-		if len(domain) >= 2*i+2 && domain[2*i] != domain[2*i+1] {
+		if len(domain) >= 2*i+2 &&
+			!math.IsNaN(domain[2*i]) && !math.IsNaN(domain[2*i+1]) &&
+			!math.IsInf(domain[2*i], 0) && !math.IsInf(domain[2*i+1], 0) &&
+			domain[2*i] != domain[2*i+1] {
 			lo, hi = domain[2*i], domain[2*i+1]
 		}
 		f.domain = append(f.domain, lo, hi)
 	}
-	if enc := floatArray(r, d["Encode"]); len(enc) >= 2*m {
+	if enc := floatArray(r, d["Encode"]); len(enc) >= 2*m && allFinite(enc[:2*m]) {
 		f.encode = enc[:2*m]
 	} else {
 		for _, n := range f.sizes {
 			f.encode = append(f.encode, 0, float64(n-1))
 		}
 	}
-	if dec := floatArray(r, d["Decode"]); len(dec) >= 2*nOut {
+	if dec := floatArray(r, d["Decode"]); len(dec) >= 2*nOut && allFinite(dec[:2*nOut]) {
 		f.decode = dec[:2*nOut]
 	} else {
 		f.decode = f.rng
 	}
+	data, err := r.decodeStream(stm.dict, stm.data)
+	if err != nil {
+		return nil
+	}
+	needBits := uint64(total) * uint64(bps)
+	if uint64(len(data)) < (needBits+7)/8 {
+		return nil
+	}
 	max := float64(uint64(1)<<uint(bps) - 1)
 	br := &sampleBits{data: data}
-	totalInt := int(total)
-	f.samples = make([]float64, 0, totalInt)
-	for i := 0; i < totalInt; i++ {
+	f.samples = make([]float64, 0, total)
+	for i := 0; i < total; i++ {
 		v, ok := br.read(bps)
 		if !ok {
 			return nil
@@ -394,71 +456,159 @@ func (f *sampled) evalN(in []float64) []float64 {
 	var frac [sampledMaxInputs]float64
 	for i := 0; i < m; i++ {
 		t := normalize(in[i], f.domain[2*i], f.domain[2*i+1])
-		pos := f.encode[2*i] + t*(f.encode[2*i+1]-f.encode[2*i])
-		last := float64(f.sizes[i] - 1)
-		if math.IsNaN(pos) || math.IsInf(pos, -1) || pos < 0 {
-			pos = 0
+		e0, e1 := f.encode[2*i], f.encode[2*i+1]
+		span := e1 - e0
+		var pos float64
+		if math.IsInf(span, 0) {
+			pos = (1-t)*e0 + t*e1
+		} else {
+			pos = e0 + t*span
 		}
-		if math.IsInf(pos, 1) || pos > last {
+		last := float64(f.sizes[i] - 1)
+		if math.IsNaN(pos) || math.IsInf(pos, -1) || pos <= 0 {
+			pos = 0
+		} else if math.IsInf(pos, 1) || pos >= last {
 			pos = last
 		}
-		lo := int(pos)
-		if lo < 0 {
-			lo = 0
-		}
-		if lo >= f.sizes[i]-1 && f.sizes[i] > 1 {
-			lo = f.sizes[i] - 2
-		} else if lo > f.sizes[i]-1 {
-			lo = f.sizes[i] - 1
-		}
-		lower[i] = lo
-		frac[i] = pos - float64(lo)
-		if math.IsNaN(frac[i]) || math.IsInf(frac[i], 0) {
+		if f.sizes[i] <= 1 {
+			lower[i] = 0
 			frac[i] = 0
-		}
-	}
-	// The corners of the cell around the point, each weighted by how near
-	// the point is to it.
-	for corner := 0; corner < 1<<uint(m); corner++ {
-		weight := 1.0
-		index, stride := 0, 1
-		for i := 0; i < m; i++ {
-			at := lower[i]
-			if corner>>uint(i)&1 == 1 {
-				weight *= frac[i]
-				if at < f.sizes[i]-1 {
-					at++
-				}
-			} else {
-				weight *= 1 - frac[i]
+		} else {
+			lo := int(pos)
+			if lo < 0 {
+				lo = 0
 			}
-			index += at * stride
-			stride *= f.sizes[i]
-		}
-		if weight == 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
-			continue
-		}
-		base := index * f.nOut
-		if base < 0 || base+f.nOut > len(f.samples) {
-			continue
-		}
-		for c := 0; c < f.nOut; c++ {
-			out[c] += weight * f.samples[base+c]
+			if lo > f.sizes[i]-2 {
+				lo = f.sizes[i] - 2
+			}
+			lower[i] = lo
+			fr := pos - float64(lo)
+			if math.IsNaN(fr) || fr < 0 {
+				fr = 0
+			} else if fr > 1 {
+				fr = 1
+			}
+			frac[i] = fr
 		}
 	}
+	// Compute per-dimension interpolation stencils (2 points for linear, up to
+	// 4 points for cubic spline when Order == 3 and Size >= 4).
+	type dimStencil struct {
+		n   int
+		idx [4]int
+		wt  [4]float64
+	}
+	var stencils [sampledMaxInputs]dimStencil
+	useCubic := f.order == 3 && m <= 4
+	for i := 0; i < m; i++ {
+		n := f.sizes[i]
+		k := lower[i]
+		t := frac[i]
+		if n <= 1 {
+			stencils[i] = dimStencil{n: 1, idx: [4]int{0}, wt: [4]float64{1}}
+		} else if useCubic && n >= 4 {
+			stencils[i].n, stencils[i].idx, stencils[i].wt = cubicStencil(k, n, t)
+		} else {
+			stencils[i] = dimStencil{
+				n:   2,
+				idx: [4]int{k, k + 1},
+				wt:  [4]float64{1 - t, t},
+			}
+		}
+	}
+	var strides [sampledMaxInputs]int
+	stride := 1
+	for i := 0; i < m; i++ {
+		strides[i] = stride
+		stride *= f.sizes[i]
+	}
+	var accum func(dim, idx int, weight float64)
+	accum = func(dim, idx int, weight float64) {
+		if weight == 0 || math.IsNaN(weight) {
+			return
+		}
+		if dim == m {
+			base := idx * f.nOut
+			if base < 0 || base+f.nOut > len(f.samples) {
+				return
+			}
+			for c := 0; c < f.nOut; c++ {
+				out[c] += weight * f.samples[base+c]
+			}
+			return
+		}
+		st := &stencils[dim]
+		for j := 0; j < st.n; j++ {
+			if st.wt[j] != 0 && !math.IsNaN(st.wt[j]) {
+				accum(dim+1, idx+st.idx[j]*strides[dim], weight*st.wt[j])
+			}
+		}
+	}
+	accum(0, 0, 1.0)
 	for c := 0; c < f.nOut; c++ {
-		v := f.decode[2*c] + out[c]*(f.decode[2*c+1]-f.decode[2*c])
+		d0, d1 := f.decode[2*c], f.decode[2*c+1]
+		dspan := d1 - d0
+		var v float64
+		if math.IsInf(dspan, 0) {
+			v = (1-out[c])*d0 + out[c]*d1
+		} else {
+			v = d0 + out[c]*dspan
+		}
 		out[c] = clampRange(v, f.rng[2*c], f.rng[2*c+1])
 	}
 	return out
 }
 
+// cubicStencil returns the Catmull-Rom cubic Hermite interpolation stencil
+// (indices and weights summing to 1) at position k+t inside [0, n-1] for n >= 4.
+// At boundary intervals (k == 0 or k == n-2), one-sided quadratic endpoint
+// tangents preserve exactness for linear and quadratic curves.
+func cubicStencil(k, n int, t float64) (int, [4]int, [4]float64) {
+	t2 := t * t
+	t3 := t2 * t
+	h00 := 2*t3 - 3*t2 + 1
+	h10 := t3 - 2*t2 + t
+	h01 := -2*t3 + 3*t2
+	h11 := t3 - t2
+	if k == 0 {
+		return 3, [4]int{0, 1, 2}, [4]float64{
+			h00 - 1.5*h10 - 0.5*h11,
+			h01 + 2.0*h10,
+			-0.5*h10 + 0.5*h11,
+		}
+	}
+	if k >= n-2 {
+		return 3, [4]int{n - 3, n - 2, n - 1}, [4]float64{
+			-0.5*h10 + 0.5*h11,
+			h00 - 2.0*h11,
+			h01 + 0.5*h10 + 1.5*h11,
+		}
+	}
+	return 4, [4]int{k - 1, k, k + 1, k + 2}, [4]float64{
+		-0.5 * h10,
+		h00 - 0.5*h11,
+		h01 + 0.5*h10,
+		0.5 * h11,
+	}
+}
+
 // normalize maps a value in a domain onto 0..1, clamped.
 func normalize(t, lo, hi float64) float64 {
-	if math.IsNaN(t) || math.IsNaN(lo) || math.IsNaN(hi) || hi == lo {
+	if math.IsNaN(t) || math.IsNaN(lo) || math.IsNaN(hi) || math.IsInf(lo, 0) || math.IsInf(hi, 0) || hi == lo {
 		return 0
 	}
-	v := (t - lo) / (hi - lo)
+	span := hi - lo
+	var v float64
+	if math.IsInf(span, 0) {
+		halfLo, halfHi := lo*0.5, hi*0.5
+		halfSpan := halfHi - halfLo
+		if math.IsNaN(halfSpan) || math.IsInf(halfSpan, 0) || halfSpan == 0 {
+			return 0
+		}
+		v = (t*0.5 - halfLo) / halfSpan
+	} else {
+		v = (t - lo) / span
+	}
 	if math.IsNaN(v) || v < 0 {
 		return 0
 	}
@@ -469,7 +619,10 @@ func normalize(t, lo, hi float64) float64 {
 }
 
 func domainOr(domain []float64) (float64, float64) {
-	if len(domain) >= 2 && domain[1] != domain[0] {
+	if len(domain) >= 2 &&
+		!math.IsNaN(domain[0]) && !math.IsNaN(domain[1]) &&
+		!math.IsInf(domain[0], 0) && !math.IsInf(domain[1], 0) &&
+		domain[1] != domain[0] {
 		return domain[0], domain[1]
 	}
 	return 0, 1

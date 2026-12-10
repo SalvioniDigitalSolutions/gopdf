@@ -533,12 +533,13 @@ func TestBuildSRGBICCProfileAndPDFA2a3a(t *testing.T) {
 	}
 
 	// 3. Negative check: untagged PDF/A-2b document must fail CheckPDFA(PDFA2a).
+	// (The writer itself refuses an untagged PDF/A-2a, so write it as 2b.)
 	font, err := LoadFont(testFontPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
 	untaggedDoc := New()
-	untaggedDoc.SetPDFA(PDFA2a)
+	untaggedDoc.SetPDFA(PDFA2b)
 	p := untaggedDoc.AddPage()
 	p.SetFont(font, 12)
 	p.Text(72, 72, "Untagged text")

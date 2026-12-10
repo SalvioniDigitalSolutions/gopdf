@@ -369,7 +369,7 @@ func jpxRepack(t *testing.T, cs []byte, inMain bool) []byte {
 	t.Helper()
 	type span struct{ head, body, end int }
 	spans := map[int][]span{}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxParts}
+	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: jpxMaxPacketSteps}
 	d.onPacket = func(tile, head, body, end int) {
 		spans[tile] = append(spans[tile], span{head, body, end})
 	}
@@ -608,7 +608,7 @@ func TestJPXFewBytesManySamples(t *testing.T) {
 	}
 	// The clock only catches work that should not have been done at all:
 	// transforming thirty-six million zeros takes many times this.
-	if d := time.Since(start); d > 20*time.Second {
+	if d := time.Since(start); d > 20*time.Second*raceSlowdown {
 		t.Errorf("%d bytes took %v to decode", len(b), d)
 	}
 }

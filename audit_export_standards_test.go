@@ -331,7 +331,10 @@ func TestAuditFormXObjectCycleAndDAGBudget(t *testing.T) {
 }
 
 func TestAuditColorAndRasterNaNInfAndIndexedOverflow(t *testing.T) {
-	// Indexed toRGB with NaN, Inf, negative, and huge overflow index must not panic.
+	// Indexed toRGB with NaN, Inf, negative, and huge overflow index must not
+	// panic. An out-of-range index is adjusted to the nearest valid one
+	// (ISO 32000-1 §8.6.6.3): NaN and anything below 0 read entry 0, anything
+	// past the table reads its last entry.
 	cs := &colorSpace{
 		n:       1,
 		family:  "Indexed",
@@ -339,9 +342,16 @@ func TestAuditColorAndRasterNaNInfAndIndexedOverflow(t *testing.T) {
 		base:    &colorSpace{n: 3, family: "DeviceRGB"},
 	}
 	prev := [3]float64{0.2, 0.3, 0.4}
-	for _, val := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -1, 2, float64(math.MaxInt64), 1e30} {
-		if got := cs.toRGB([]float64{val}, prev); got != prev {
-			t.Errorf("indexed.toRGB(%v) = %v, want prev %v", val, got, prev)
+	red, green := [3]float64{1, 0, 0}, [3]float64{0, 1, 0}
+	for _, tc := range []struct {
+		val  float64
+		want [3]float64
+	}{
+		{math.NaN(), red}, {math.Inf(-1), red}, {-1, red},
+		{math.Inf(1), green}, {2, green}, {float64(math.MaxInt64), green}, {1e30, green},
+	} {
+		if got := cs.toRGB([]float64{tc.val}, prev); got != tc.want {
+			t.Errorf("indexed.toRGB(%v) = %v, want %v", tc.val, got, tc.want)
 		}
 	}
 	if got := cs.toRGB([]float64{0}, prev); got != [3]float64{1, 0, 0} {
@@ -990,13 +1000,13 @@ func TestAuditPDFACheckerGTSPDFA1LevelNormFormFontsActionsAndUA2Title(t *testing
 		}
 
 		foundUA := false
-		for _, iss := range rMod.CheckPDFUA() {
+		for _, iss := range CheckPDFUA(rMod) {
 			if iss.Rule == "Font" && strings.Contains(iss.Message, "Fbad") {
 				foundUA = true
 			}
 		}
 		if !foundUA {
-			t.Errorf("CheckPDFUA missed unembedded font inside Form XObject: %v", rMod.CheckPDFUA())
+			t.Errorf("CheckPDFUA missed unembedded font inside Form XObject: %v", CheckPDFUA(rMod))
 		}
 
 		foundUA2 := false

@@ -9,6 +9,13 @@ import (
 // sub-bands, precincts and code-blocks, and the packets that say which
 // code-block gets which bytes.
 
+type jpxTilePart struct {
+	data    []byte
+	headers []byte
+	packed  bool
+	poc     []jpxProgression
+}
+
 type jpxTile struct {
 	index  int
 	params jpxParams
@@ -17,6 +24,8 @@ type jpxTile struct {
 	// them apart from the packets; packed says that it does.
 	headers        []byte
 	packed         bool
+	parts          []jpxTilePart
+	ownParams      bool // params is the tile's own copy, not the main header's
 	hdr            *jpxBits
 	x0, y0, x1, y1 int
 	comps          []*jpxTileComp
@@ -102,38 +111,74 @@ func (b *jpxBand) alloc() {
 
 // --- laying a tile out ---
 
+// tileBudget is the byte cap for one tile's precincts, code-blocks and
+// tag trees: what a tile of its size laid out in small precincts and
+// code-blocks needs, never less than jpxMaxPartBytes nor more than
+// jpxMaxTileBytes.
+func (d *jpxDecoder) tileBudget(t *jpxTile) int {
+	if d.tilesX <= 0 {
+		return jpxMaxPartBytes
+	}
+	x0, y0, x1, y1 := d.tileRect(t.index)
+	samples := 0
+	for _, c := range d.comps {
+		if c.dx <= 0 || c.dy <= 0 {
+			continue
+		}
+		w := jpxCeilDiv(x1, c.dx) - jpxCeilDiv(x0, c.dx)
+		h := jpxCeilDiv(y1, c.dy) - jpxCeilDiv(y0, c.dy)
+		if w > 0 && h > 0 {
+			samples += w * h
+		}
+	}
+	b := jpxTileBytesPerSample * samples
+	return min(max(b, jpxMaxPartBytes), jpxMaxTileBytes)
+}
+
+// tileRect is the area of the picture's grid that tile index covers.
+// It is worked out in 64 bits: a tile's far edge, before it is held to
+// the picture's, need not fit in an int on every platform.
+func (d *jpxDecoder) tileRect(index int) (x0, y0, x1, y1 int) {
+	p, q := int64(index%d.tilesX), int64(index/d.tilesX)
+	tx0, ty0 := int64(d.xto)+p*int64(d.xt), int64(d.yto)+q*int64(d.yt)
+	tx1, ty1 := tx0+int64(d.xt), ty0+int64(d.yt)
+	if tx0 < int64(d.xo) {
+		tx0 = int64(d.xo)
+	}
+	if ty0 < int64(d.yo) {
+		ty0 = int64(d.yo)
+	}
+	if tx1 > int64(d.xsiz) {
+		tx1 = int64(d.xsiz)
+	}
+	if ty1 > int64(d.ysiz) {
+		ty1 = int64(d.ysiz)
+	}
+	return int(tx0), int(ty0), int(tx1), int(ty1)
+}
+
 func (d *jpxDecoder) layout(t *jpxTile) error {
-	p, q := int64(t.index%d.tilesX), int64(t.index/d.tilesX)
-	x0 := int64(d.xto) + p*int64(d.xt)
-	if x0 < int64(d.xo) {
-		x0 = int64(d.xo)
-	}
-	y0 := int64(d.yto) + q*int64(d.yt)
-	if y0 < int64(d.yo) {
-		y0 = int64(d.yo)
-	}
-	x1 := int64(d.xto) + (p+1)*int64(d.xt)
-	if x1 > int64(d.xsiz) {
-		x1 = int64(d.xsiz)
-	}
-	y1 := int64(d.yto) + (q+1)*int64(d.yt)
-	if y1 > int64(d.ysiz) {
-		y1 = int64(d.ysiz)
-	}
-	t.x0, t.y0, t.x1, t.y1 = int(x0), int(y0), int(x1), int(y1)
+	t.x0, t.y0, t.x1, t.y1 = d.tileRect(t.index)
 
 	for ci, c := range d.comps {
 		cod, quant := t.params.cod[ci], t.params.qcd[ci]
+		if cod.atkIndex > 0 && t.params.atk != nil && t.params.atk[cod.atkIndex] != nil {
+			cod.reversible = t.params.atk[cod.atkIndex].reversible
+		}
 		tc := &jpxTileComp{
 			x0: jpxCeilDiv(t.x0, c.dx), y0: jpxCeilDiv(t.y0, c.dy),
 			x1: jpxCeilDiv(t.x1, c.dx), y1: jpxCeilDiv(t.y1, c.dy),
 			cod: cod, roi: t.params.roi[ci],
 		}
 		for r := 0; r <= cod.levels; r++ {
-			// A resolution and its sub-bands are allocated whether or not
-			// anything lands in them, so they are paid for like the
-			// precincts and code-blocks below.
-			if d.budget -= 4; d.budget < 0 {
+			// A resolution and its sub-bands are structures like any
+			// other: a stream of many tiles and components each of
+			// many levels declares millions of them in a few bytes.
+			const perRes, perBand = 160, 112
+			if !d.spend((perRes + 3*perBand) / jpxWorkBytes) {
+				return errJPXBudget
+			}
+			if d.budget -= perRes + 3*perBand; d.budget < 0 {
 				return errJPXBudget
 			}
 			sh := uint(cod.levels - r)
@@ -188,6 +233,9 @@ func jpxQuantize(b *jpxBand, r, depth int, cod jpxCoding, q jpxQuant) error {
 	exp, mant := 0, 0
 	if q.style == 1 {
 		// Derived: every band's exponent follows from the first one's.
+		if len(q.exp) == 0 || len(q.mant) == 0 {
+			return errJPX
+		}
 		exp, mant = q.exp[0], q.mant[0]
 		if bandno > 0 {
 			exp -= (bandno - 1) / 3
@@ -196,10 +244,13 @@ func jpxQuantize(b *jpxBand, r, depth int, cod jpxCoding, q jpxQuant) error {
 			exp = 0
 		}
 	} else {
-		if bandno >= len(q.exp) {
+		if bandno >= len(q.exp) || (q.style != 0 && bandno >= len(q.mant)) {
 			return errJPX
 		}
-		exp, mant = q.exp[bandno], q.mant[bandno]
+		exp = q.exp[bandno]
+		if bandno < len(q.mant) {
+			mant = q.mant[bandno]
+		}
 	}
 	b.numbps = exp + q.guard - 1
 	b.step = 1
@@ -228,12 +279,19 @@ func jpxQuantize(b *jpxBand, r, depth int, cod jpxCoding, q jpxQuant) error {
 // layoutPrecincts cuts a resolution into precincts and each precinct's
 // share of each sub-band into code-blocks.
 func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int, res *jpxRes) error {
-	n := res.pw * res.ph
-	if n == 0 {
+	if res.pw <= 0 || res.ph <= 0 {
 		return nil
 	}
-	if d.budget -= n; d.budget < 0 {
-		return errJPX
+	perPrecinct := 64 + len(res.bands)*96
+	if res.pw > d.budget/perPrecinct/res.ph {
+		return errJPXBudget
+	}
+	n := res.pw * res.ph
+	if d.budget -= n * perPrecinct; d.budget < 0 {
+		return errJPXBudget
+	}
+	if !d.spend(n * perPrecinct / jpxWorkBytes) {
+		return errJPXBudget
 	}
 	// A precinct is a square of the resolution; in a sub-band above the
 	// lowest it is half that on a side, the band being half the size.
@@ -260,10 +318,21 @@ func (d *jpxDecoder) layoutPrecincts(t *jpxTile, c jpxComp, cod jpxCoding, r int
 				bx0, by0 := jpxFloorPow2(x0, cbx), jpxFloorPow2(y0, cby)
 				pb.cw = jpxCeilPow2(x1, cbx) - bx0
 				pb.ch = jpxCeilPow2(y1, cby) - by0
-				if d.budget -= pb.cw * pb.ch; d.budget < 0 {
+				const perBlock = 112 // jpxBlock + tag-tree nodes
+				if pb.cw <= 0 || pb.ch <= 0 {
 					return errJPX
 				}
-				pb.blocks = make([]jpxBlock, pb.cw*pb.ch)
+				if d.budget < 128 || pb.cw > (d.budget-128)/perBlock/pb.ch {
+					return errJPXBudget
+				}
+				nb := pb.cw * pb.ch
+				if d.budget -= 128 + nb*perBlock; d.budget < 0 {
+					return errJPXBudget
+				}
+				if !d.spend(nb * perBlock / jpxWorkBytes) {
+					return errJPXBudget
+				}
+				pb.blocks = make([]jpxBlock, nb)
 				for k := range pb.blocks {
 					bx, by := bx0+k%pb.cw, by0+k/pb.cw
 					pb.blocks[k] = jpxBlock{
@@ -392,55 +461,99 @@ func (b *jpxBits) align() {
 // readPackets goes through a tile's packets in the order its
 // progression gives them — or its progressions, where the stream
 // divides the packets into stretches each with an order of its own.
-func (d *jpxDecoder) readPackets(t *jpxTile) error {
-	br := &jpxBits{data: t.data}
-	t.hdr = br
-	if t.packed {
-		t.hdr = &jpxBits{data: t.headers}
-	}
+//
+// Every step is paid for from the decoder-wide work budget (spend), and
+// the loops never walk layers no precinct can still read: a stretch of
+// 65,535 layers over precincts that hold nothing costs its resolutions
+// and components once, not once a layer.
+func (d *jpxDecoder) readPackets(t *jpxTile) {
 	maxRes := 0
 	for _, tc := range t.comps {
 		maxRes = max(maxRes, len(tc.res))
 	}
-	stretches := t.params.poc
-	if len(stretches) == 0 {
-		stretches = []jpxProgression{{
-			prog: t.params.prog, res1: maxRes, comp1: len(t.comps), layers: t.params.layers,
+	parts := t.parts
+	if len(parts) == 0 {
+		parts = []jpxTilePart{{
+			data:    t.data,
+			headers: t.headers,
+			packed:  t.packed,
+			poc:     t.params.poc,
 		}}
 	}
-	for _, s := range stretches {
-		s.res1 = min(s.res1, maxRes)
-		s.comp1 = min(s.comp1, len(t.comps))
-		s.layers = min(s.layers, t.params.layers)
-		if !d.readStretch(t, br, s) {
-			break
+	for pi := range parts {
+		part := &parts[pi]
+		br := &jpxBits{data: part.data}
+		t.hdr = br
+		if part.packed {
+			t.hdr = &jpxBits{data: part.headers}
+		}
+		stretches := part.poc
+		if len(stretches) == 0 {
+			stretches = []jpxProgression{{
+				prog: t.params.prog, res1: maxRes, comp1: len(t.comps), layers: t.params.layers,
+			}}
+		}
+		for _, s := range stretches {
+			if !d.spend(1) || d.tileOutOfBytes(t, br) {
+				if d.workOut {
+					return
+				}
+				break
+			}
+			s.res1 = min(s.res1, maxRes)
+			s.comp1 = min(s.comp1, len(t.comps))
+			s.layers = min(s.layers, t.params.layers)
+			if s.res0 < 0 || s.comp0 < 0 || s.res0 >= s.res1 || s.comp0 >= s.comp1 || s.layers <= 0 {
+				continue
+			}
+			if !d.readStretch(t, br, s) {
+				if d.workOut {
+					return
+				}
+				break
+			}
 		}
 	}
-	if d.overBudget {
-		return errJPXBudget
+}
+
+// tileOutOfBytes reports that neither the packet bodies nor the packet
+// headers of a tile have a bit left to read.
+func (d *jpxDecoder) tileOutOfBytes(t *jpxTile, br *jpxBits) bool {
+	return (br.eof || (br.pos >= len(br.data) && br.left == 0)) &&
+		(t.hdr.eof || (t.hdr.pos >= len(t.hdr.data) && t.hdr.left == 0))
+}
+
+// nextLayer returns the lowest layer from l on that some precinct of
+// components [c0, c1) at resolutions [r0, r1) still reads within the
+// stretch's layers, or -1 when none does. A precinct reads the packet of
+// layer l only when l is the number of layers it has read so far, so the
+// layers in between are no-ops and are skipped rather than walked.
+func (d *jpxDecoder) nextLayer(t *jpxTile, s jpxProgression, r0, r1, l int) (int, bool) {
+	next := -1
+	for c := s.comp0; c < s.comp1; c++ {
+		tc := t.comps[c]
+		for r := r0; r < r1 && r < len(tc.res); r++ {
+			pcs := tc.res[r].precincts
+			if !d.spend(1 + len(pcs)) {
+				return -1, false
+			}
+			for _, pr := range pcs {
+				if pr.done >= l && pr.done < s.layers && (next < 0 || pr.done < next) {
+					next = pr.done
+				}
+			}
+		}
 	}
-	return nil
+	return next, true
 }
 
 // readStretch reads the packets of one stretch, and reports false when
-// the tile's bytes ran out.
+// the tile's bytes or the work budget ran out.
 func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool {
-	limit := d.packetLimit
-	if limit <= 0 {
-		limit = jpxMaxPacketOps
-	}
-	step := func() bool {
-		d.packetOps++
-		if d.packetOps > limit {
-			d.overBudget = true
-			return false
-		}
-		return true
-	}
 	// A packet is read once: a precinct's layers come in order, and a
 	// stretch takes only the ones no earlier stretch took.
 	packet := func(l, r, c, p int) bool {
-		if !step() {
+		if !d.spend(1) || d.tileOutOfBytes(t, br) {
 			return false
 		}
 		tc := t.comps[c]
@@ -454,15 +567,14 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		pr.done++
 		return d.readPacket(t, br, tc, r, p, l)
 	}
+	// inner reads, for one layer and one resolution, every component's
+	// precincts in turn.
 	inner := func(l, r int) bool {
-		if !step() {
-			return false
-		}
 		for c := s.comp0; c < s.comp1; c++ {
+			if !d.spend(1) {
+				return false
+			}
 			if r >= len(t.comps[c].res) {
-				if !step() {
-					return false
-				}
 				continue
 			}
 			for p := range t.comps[c].res[r].precincts {
@@ -476,25 +588,29 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 
 	switch s.prog {
 	case 0: // layer, resolution, component, position
-		for l := 0; l < s.layers; l++ {
-			if !step() {
-				return false
-			}
+		l, ok := d.nextLayer(t, s, s.res0, s.res1, 0)
+		for ok && l >= 0 {
 			for r := s.res0; r < s.res1; r++ {
 				if !inner(l, r) {
 					return false
 				}
 			}
+			l, ok = d.nextLayer(t, s, s.res0, s.res1, l+1)
+		}
+		if !ok {
+			return false
 		}
 	case 1: // resolution, layer, component, position
 		for r := s.res0; r < s.res1; r++ {
-			if !step() {
-				return false
-			}
-			for l := 0; l < s.layers; l++ {
+			l, ok := d.nextLayer(t, s, r, r+1, 0)
+			for ok && l >= 0 {
 				if !inner(l, r) {
 					return false
 				}
+				l, ok = d.nextLayer(t, s, r, r+1, l+1)
+			}
+			if !ok {
+				return false
 			}
 		}
 	default:
@@ -505,14 +621,14 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 		var slots []slot
 		for c := s.comp0; c < s.comp1; c++ {
 			for r := s.res0; r < s.res1 && r < len(t.comps[c].res); r++ {
-				if !step() {
+				pcs := t.comps[c].res[r].precincts
+				if !d.spend(1 + len(pcs)) {
 					return false
 				}
-				for p, pr := range t.comps[c].res[r].precincts {
-					if !step() {
-						return false
+				for p, pr := range pcs {
+					if pr.done < s.layers {
+						slots = append(slots, slot{r, c, p, pr.refX, pr.refY})
 					}
-					slots = append(slots, slot{r, c, p, pr.refX, pr.refY})
 				}
 			}
 		}
@@ -535,7 +651,9 @@ func (d *jpxDecoder) readStretch(t *jpxTile, br *jpxBits, s jpxProgression) bool
 			return false
 		})
 		for _, e := range slots {
-			for l := 0; l < s.layers; l++ {
+			// The layers below the precinct's count were read by earlier
+			// stretches; its packets resume where they left off.
+			for l := t.comps[e.c].res[e.r].precincts[e.p].done; l < s.layers; l++ {
 				if !packet(l, e.r, e.c, e.p) {
 					return false
 				}
@@ -577,6 +695,9 @@ func (d *jpxDecoder) readPacket(t *jpxTile, body *jpxBits, tc *jpxTileComp, r, p
 		for bi := range pr.bands {
 			pb := &pr.bands[bi]
 			for k := range pb.blocks {
+				if !d.spend(1) {
+					return false
+				}
 				blk := &pb.blocks[k]
 				x, y := k%pb.cw, k/pb.cw
 				var in bool
@@ -615,6 +736,9 @@ func (d *jpxDecoder) readPacket(t *jpxTile, body *jpxBits, tc *jpxTileComp, r, p
 				// The passes go into segments. Most code-blocks have one;
 				// the styles that end the coder early have more.
 				for passes > 0 {
+					if !d.spend(1) {
+						return false
+					}
 					if n := len(blk.segs); n == 0 || blk.segs[n-1].passes == blk.segs[n-1].max {
 						blk.segs = append(blk.segs, jpxSeg{max: jpxSegLimit(style, blk.segs)})
 					}

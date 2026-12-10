@@ -42,17 +42,25 @@ type Updater struct {
 	res *Document
 	rs  *resourceSet
 
+	// adoptedByNum and adoptedNum track scanned form XObjects lazily so
+	// untouched forms are not recorded into u.changed unless a splice edits them.
+	adoptedByNum map[int]*rawStream
+	adoptedNum   map[*rawStream]int
+
 	// pageOrder, when set, is the document's new page order.
 	pageOrder []int
+	// appendedPages holds continuation pages added by cross-page reflow.
+	appendedPages []appendedPageRef
 
-	// signing holds a pending signature; sigValueNum and sigFieldNum are
-	// the objects created for it.
+	// signing or docTimestamp holds a pending signature or PAdES-LTA
+	// document timestamp; sigValueNum and sigFieldNum are its objects.
 	signing                  *SignOptions
+	docTimestamp             *DocumentTimestampOptions
 	sigValueNum, sigFieldNum int
-	sigByteRangePos          int64
-	sigContentsOpen          int64
-	sigContentsEnd           int64
-	sigOffsetsSet            bool
+	// Exact byte offsets of /ByteRange '[' and /Contents '<' recorded while
+	// writing sigValueNum so signBuffer never relies on bytes.Index scanning.
+	sigByteRangeOff int64
+	sigContentsOff  int64
 }
 
 // Update opens a parsed document for incremental modification.
@@ -64,6 +72,24 @@ func Update(r *Reader) *Updater {
 		pages:   make(map[int]*UpdatablePage),
 		fit:     FitAdvance,
 	}
+}
+
+// objGen returns the generation number to write for num: existing direct
+// objects keep their current xref generation so existing references remain
+// valid under strict ISO 32000-1 §7.3.10 generation matching, while newly
+// allocated or object-stream objects use generation 0. A generation outside
+// the 0..65535 an xref entry can hold (a malformed source) is written as 0
+// rather than as an entry of the wrong width.
+func (u *Updater) objGen(num int) int {
+	if e, ok := u.r.xref[num]; ok && !e.inObjStm && e.offset >= 0 && e.gen >= 0 && e.gen <= 65535 {
+		return e.gen
+	}
+	return 0
+}
+
+// refFor is a reference to object num as this update writes it.
+func (u *Updater) refFor(num int) Ref {
+	return Ref{Num: num, Gen: u.objGen(num)}
 }
 
 // set records a replacement for an existing object.
@@ -80,6 +106,30 @@ func (u *Updater) add(v any) int {
 	u.nextID++
 	u.set(num, v)
 	return num
+}
+
+// resolveForEdit resolves v, checking pending edits in u.changed before
+// falling back to the underlying Reader u.r.
+func (u *Updater) resolveForEdit(v any) any {
+	for i := 0; i < 32; i++ {
+		ref, ok := v.(Ref)
+		if !ok {
+			return v
+		}
+		if changed, ok := u.changed[ref.Num]; ok {
+			v = changed
+			continue
+		}
+		if entry, exists := u.r.xref[ref.Num]; exists && !entry.inObjStm && entry.offset >= 0 && entry.gen != ref.Gen {
+			return nil
+		}
+		obj, err := u.r.object(ref.Num)
+		if err != nil {
+			return nil
+		}
+		v = obj
+	}
+	return nil
 }
 
 // SetFitMode selects how text replacements of a different width are
@@ -203,7 +253,8 @@ func (u *Updater) Page(index int) (*UpdatablePage, error) {
 		targets:  []*editTarget{p.contentTarget},
 		seen:     make(map[Ref]bool),
 		infos:    make(map[any]*fontInfo),
-		// Editing a form XObject rewrites that object in place.
+		// Editing a form XObject rewrites that object in place, recorded
+		// lazily into u.changed only if materialize actually edits it.
 		adoptForm: func(entry any) *rawStream {
 			ref, ok := entry.(Ref)
 			if !ok {
@@ -213,12 +264,20 @@ func (u *Updater) Page(index int) (*UpdatablePage, error) {
 				stm, _ := v.(*rawStream)
 				return stm
 			}
+			if stm, seen := u.adoptedByNum[ref.Num]; seen {
+				return stm
+			}
 			src, ok := u.r.resolve(entry).(*rawStream)
 			if !ok {
 				return nil
 			}
 			clone := &rawStream{dict: cloneDict(src.dict), data: src.data}
-			u.set(ref.Num, clone)
+			if u.adoptedByNum == nil {
+				u.adoptedByNum = make(map[int]*rawStream)
+				u.adoptedNum = make(map[*rawStream]int)
+			}
+			u.adoptedByNum[ref.Num] = clone
+			u.adoptedNum[clone] = ref.Num
 			return clone
 		},
 	}
@@ -361,7 +420,26 @@ func (u *Updater) applyWidgetValue(w *widget, value string, acro Dict) error {
 	}
 
 	field["V"] = String(textStringBytes(value))
-	ap, err := u.buildAppearance(w, value, acro)
+	if w.field.Type == FieldChoice && w.field.MultiSelect && strings.Contains(value, "\n") {
+		// Several selections are an array of strings (Table 231), not one
+		// string with line breaks in it.
+		var vArr Array
+		for _, part := range strings.Split(value, "\n") {
+			if part != "" {
+				vArr = append(vArr, String(textStringBytes(part)))
+			}
+		}
+		if len(vArr) > 0 {
+			field["V"] = vArr
+		}
+		delete(field, "I")
+	}
+	display := value
+	if w.field.Password {
+		// A password field never shows its value (Table 228, bit 14).
+		display = strings.Repeat("*", len([]rune(value)))
+	}
+	ap, err := u.buildAppearance(w, display, acro)
 	if err != nil {
 		return err
 	}
@@ -480,7 +558,7 @@ func (u *Updater) Save(path string) error {
 
 // WriteTo writes the original file followed by the appended changes.
 func (u *Updater) WriteTo(w io.Writer) (int64, error) {
-	if u.signing != nil {
+	if u.signing != nil || u.docTimestamp != nil {
 		// A signature covers the finished file, so it is laid out in
 		// memory, measured, and patched before anything is emitted.
 		var buf bytes.Buffer
@@ -494,16 +572,51 @@ func (u *Updater) WriteTo(w io.Writer) (int64, error) {
 		n, err := w.Write(signed)
 		return int64(n), err
 	}
+	if salt, alg, ok := u.r.effectiveMACSaltAndAlg(); ok {
+		var buf bytes.Buffer
+		if _, err := u.writeAll(&buf); err != nil {
+			return 0, err
+		}
+		if len(u.changed) == 0 && u.info == nil {
+			n, err := w.Write(buf.Bytes())
+			return int64(n), err
+		}
+		patched, err := patchPDFMAC(buf.Bytes(), u.r.crypt.key, salt, alg)
+		if err != nil {
+			return 0, err
+		}
+		n, err := w.Write(patched)
+		return int64(n), err
+	}
 	return u.writeAll(w)
+}
+
+func (u *Updater) hasScratchResources() bool {
+	d := u.res
+	if d == nil {
+		return false
+	}
+	return u.needsResources() || len(d.patterns)+len(d.shadingPatterns)+
+		len(d.spotColors)+len(d.iccSpaces)+len(d.customCS)+len(d.raw) > 0
 }
 
 // writeAll emits the original bytes followed by the update.
 func (u *Updater) writeAll(w io.Writer) (int64, error) {
-	u.sigOffsetsSet = false
 	// Drawing resources need object numbers before the pages that name
 	// them are rebuilt.
-	if u.needsResources() {
-		u.rs = u.scratch().allocResources(func() int {
+	if u.hasScratchResources() || len(u.appendedPages) > 0 {
+		d := u.scratch()
+		for _, xo := range d.xobjects {
+			if len(xo.mcAFProps) > 0 && len(xo.mcAFRefs) == 0 {
+				xo.mcAFRefs = d.buildMarkedContentAFProps(xo.mcAFProps)
+			}
+		}
+		for _, pat := range d.patterns {
+			if len(pat.mcAFProps) > 0 && len(pat.mcAFRefs) == 0 {
+				pat.mcAFRefs = d.buildMarkedContentAFProps(pat.mcAFProps)
+			}
+		}
+		u.rs = d.allocResources(func() int {
 			n := u.nextID
 			u.nextID++
 			return n
@@ -511,6 +624,16 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	}
 	if u.signing != nil && u.sigValueNum == 0 {
 		if err := u.prepareSignature(); err != nil {
+			return 0, err
+		}
+	}
+	if u.docTimestamp != nil && u.sigValueNum == 0 {
+		if err := u.prepareDocumentTimestamp(); err != nil {
+			return 0, err
+		}
+	}
+	if u.r.src != nil && u.r.data == nil {
+		if _, err := u.r.materialize(); err != nil {
 			return 0, err
 		}
 	}
@@ -543,7 +666,29 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		u.nextID++
 	}
 
+	var rawNums []int
+	if u.res != nil && len(u.res.raw) > 0 {
+		rawNums = make([]int, len(u.res.raw))
+		for i := range u.res.raw {
+			rawNums[i] = u.nextID
+			u.nextID++
+		}
+	}
+
 	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
+	if len(rawNums) > 0 {
+		ctx.num = func(rr rawRef) int {
+			if int(rr) >= 0 && int(rr) < len(rawNums) {
+				return rawNums[rr]
+			}
+			return 0
+		}
+	}
+	if u.rs != nil {
+		ctx.fontNum = func(fr docFontRef) int {
+			return u.rs.fontObjNum(int(fr))
+		}
+	}
 	if u.r.crypt != nil {
 		ctx.encrypt = func(b []byte) []byte {
 			return ow.encryptBytes(b, ow.strMethod())
@@ -552,37 +697,52 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 
 	nums := append([]int(nil), u.order...)
 	sort.Ints(nums)
-	offsets := make(map[int]int64, len(nums)+1)
+	offsets := make(map[int]int64, len(nums)+len(rawNums)+1)
+	u.sigByteRangeOff = -1
+	u.sigContentsOff = -1
+
+	writeRawStream := func(v *rawStream) error {
+		data := v.data
+		dict := cloneDict(v.dict)
+		delete(dict, "Length")
+		method := ow.stmMethod()
+		if ow.crypt != nil {
+			var err error
+			method, err = u.r.streamCryptMethodWith(dict, u.resolveForEdit)
+			if err != nil {
+				return err
+			}
+		}
+		data = ow.encryptBytes(data, method)
+		ow.str("<<")
+		for _, k := range sortedKeys(dict) {
+			ow.str(" ")
+			writeName(ow, k)
+			ow.str(" ")
+			writeValue(ow, dict[k], ctx)
+		}
+		ow.printf(" /Length %d >>\nstream\n", len(data))
+		ow.Write(data)
+		ow.str("\nendstream\n")
+		return nil
+	}
 
 	for _, num := range nums {
-		gen := u.objectGen(num)
 		offsets[num] = ow.n
+		gen := u.objGen(num)
 		ow.obj = num
 		ow.gen = gen
 		ow.printf("%d %d obj\n", num, gen)
-		if num == u.sigValueNum && u.signing != nil {
+		if num == u.sigValueNum && (u.signing != nil || u.docTimestamp != nil) {
 			u.writeSignatureValue(ow, ctx, u.changed[num].(Dict))
 			ow.str("endobj\n")
 			continue
 		}
 		switch v := u.withLiveGens(u.changed[num], 0).(type) {
 		case *rawStream:
-			data := v.data
-			dict := cloneDict(v.dict)
-			delete(dict, "Length")
-			if !(u.r.crypt != nil && !u.r.crypt.encryptMetadata && dict["Type"] == Name("Metadata")) {
-				data = ow.encryptBytes(data, ow.stmMethod())
+			if err := writeRawStream(v); err != nil {
+				return ow.n, err
 			}
-			ow.str("<<")
-			for _, k := range sortedKeys(dict) {
-				ow.str(" ")
-				writeName(ow, k)
-				ow.str(" ")
-				writeValue(ow, dict[k], ctx)
-			}
-			ow.printf(" /Length %d >>\nstream\n", len(data))
-			ow.Write(data)
-			ow.str("\nendstream\n")
 		default:
 			writeValue(ow, v, ctx)
 			ow.str("\n")
@@ -601,6 +761,27 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 		end := func() { ow.str("endobj\n") }
 		if err := u.rs.write(ow, ctx, begin, end); err != nil {
 			return ow.n, err
+		}
+	}
+
+	if u.res != nil {
+		for i, rv := range u.res.raw {
+			num := rawNums[i]
+			offsets[num] = ow.n
+			ow.obj = num
+			ow.gen = 0
+			nums = append(nums, num)
+			ow.printf("%d 0 obj\n", num)
+			switch v := rv.(type) {
+			case *rawStream:
+				if err := writeRawStream(v); err != nil {
+					return ow.n, err
+				}
+			default:
+				writeValue(ow, v, ctx)
+				ow.str("\n")
+			}
+			ow.str("endobj\n")
 		}
 	}
 
@@ -625,18 +806,25 @@ func (u *Updater) writeAll(w io.Writer) (int64, error) {
 	return ow.n, ow.err
 }
 
-// withLiveGens returns v with every reference carrying the generation
-// number its object is written under (objectGen): references built by the
-// update itself say generation 0, and an existing object rewritten under
-// its own generation would otherwise be named by a reference that misses.
+// withLiveGens is a safety net under refFor: it returns v with every
+// generation-0 reference to an existing object rewritten to the generation
+// that object is written under (objGen). A reference the update builds
+// itself without refFor says generation 0, and an existing object kept at
+// its own generation would otherwise be named by a reference that misses
+// (Poppler and qpdf then resolve it to null). A reference carrying some
+// other mismatched generation is left alone: it came from the source and
+// was already stale there (ISO 32000-1 §7.3.10), so it must not be
+// resurrected.
 func (u *Updater) withLiveGens(v any, depth int) any {
 	if depth > maxCopyDepth {
 		return v
 	}
 	switch t := v.(type) {
 	case Ref:
-		if g := u.objectGen(t.Num); g != t.Gen {
-			return Ref{Num: t.Num, Gen: g}
+		if t.Gen == 0 {
+			if g := u.objGen(t.Num); g != 0 {
+				return Ref{Num: t.Num, Gen: g}
+			}
 		}
 		return t
 	case Dict:
@@ -655,15 +843,6 @@ func (u *Updater) withLiveGens(v any, depth int) any {
 		return &rawStream{dict: u.withLiveGens(t.dict, depth+1).(Dict), data: t.data}
 	}
 	return v
-}
-
-// objectGen returns the generation number of an existing indirect object, or 0
-// for newly created or compressed objects.
-func (u *Updater) objectGen(num int) int {
-	if e, ok := u.r.xref[num]; ok && !e.inObjStm && e.offset >= 0 && e.gen >= 0 && e.gen <= 65535 {
-		return e.gen
-	}
-	return 0
 }
 
 // writeXref appends the cross-reference section for the update, in the
@@ -693,7 +872,7 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 		}
 		ow.printf("%d %d\n", nums[i], j-i+1)
 		for k := i; k <= j; k++ {
-			ow.printf("%010d %05d n \n", offsets[nums[k]], u.objectGen(nums[k]))
+			ow.printf("%010d %05d n \n", offsets[nums[k]], u.objGen(nums[k]))
 		}
 		i = j + 1
 	}
@@ -714,6 +893,13 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 	if enc := u.r.trailer["Encrypt"]; enc != nil {
 		ow.str(" /Encrypt ")
 		writeValue(ow, enc, ctx)
+	}
+	if _, _, needMAC := u.r.effectiveMACSaltAndAlg(); needMAC {
+		if u.signing != nil || u.docTimestamp != nil {
+			ow.str(formatAttachedToSigAuthCode())
+		} else {
+			ow.str(formatAuthCodePlaceholder())
+		}
 	}
 	ow.printf(" /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", u.r.startXref, xrefOffset)
 	return ow.err
@@ -751,7 +937,7 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 		for k := i; k <= j; k++ {
 			num := entries[k]
 			off := uint64(offsets[num])
-			gen := u.objectGen(num)
+			gen := u.objGen(num)
 			data.WriteByte(1)
 			for shift := (w2 - 1) * 8; shift >= 0; shift -= 8 {
 				data.WriteByte(byte(off >> uint(shift)))
@@ -789,6 +975,13 @@ func (u *Updater) writeXrefStream(ow *offsetWriter, nums []int, offsets map[int]
 	if enc := u.r.trailer["Encrypt"]; enc != nil {
 		ow.str(" /Encrypt ")
 		writeValue(ow, enc, ctx)
+	}
+	if _, _, needMAC := u.r.effectiveMACSaltAndAlg(); needMAC {
+		if u.signing != nil || u.docTimestamp != nil {
+			ow.str(formatAttachedToSigAuthCode())
+		} else {
+			ow.str(formatAuthCodePlaceholder())
+		}
 	}
 	// A cross-reference stream is never encrypted.
 	ow.printf(" /Prev %d %s/Length %d >>\nstream\n", u.r.startXref, filter, len(payload))
@@ -831,6 +1024,14 @@ func (u *Updater) materialize() error {
 						t.stream.dict["Filter"] = Name("FlateDecode")
 					}
 				}
+				if num, ok := u.adoptedNum[t.stream]; ok {
+					if prev, ok := u.changed[num].(*rawStream); ok && prev != t.stream {
+						if af, hasAF := prev.dict["AF"]; hasAF && t.stream.dict["AF"] == nil {
+							t.stream.dict["AF"] = af
+						}
+					}
+					u.set(num, t.stream)
+				}
 			}
 		}
 		edited, drawn := p.contentDirty(), p.hasDrawing()
@@ -866,6 +1067,21 @@ func (u *Updater) materialize() error {
 			u.mergeAdoptedForms(u.rs, p.Page.resPrefix)
 		}
 		u.set(p.pageNum, dict)
+	}
+	// Attach allocated font resources to any continuation pages appended by
+	// cross-page paragraph reflow.
+	if u.rs != nil {
+		for _, ap := range u.appendedPages {
+			if pd, ok := u.changed[ap.pageNum].(Dict); ok {
+				fontObj := u.rs.fontObjNum(ap.fontIdx)
+				pd["Resources"] = Dict{
+					"Font": Dict{
+						Name(fmt.Sprintf("gopdfF%d", ap.fontIdx+1)): Ref{Num: fontObj},
+					},
+				}
+				u.set(ap.pageNum, pd)
+			}
+		}
 	}
 	return nil
 }

@@ -113,6 +113,22 @@ func TestRecognizeBlankImage(t *testing.T) {
 	if got, err := e.Recognize(empty); err != nil || got != nil {
 		t.Errorf("empty image gave %v, %v", got, err)
 	}
+	// Non-zero exit from tesseract (invalid language) reports an error.
+	badLang, err := New(Options{Languages: []string{"nonexistent_lang_xyz_999"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := badLang.Recognize(m); err == nil {
+		t.Error("expected error for nonexistent tesseract language")
+	}
+	// Immediate timeout reports timeout error.
+	fastTO, err := New(Options{Timeout: time.Nanosecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fastTO.Recognize(m); err == nil {
+		t.Error("expected timeout error for 1ns timeout")
+	}
 	_ = color.Black
 }
 

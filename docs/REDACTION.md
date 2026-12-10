@@ -47,7 +47,7 @@ err = rd.Save("redacted.pdf")
 | **Vector artwork** | A path lying entirely inside the area is deleted. One straddling the edge is reported by `PartialArtwork()`, not silently kept. A path that establishes a clip is never removed. |
 | **Annotations** | Removed with whatever text they hold, unless `KeepAnnotations(true)`. |
 | **Metadata** | Information dictionary and XMP discarded, unless `StripMetadata(false)`. Named destinations survive: they are structure, not metadata. |
-| **Embedded files** | Always removed. No rule here reaches inside one, so a spreadsheet attached to a report still holds whatever the report said. |
+| **Embedded files** | Always removed (including `/Names /EmbeddedFiles`, `/FileAttachment` annotations, and PDF 2.0 `/AF` associated files). No rule here reaches inside an embedded file, so keeping one could leak the redacted content. |
 
 ### Options
 
@@ -62,18 +62,23 @@ rd.SetVerify(false)             // skip the read-back check (not advised)
 ### Embedded files
 
 A PDF can carry other files inside it — the spreadsheet a table came
-from, the original of a scan. Nothing on the page shows they are there,
-and no redaction rule reaches into one, which makes an attachment the
-likeliest way for a redacted document to give up what it was redacted
-for. Redaction always removes embedded files.
+from, the original of a scan, or PDF 2.0 `/AF` associated files. Nothing on
+the page shows they are there, and no redaction rule reaches into one,
+which makes an attachment the likeliest way for a redacted document to give
+up what it was redacted for. Redaction **unconditionally strips** every
+embedded and associated file from the output; there is no option to retain
+them.
 
-You can inspect what will be removed before writing:
+Inspect what will be removed before saving:
 
 ```go
 for _, a := range rd.Attachments() {
     log.Printf("%s (%d bytes) %s", a.Name, a.Size, a.Description)
 }
 ```
+
+If an attachment needs to travel alongside the redacted document, extract
+it first, redact it separately, and re-attach the cleaned copy afterwards.
 
 ### It checks its own work
 

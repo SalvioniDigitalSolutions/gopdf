@@ -33,6 +33,15 @@ type FormField struct {
 	Options []string
 	// ReadOnly and Required mirror the field's flags.
 	ReadOnly, Required bool
+	// Multiline, Password, Comb, and MultiSelect mirror /Ff bit flags
+	// (ISO 32000-1 Tables 228 & 230).
+	Multiline, Password, Comb, MultiSelect bool
+	// RichText holds the field's /RV rich text string (Table 222), if any.
+	RichText string
+	// Caption holds the widget's /MK /CA normal caption (Table 189), if any.
+	Caption string
+	// Action holds the widget's /A action dictionary, if any.
+	Action *Action
 	// MaxLen is a text field's character limit, or 0 when unlimited.
 	MaxLen int
 	// Page is the 0-based index of the page the field appears on, or -1
@@ -41,6 +50,13 @@ type FormField struct {
 	// Rect is the widget's rectangle in points, from the top-left of its
 	// page.
 	Rect [4]float64
+	// AdditionalActions holds the field's /AA trigger actions (§12.6.3), if any.
+	AdditionalActions *FieldActions
+	// SeedValue holds the optional /SV seed value dictionary (§12.7.4.5) on a
+	// signature field.
+	SeedValue *SignatureSeedValue
+	// Lock holds the optional /Lock dictionary (Table 233) on a signature field.
+	Lock *FieldMDP
 }
 
 // widget pairs a field with one of its on-page annotations.
@@ -57,6 +73,8 @@ type widget struct {
 	da         string     // default appearance string
 	quad       int        // 0 left, 1 centre, 2 right
 	onState    Name       // the "on" state of a checkbox or radio button
+	combo      bool       // Ff bit 18 (1 << 17): ISO 32000-1 Table 230 Combo (choice field)
+	richText   bool       // Ff bit 26 (1 << 25): ISO 32000-1 Table 228 RichText
 }
 
 // HasForm reports whether the document has an interactive form.
@@ -65,6 +83,38 @@ func (r *Reader) HasForm() bool {
 	acro, _ := r.resolve(root["AcroForm"]).(Dict)
 	fields, _ := r.resolve(acro["Fields"]).(Array)
 	return len(fields) > 0
+}
+
+// CalculationOrder returns the fully-qualified names of form fields listed in
+// /AcroForm /CO in calculation order (ISO 32000-1 §12.7.2, Table 218).
+func (r *Reader) CalculationOrder() []string {
+	root, _ := r.resolve(r.trailer["Root"]).(Dict)
+	acro, _ := r.resolve(root["AcroForm"]).(Dict)
+	co, _ := r.resolve(acro["CO"]).(Array)
+	if len(co) == 0 {
+		return nil
+	}
+	byRef := make(map[Ref]string)
+	for _, w := range r.formWidgets() {
+		if ref, ok := w.fieldNode.(Ref); ok {
+			byRef[ref] = w.field.Name
+		}
+	}
+	var out []string
+	for _, item := range co {
+		if ref, ok := item.(Ref); ok {
+			if name, found := byRef[ref]; found {
+				out = append(out, name)
+				continue
+			}
+		}
+		if d, ok := r.resolve(item).(Dict); ok {
+			if t, ok := r.resolve(d["T"]).(String); ok {
+				out = append(out, decodeTextString(t))
+			}
+		}
+	}
+	return out
 }
 
 // FormFields lists the document's interactive form fields, in a stable
@@ -108,6 +158,11 @@ func (r *Reader) formWidgets() []*widget {
 
 	var out []*widget
 	seen := make(map[Ref]bool)
+	if fieldsRef, ok := acro["Fields"].(Ref); ok {
+		seen[fieldsRef] = true
+	}
+	const maxFormNodes = 1 << 14
+	visitedNodes := 0
 
 	// inherited carries the attributes a field inherits from its parents.
 	type inherited struct {
@@ -120,9 +175,10 @@ func (r *Reader) formWidgets() []*widget {
 
 	var walk func(node any, prefix string, inh inherited, depth int)
 	walk = func(node any, prefix string, inh inherited, depth int) {
-		if depth > 32 || len(out) > 1<<14 {
+		if depth > 32 || len(out) > maxFormNodes || visitedNodes >= maxFormNodes {
 			return
 		}
+		visitedNodes++
 		ref, isRef := node.(Ref)
 		if isRef {
 			if seen[ref] {
@@ -159,7 +215,15 @@ func (r *Reader) formWidgets() []*widget {
 			inh.quad = q
 		}
 
-		kids, _ := r.resolve(d["Kids"]).(Array)
+		var kids Array
+		if kidsRef, isKidsRef := d["Kids"].(Ref); isKidsRef {
+			if !seen[kidsRef] {
+				seen[kidsRef] = true
+				kids, _ = r.resolve(kidsRef).(Array)
+			}
+		} else {
+			kids, _ = r.resolve(d["Kids"]).(Array)
+		}
 		// A kid is part of the field tree only if it names itself or has
 		// its own kids; otherwise it is just this field's widget.
 		var childFields []any
@@ -186,16 +250,36 @@ func (r *Reader) formWidgets() []*widget {
 		}
 
 		field := &FormField{
-			Name:     name,
-			Type:     inh.ftype,
-			ReadOnly: inh.flags&1 != 0,
-			Required: inh.flags&2 != 0,
-			Page:     -1,
+			Name:        name,
+			Type:        inh.ftype,
+			ReadOnly:    inh.flags&1 != 0,
+			Required:    inh.flags&2 != 0,
+			Multiline:   inh.flags&(1<<12) != 0,
+			Password:    inh.flags&(1<<13) != 0,
+			MultiSelect: inh.flags&(1<<21) != 0,
+			Comb:        inh.flags&(1<<24) != 0,
+			Page:        -1,
 		}
 		if ml, ok := toInt(r.resolve(d["MaxLen"])); ok {
 			field.MaxLen = ml
 		}
-		field.Value = formValueString(inh.value)
+		if rv, ok := r.resolve(d["RV"]).(String); ok {
+			field.RichText = decodeTextString(rv)
+		}
+		if mk, ok := r.resolve(d["MK"]).(Dict); ok {
+			if ca, ok := r.resolve(mk["CA"]).(String); ok {
+				field.Caption = decodeTextString(ca)
+			}
+		}
+		if act := parseAction(r, d["A"]); act != nil {
+			field.Action = act
+		}
+		field.AdditionalActions = parseFieldActions(r, d["AA"])
+		if inh.ftype == FieldSignature {
+			field.SeedValue = parseSignatureSeedValue(r, d["SV"])
+			field.Lock = parseSigFieldLock(r, d["Lock"])
+		}
+		field.Value = formValueStringWith(r, inh.value)
 		field.Options = formOptions(r, d)
 		da := inh.da
 		if da == "" {
@@ -229,6 +313,8 @@ func (r *Reader) formWidgets() []*widget {
 				da:         da,
 				quad:       inh.quad,
 				onState:    onStateOf(r, ad),
+				combo:      inh.flags&(1<<17) != 0,
+				richText:   inh.flags&(1<<25) != 0,
 			})
 		}
 	}
@@ -263,6 +349,13 @@ func fieldTypeOf(ft Name, r *Reader, d Dict) FieldType {
 }
 
 func formValueString(v any) string {
+	return formValueStringWith(nil, v)
+}
+
+func formValueStringWith(r *Reader, v any) string {
+	if r != nil {
+		v = r.resolve(v)
+	}
 	switch t := v.(type) {
 	case String:
 		return decodeTextString(t)
@@ -274,11 +367,14 @@ func formValueString(v any) string {
 	case Array:
 		var parts []string
 		for _, e := range t {
+			if r != nil {
+				e = r.resolve(e)
+			}
 			if s, ok := e.(String); ok {
 				parts = append(parts, decodeTextString(s))
 			}
 		}
-		return strings.Join(parts, ",")
+		return strings.Join(parts, "\n")
 	}
 	return ""
 }
@@ -539,20 +635,34 @@ func (p *EditablePage) drawFieldValue(w *widget, value string) error {
 			w.field.Name, len([]rune(value)), w.field.MaxLen)
 	}
 	if len(w.field.Options) > 0 && value != "" && w.field.Type == FieldChoice {
-		valid := false
-		for _, opt := range w.field.Options {
-			if opt == value {
-				valid = true
-				break
-			}
+		vals := []string{value}
+		if w.field.MultiSelect && strings.Contains(value, "\n") {
+			vals = strings.Split(value, "\n")
 		}
-		if !valid {
-			return fmt.Errorf("gopdf: %q is not an option of choice field %q (have %v)",
-				value, w.field.Name, w.field.Options)
+		for _, v := range vals {
+			if v == "" {
+				continue
+			}
+			valid := false
+			for _, opt := range w.field.Options {
+				if opt == v {
+					valid = true
+					break
+				}
+			}
+			if !valid {
+				return fmt.Errorf("gopdf: %q is not an option of choice field %q (have %v)",
+					v, w.field.Name, w.field.Options)
+			}
 		}
 	}
 	if value == "" {
 		return nil
+	}
+
+	displayVal := value
+	if w.field.Password {
+		displayVal = strings.Repeat("*", len([]rune(value)))
 	}
 
 	font, size, color := parseDefaultAppearance(w.da)
@@ -564,7 +674,7 @@ func (p *EditablePage) drawFieldValue(w *widget, value string) error {
 		if size > 12 {
 			size = 12
 		}
-		for size > 4 && font.TextWidth(value, size) > width-4 {
+		for size > 4 && font.TextWidth(displayVal, size) > width-4 {
 			size -= 0.5
 		}
 	}
@@ -587,7 +697,7 @@ func (p *EditablePage) drawFieldValue(w *widget, value string) error {
 	case 2:
 		align = AlignRight
 	}
-	p.TextAligned(left, baseline, right-left, align, value)
+	p.TextAligned(left, baseline, right-left, align, displayVal)
 	p.Pop()
 	return nil
 }

@@ -79,8 +79,28 @@ func xyzD50ToSRGB(xyz [3]float64) [3]float64 {
 	return xyzD65ToSRGB(mat3MulVec(bradfordD50ToD65, xyz))
 }
 
+func iccClamp01(v float64) float64 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
+func isIdentityMat3(m [9]float64) bool {
+	id := [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1}
+	for i := 0; i < 9; i++ {
+		if math.Abs(m[i]-id[i]) > 1e-7 {
+			return false
+		}
+	}
+	return true
+}
+
 func srgbEncode(u float64) float64 {
-	if u <= 0 {
+	if math.IsNaN(u) || u <= 0 {
 		return 0
 	}
 	if u >= 1 {
@@ -89,7 +109,7 @@ func srgbEncode(u float64) float64 {
 	if u <= 0.0031308 {
 		return 12.92 * u
 	}
-	return clamp01(1.055*math.Pow(u, 1.0/2.4) - 0.055)
+	return iccClamp01(1.055*math.Pow(u, 1.0/2.4) - 0.055)
 }
 
 // labToXYZ converts CIE L*a*b* with the given white point to CIE XYZ.
@@ -116,11 +136,13 @@ type calGraySpace struct {
 
 func parseCalGray(r *Reader, d Dict) *calGraySpace {
 	wp := whiteD65
-	if arr := floatArray(r, d["WhitePoint"]); len(arr) >= 3 && arr[0] > 0 && arr[1] > 0 && arr[2] > 0 {
+	if arr := floatArray(r, d["WhitePoint"]); len(arr) >= 3 &&
+		arr[0] > 0 && arr[1] > 0 && arr[2] > 0 &&
+		!math.IsInf(arr[0], 0) && !math.IsInf(arr[1], 0) && !math.IsInf(arr[2], 0) {
 		wp = [3]float64{arr[0], arr[1], arr[2]}
 	}
 	gamma := 1.0
-	if g, ok := toFloat(r.resolve(d["Gamma"])); ok && g > 0 {
+	if g, ok := toFloat(r.resolve(d["Gamma"])); ok && g > 0 && !math.IsInf(g, 0) {
 		gamma = g
 	}
 	return &calGraySpace{
@@ -131,7 +153,7 @@ func parseCalGray(r *Reader, d Dict) *calGraySpace {
 }
 
 func (c *calGraySpace) toRGB(a float64) [3]float64 {
-	a = clamp01(a)
+	a = iccClamp01(a)
 	ag := math.Pow(a, c.gamma)
 	xyz := [3]float64{c.white[0] * ag, c.white[1] * ag, c.white[2] * ag}
 	return xyzD65ToSRGB(mat3MulVec(c.adapt, xyz))
@@ -146,13 +168,15 @@ type calRGBSpace struct {
 
 func parseCalRGB(r *Reader, d Dict) *calRGBSpace {
 	wp := whiteD65
-	if arr := floatArray(r, d["WhitePoint"]); len(arr) >= 3 && arr[0] > 0 && arr[1] > 0 && arr[2] > 0 {
+	if arr := floatArray(r, d["WhitePoint"]); len(arr) >= 3 &&
+		arr[0] > 0 && arr[1] > 0 && arr[2] > 0 &&
+		!math.IsInf(arr[0], 0) && !math.IsInf(arr[1], 0) && !math.IsInf(arr[2], 0) {
 		wp = [3]float64{arr[0], arr[1], arr[2]}
 	}
 	gamma := [3]float64{1, 1, 1}
 	if arr := floatArray(r, d["Gamma"]); len(arr) >= 3 {
 		for i := 0; i < 3; i++ {
-			if arr[i] > 0 {
+			if arr[i] > 0 && !math.IsInf(arr[i], 0) {
 				gamma[i] = arr[i]
 			}
 		}
@@ -160,10 +184,19 @@ func parseCalRGB(r *Reader, d Dict) *calRGBSpace {
 	// PDF Matrix is [XA YA ZA XB YB ZB XC YC ZC] (columns of the 3x3 XYZ matrix).
 	mat := [9]float64{1, 0, 0, 0, 1, 0, 0, 0, 1}
 	if arr := floatArray(r, d["Matrix"]); len(arr) >= 9 {
-		mat = [9]float64{
-			arr[0], arr[3], arr[6],
-			arr[1], arr[4], arr[7],
-			arr[2], arr[5], arr[8],
+		finite := true
+		for i := 0; i < 9; i++ {
+			if math.IsNaN(arr[i]) || math.IsInf(arr[i], 0) {
+				finite = false
+				break
+			}
+		}
+		if finite {
+			mat = [9]float64{
+				arr[0], arr[3], arr[6],
+				arr[1], arr[4], arr[7],
+				arr[2], arr[5], arr[8],
+			}
 		}
 	}
 	return &calRGBSpace{
@@ -176,9 +209,9 @@ func parseCalRGB(r *Reader, d Dict) *calRGBSpace {
 
 func (c *calRGBSpace) toRGB(r, g, b float64) [3]float64 {
 	lin := [3]float64{
-		math.Pow(clamp01(r), c.gamma[0]),
-		math.Pow(clamp01(g), c.gamma[1]),
-		math.Pow(clamp01(b), c.gamma[2]),
+		math.Pow(iccClamp01(r), c.gamma[0]),
+		math.Pow(iccClamp01(g), c.gamma[1]),
+		math.Pow(iccClamp01(b), c.gamma[2]),
 	}
 	xyz := mat3MulVec(c.matrix, lin)
 	return xyzD65ToSRGB(mat3MulVec(c.adapt, xyz))
@@ -192,12 +225,23 @@ type labSpace struct {
 
 func parseLabSpace(r *Reader, d Dict) *labSpace {
 	wp := whiteD50
-	if arr := floatArray(r, d["WhitePoint"]); len(arr) >= 3 && arr[0] > 0 && arr[1] > 0 && arr[2] > 0 {
+	if arr := floatArray(r, d["WhitePoint"]); len(arr) >= 3 &&
+		arr[0] > 0 && arr[1] > 0 && arr[2] > 0 &&
+		!math.IsInf(arr[0], 0) && !math.IsInf(arr[1], 0) && !math.IsInf(arr[2], 0) {
 		wp = [3]float64{arr[0], arr[1], arr[2]}
 	}
 	rng := [4]float64{-100, 100, -100, 100}
 	if arr := floatArray(r, d["Range"]); len(arr) >= 4 {
-		rng = [4]float64{arr[0], arr[1], arr[2], arr[3]}
+		finite := true
+		for i := 0; i < 4; i++ {
+			if math.IsNaN(arr[i]) || math.IsInf(arr[i], 0) {
+				finite = false
+				break
+			}
+		}
+		if finite {
+			rng = [4]float64{arr[0], arr[1], arr[2], arr[3]}
+		}
 	}
 	return &labSpace{
 		white: wp,
@@ -207,20 +251,34 @@ func parseLabSpace(r *Reader, d Dict) *labSpace {
 }
 
 func (l *labSpace) toRGB(L, a, b float64) [3]float64 {
-	if L < 0 {
+	if math.IsNaN(L) || L < 0 {
 		L = 0
 	} else if L > 100 {
 		L = 100
 	}
-	if a < l.rng[0] {
-		a = l.rng[0]
-	} else if a > l.rng[1] {
-		a = l.rng[1]
+	aLo, aHi := l.rng[0], l.rng[1]
+	if aLo > aHi {
+		aLo, aHi = aHi, aLo
 	}
-	if b < l.rng[2] {
-		b = l.rng[2]
-	} else if b > l.rng[3] {
-		b = l.rng[3]
+	if math.IsNaN(a) {
+		a = 0
+	}
+	if a < aLo {
+		a = aLo
+	} else if a > aHi {
+		a = aHi
+	}
+	bLo, bHi := l.rng[2], l.rng[3]
+	if bLo > bHi {
+		bLo, bHi = bHi, bLo
+	}
+	if math.IsNaN(b) {
+		b = 0
+	}
+	if b < bLo {
+		b = bLo
+	} else if b > bHi {
+		b = bHi
 	}
 	xyz := labToXYZ(L, a, b, l.white)
 	return xyzD65ToSRGB(mat3MulVec(l.adapt, xyz))
@@ -248,10 +306,7 @@ type iccCurve struct {
 }
 
 func (c *iccCurve) eval(x float64) float64 {
-	if math.IsNaN(x) {
-		x = 0
-	}
-	x = clamp01(x)
+	x = iccClamp01(x)
 	if c == nil {
 		return x
 	}
@@ -259,7 +314,7 @@ func (c *iccCurve) eval(x float64) float64 {
 	case iccCurveIdentity:
 		return x
 	case iccCurveGamma:
-		return clamp01(math.Pow(x, c.gamma))
+		return iccClamp01(math.Pow(x, c.gamma))
 	case iccCurveTable:
 		n := len(c.table)
 		if n == 0 {
@@ -269,12 +324,15 @@ func (c *iccCurve) eval(x float64) float64 {
 			return c.table[0]
 		}
 		pos := x * float64(n-1)
-		if math.IsNaN(pos) || pos <= 0 {
+		if math.IsNaN(pos) || math.IsInf(pos, -1) || pos <= 0 {
 			return c.table[0]
+		}
+		if math.IsInf(pos, 1) || pos >= float64(n-1) {
+			return c.table[n-1]
 		}
 		lo := int(pos)
 		if lo < 0 {
-			return c.table[0]
+			lo = 0
 		}
 		if lo >= n-1 {
 			return c.table[n-1]
@@ -285,27 +343,27 @@ func (c *iccCurve) eval(x float64) float64 {
 		g, a, b, cc, d, e, f := c.p[0], c.p[1], c.p[2], c.p[3], c.p[4], c.p[5], c.p[6]
 		switch c.paraFn {
 		case 0:
-			return clamp01(math.Pow(x, g))
+			return iccClamp01(math.Pow(x, g))
 		case 1:
 			if a != 0 && x >= -b/a {
-				return clamp01(math.Pow(math.Max(0, a*x+b), g))
+				return iccClamp01(math.Pow(math.Max(0, a*x+b), g))
 			}
 			return 0
 		case 2:
 			if a != 0 && x >= -b/a {
-				return clamp01(math.Pow(math.Max(0, a*x+b), g) + cc)
+				return iccClamp01(math.Pow(math.Max(0, a*x+b), g) + cc)
 			}
-			return clamp01(cc)
+			return iccClamp01(cc)
 		case 3:
 			if x >= d {
-				return clamp01(math.Pow(math.Max(0, a*x+b), g))
+				return iccClamp01(math.Pow(math.Max(0, a*x+b), g))
 			}
-			return clamp01(cc * x)
+			return iccClamp01(cc * x)
 		case 4:
 			if x >= d {
-				return clamp01(math.Pow(math.Max(0, a*x+b), g) + e)
+				return iccClamp01(math.Pow(math.Max(0, a*x+b), g) + e)
 			}
-			return clamp01(cc*x + f)
+			return iccClamp01(cc*x + f)
 		}
 	}
 	return x
@@ -323,8 +381,20 @@ type iccLUT struct {
 	mCurves    []*iccCurve // M curves (mAB only)
 	bCurves    []*iccCurve // output curves (mft1/mft2) or B curves (mAB)
 	grid       []int       // grid points per input channel
-	clut       []float64   // flattened N-D CLUT values in [0, 1]
+	clut8      []uint8     // compact 8-bit N-D CLUT samples (0..255)
+	clut16     []uint16    // compact 16-bit N-D CLUT samples (0..65535)
+	clut       []float64   // N-D CLUT samples already in [0, 1], for a table built in code; parsed tables use clut8/clut16
 	clutStride []int       // stride per input dimension (in output-channel groups)
+}
+
+func (l *iccLUT) clutLen() int {
+	switch {
+	case len(l.clut8) > 0:
+		return len(l.clut8)
+	case len(l.clut16) > 0:
+		return len(l.clut16)
+	}
+	return len(l.clut)
 }
 
 type iccColorProfile struct {
@@ -342,8 +412,16 @@ type iccColorProfile struct {
 	rTRC, gTRC   *iccCurve
 	bTRC         *iccCurve
 
-	// LUT representation (A2B0: mft1, mft2, or mAB)
+	hasMediaWhite bool
+	mediaWhite    [3]float64 // wtpt tag (for AbsoluteColorimetric scaling)
+	hasBlackPoint bool
+	blackPoint    [3]float64 // bkpt tag or derived black point (for ISO 18619 BPC)
+
+	// LUT representations by rendering intent (mft1, mft2, or mAB):
+	// A2B0 = Perceptual, A2B1 = Relative/Absolute Colorimetric, A2B2 = Saturation.
 	a2b0 *iccLUT
+	a2b1 *iccLUT
+	a2b2 *iccLUT
 }
 
 // parseICCProfile parses a raw ICC v2/v4 profile into an executable colour
@@ -378,7 +456,12 @@ func parseICCProfile(data []byte) (*iccColorProfile, error) {
 	if tagCount > 1024 || uint64(132)+uint64(tagCount)*12 > uint64(len(data)) {
 		return nil, errInvalidICC
 	}
-	tags := make(map[string][]byte, tagCount)
+	type iccTagSlice struct {
+		off  uint32
+		size uint32
+		raw  []byte
+	}
+	tags := make(map[string]iccTagSlice, tagCount)
 	for i := uint32(0); i < tagCount; i++ {
 		off := 132 + int(i)*12
 		sig := string(data[off : off+4])
@@ -388,28 +471,44 @@ func parseICCProfile(data []byte) (*iccColorProfile, error) {
 			continue
 		}
 		if _, exists := tags[sig]; !exists {
-			tags[sig] = data[tOff : tOff+tSize]
+			tags[sig] = iccTagSlice{off: tOff, size: tSize, raw: data[tOff : tOff+tSize]}
 		}
+	}
+
+	curveCache := make(map[[2]uint32]*iccCurve)
+	loadCurve := func(sig string) (*iccCurve, error) {
+		ts, ok := tags[sig]
+		if !ok {
+			return nil, errInvalidICC
+		}
+		key := [2]uint32{ts.off, ts.size}
+		if cached, ok := curveCache[key]; ok {
+			return cached, nil
+		}
+		c, err := parseICCCurve(ts.raw)
+		if err != nil {
+			return nil, err
+		}
+		curveCache[key] = c
+		return c, nil
 	}
 
 	// Gray Matrix/TRC
 	if p.deviceSpace == "GRAY" {
-		if raw, ok := tags["kTRC"]; ok {
-			if c, err := parseICCCurve(raw); err == nil {
-				p.kTRC = c
-				p.hasGrayTRC = true
-			}
+		if c, err := loadCurve("kTRC"); err == nil {
+			p.kTRC = c
+			p.hasGrayTRC = true
 		}
 	}
 
 	// RGB Matrix/TRC
 	if p.deviceSpace == "RGB " {
-		rXYZ, okR := parseICCXYZ(tags["rXYZ"])
-		gXYZ, okG := parseICCXYZ(tags["gXYZ"])
-		bXYZ, okB := parseICCXYZ(tags["bXYZ"])
-		rTRC, errR := parseICCCurve(tags["rTRC"])
-		gTRC, errG := parseICCCurve(tags["gTRC"])
-		bTRC, errB := parseICCCurve(tags["bTRC"])
+		rXYZ, okR := parseICCXYZ(tags["rXYZ"].raw)
+		gXYZ, okG := parseICCXYZ(tags["gXYZ"].raw)
+		bXYZ, okB := parseICCXYZ(tags["bXYZ"].raw)
+		rTRC, errR := loadCurve("rTRC")
+		gTRC, errG := loadCurve("gTRC")
+		bTRC, errB := loadCurve("bTRC")
 		if okR && okG && okB && errR == nil && errG == nil && errB == nil {
 			p.rgbMatrix = [9]float64{
 				rXYZ[0], gXYZ[0], bXYZ[0],
@@ -421,57 +520,170 @@ func parseICCProfile(data []byte) (*iccColorProfile, error) {
 		}
 	}
 
-	// A2B0 LUT (mft1, mft2, mAB)
-	if raw, ok := tags["A2B0"]; ok {
-		if lut, err := parseICCLUT(raw); err == nil && lut.inCh == p.channels && lut.outCh == 3 {
-			p.a2b0 = lut
-		}
+	// Media white point (wtpt) for AbsoluteColorimetric intent scaling.
+	if wt, ok := parseICCXYZ(tags["wtpt"].raw); ok && wt[0] > 0 && wt[1] > 0 && wt[2] > 0 {
+		p.mediaWhite = wt
+		p.hasMediaWhite = true
+	}
+	// Media black point (bkpt) for ISO 18619 Black Point Compensation.
+	if bk, ok := parseICCXYZ(tags["bkpt"].raw); ok && bk[0] >= 0 && bk[1] >= 0 && bk[2] >= 0 && bk[1] < 0.5 {
+		p.blackPoint = bk
+		p.hasBlackPoint = true
 	}
 
-	if !p.hasGrayTRC && !p.hasRGBMatrix && p.a2b0 == nil {
+	// A2B0 (Perceptual), A2B1 (Colorimetric), A2B2 (Saturation) LUTs (mft1, mft2, mAB).
+	// Deduplicate shared tag offsets and enforce a cumulative CLUT sample budget.
+	inputIsXYZ := p.deviceSpace == "XYZ "
+	lutCache := make(map[[2]uint32]*iccLUT)
+	totalCLUTSamples := 0
+	loadLUT := func(tag string) *iccLUT {
+		ts, ok := tags[tag]
+		if !ok {
+			return nil
+		}
+		key := [2]uint32{ts.off, ts.size}
+		if cached, seen := lutCache[key]; seen {
+			return cached
+		}
+		remaining := maxICCProfileCLUTSamples - totalCLUTSamples
+		if remaining < 0 {
+			remaining = 0
+		}
+		limit := maxICCCLUTSamples
+		if remaining < limit {
+			limit = remaining
+		}
+		lut, err := parseICCLUT(ts.raw, inputIsXYZ, limit)
+		if err != nil || lut.inCh != p.channels || lut.outCh != 3 {
+			lutCache[key] = nil
+			return nil
+		}
+		totalCLUTSamples += lut.clutLen()
+		lutCache[key] = lut
+		return lut
+	}
+	p.a2b0 = loadLUT("A2B0")
+	p.a2b1 = loadLUT("A2B1")
+	p.a2b2 = loadLUT("A2B2")
+
+	if !p.hasGrayTRC && !p.hasRGBMatrix && p.a2b0 == nil && p.a2b1 == nil && p.a2b2 == nil {
 		return nil, fmt.Errorf("gopdf: ICC profile has no supported colour transform")
+	}
+	// ISO 18619 §4: compute the effective PCS black point by evaluating device
+	// black through the profile's transform (falling back to bkpt tag if needed).
+	var devBlack []float64
+	if p.deviceSpace == "CMYK" {
+		devBlack = []float64{1, 1, 1, 1}
+	} else {
+		devBlack = make([]float64, p.channels)
+	}
+	if xyz, ok := p.evalPCSXYZ(devBlack, "RelativeColorimetric"); ok && xyz[1] >= 0 && xyz[1] < 0.5 {
+		p.blackPoint = xyz
+		p.hasBlackPoint = true
 	}
 	return p, nil
 }
 
-// toRGB converts device-space components (in [0, 1]) to sRGB [0, 1].
-func (p *iccColorProfile) toRGB(v []float64) [3]float64 {
-	if p.hasGrayTRC && len(v) >= 1 {
-		y := p.kTRC.eval(v[0])
-		return xyzD50ToSRGB([3]float64{whiteD50[0] * y, whiteD50[1] * y, whiteD50[2] * y})
-	}
-	if p.hasRGBMatrix && len(v) >= 3 {
-		lin := [3]float64{p.rTRC.eval(v[0]), p.gTRC.eval(v[1]), p.bTRC.eval(v[2])}
-		xyz := mat3MulVec(p.rgbMatrix, lin)
-		return xyzD50ToSRGB(xyz)
-	}
-	if p.a2b0 != nil && len(v) >= p.channels {
-		out := p.a2b0.eval(v[:p.channels])
+func (p *iccColorProfile) evalPCSXYZ(v []float64, intent Name) ([3]float64, bool) {
+	if lut := p.selectLUT(intent); lut != nil && len(v) >= p.channels {
+		out := lut.eval(v[:p.channels])
 		if p.pcs == "XYZ " {
 			const scale = 65535.0 / 32768.0
-			return xyzD50ToSRGB([3]float64{out[0] * scale, out[1] * scale, out[2] * scale})
+			return [3]float64{out[0] * scale, out[1] * scale, out[2] * scale}, true
 		}
-		// PCS Lab -> D50 XYZ -> D65 sRGB.
 		var L, a, b float64
-		if p.a2b0.isMAB {
-			// ICC v4 Lab PCS encoding: L* in [0, 100], a*/b* in [-128, +127].
-			L = out[0] * 100.0
-			a = out[1]*255.0 - 128.0
-			b = out[2]*255.0 - 128.0
-		} else if p.a2b0.is8Bit {
-			// mft1 8-bit Lab encoding.
+		if lut.isMAB || lut.is8Bit {
 			L = out[0] * 100.0
 			a = out[1]*255.0 - 128.0
 			b = out[2]*255.0 - 128.0
 		} else {
-			// mft2 legacy v2 16-bit Lab encoding: 0xFF00 = 100.0, 0x8000 = 0.0.
 			L = out[0] * (65535.0 / 65280.0) * 100.0
 			a = out[1]*(65535.0/256.0) - 128.0
 			b = out[2]*(65535.0/256.0) - 128.0
 		}
-		return xyzD50ToSRGB(labToXYZ(L, a, b, whiteD50))
+		return labToXYZ(L, a, b, whiteD50), true
 	}
-	return componentsToRGB(v, [3]float64{})
+	if p.hasGrayTRC && len(v) >= 1 {
+		y := p.kTRC.eval(v[0])
+		return [3]float64{whiteD50[0] * y, whiteD50[1] * y, whiteD50[2] * y}, true
+	}
+	if p.hasRGBMatrix && len(v) >= 3 {
+		lin := [3]float64{p.rTRC.eval(v[0]), p.gTRC.eval(v[1]), p.bTRC.eval(v[2])}
+		return mat3MulVec(p.rgbMatrix, lin), true
+	}
+	return [3]float64{}, false
+}
+
+func (p *iccColorProfile) selectLUT(intent Name) *iccLUT {
+	switch intent {
+	case "Perceptual":
+		if p.a2b0 != nil {
+			return p.a2b0
+		}
+		if p.a2b1 != nil {
+			return p.a2b1
+		}
+		return p.a2b2
+	case "Saturation":
+		if p.a2b2 != nil {
+			return p.a2b2
+		}
+		if p.a2b0 != nil {
+			return p.a2b0
+		}
+		return p.a2b1
+	default: // RelativeColorimetric, AbsoluteColorimetric, or unset
+		if p.a2b1 != nil {
+			return p.a2b1
+		}
+		if p.a2b0 != nil {
+			return p.a2b0
+		}
+		return p.a2b2
+	}
+}
+
+// toRGB converts device-space components (in [0, 1]) to sRGB [0, 1] using the
+// default RelativeColorimetric rendering intent.
+func (p *iccColorProfile) toRGB(v []float64) [3]float64 {
+	return p.toRGBWithIntent(v, "RelativeColorimetric")
+}
+
+// toRGBWithIntent converts device-space components (in [0, 1]) to sRGB [0, 1],
+// selecting A2B0/A2B1/A2B2 by rendering intent and applying media white-point
+// scaling for AbsoluteColorimetric (ICC.1 Annex D.3).
+func (p *iccColorProfile) toRGBWithIntent(v []float64, intent Name) [3]float64 {
+	return p.toRGBWithOptions(v, intent, "")
+}
+
+// toRGBWithOptions converts device-space components to sRGB [0, 1] applying
+// rendering intent selection, AbsoluteColorimetric media-white scaling, and
+// ISO 18619 Black Point Compensation when bpc == "ON" (ISO 32000-2 §8.6.5.9).
+func (p *iccColorProfile) toRGBWithOptions(v []float64, intent, bpc Name) [3]float64 {
+	xyz, ok := p.evalPCSXYZ(v, intent)
+	if !ok {
+		rgb := componentsToRGB(v, [3]float64{})
+		return [3]float64{iccClamp01(rgb[0]), iccClamp01(rgb[1]), iccClamp01(rgb[2])}
+	}
+	if intent == "AbsoluteColorimetric" && p.hasMediaWhite {
+		xyz[0] *= p.mediaWhite[0] / whiteD50[0]
+		xyz[1] *= p.mediaWhite[1] / whiteD50[1]
+		xyz[2] *= p.mediaWhite[2] / whiteD50[2]
+	} else if bpc == "ON" && p.hasBlackPoint && p.blackPoint[1] > 1e-6 && p.blackPoint[1] < 0.5 {
+		// ISO 18619 linear XYZ scaling mapping source black point to PCS 0 while
+		// holding D50 white point fixed (target sRGB black point is [0, 0, 0]).
+		for j := 0; j < 3; j++ {
+			denom := whiteD50[j] - p.blackPoint[j]
+			if denom > 1e-6 {
+				v := (xyz[j] - p.blackPoint[j]) * (whiteD50[j] / denom)
+				if v < 0 {
+					v = 0
+				}
+				xyz[j] = v
+			}
+		}
+	}
+	return xyzD50ToSRGB(xyz)
 }
 
 func s15Fixed16(b []byte) float64 {
@@ -535,25 +747,31 @@ func parseICCCurve(b []byte) (*iccCurve, error) {
 	return nil, errInvalidICC
 }
 
-// maxICCCLUTSamples caps memory spent on any single LUT tag.
-const maxICCCLUTSamples = 4 << 20
+// maxICCCLUTSamples caps samples in any single LUT tag (standard 17^4*3 CMYK
+// CLUTs have 250,563 samples; 33^3*3 RGB CLUTs have 107,811).
+// maxICCProfileCLUTSamples caps cumulative samples across distinct LUT tags in
+// a single ICC profile.
+const (
+	maxICCCLUTSamples        = 512 << 10
+	maxICCProfileCLUTSamples = 768 << 10
+)
 
-func parseICCLUT(b []byte) (*iccLUT, error) {
+func parseICCLUT(b []byte, inputIsXYZ bool, maxSamples int) (*iccLUT, error) {
 	if len(b) < 12 {
 		return nil, errInvalidICC
 	}
 	switch string(b[0:4]) {
 	case "mft1":
-		return parseICCMFT(b, true)
+		return parseICCMFT(b, true, inputIsXYZ, maxSamples)
 	case "mft2":
-		return parseICCMFT(b, false)
+		return parseICCMFT(b, false, inputIsXYZ, maxSamples)
 	case "mAB ":
-		return parseICCMAB(b)
+		return parseICCMABLimit(b, maxSamples)
 	}
 	return nil, errInvalidICC
 }
 
-func parseICCMFT(b []byte, is8 bool) (*iccLUT, error) {
+func parseICCMFT(b []byte, is8 bool, inputIsXYZ bool, maxSamples int) (*iccLUT, error) {
 	minHdr := 48
 	if !is8 {
 		minHdr = 52
@@ -577,6 +795,11 @@ func parseICCMFT(b []byte, is8 bool) (*iccLUT, error) {
 	for i := 0; i < 9; i++ {
 		lut.matrix[i] = s15Fixed16(b[12+i*4 : 16+i*4])
 	}
+	// Per ICC.1:2001-04 §6.5.7-6.5.8, the 3x3 matrix applies only when the
+	// input colour space is XYZ.
+	if inputIsXYZ && inCh == 3 && !isIdentityMat3(lut.matrix) {
+		lut.hasMatrix = true
+	}
 	for i := 0; i < inCh; i++ {
 		lut.grid[i] = gridPts
 	}
@@ -597,7 +820,7 @@ func parseICCMFT(b []byte, is8 bool) (*iccLUT, error) {
 		clutPts *= gridPts
 	}
 	clutSamples := clutPts * outCh
-	if clutSamples > maxICCCLUTSamples {
+	if clutSamples > maxSamples || clutSamples > maxICCCLUTSamples {
 		return nil, errInvalidICC
 	}
 
@@ -632,9 +855,16 @@ func parseICCMFT(b []byte, is8 bool) (*iccLUT, error) {
 		lut.aCurves[c] = &iccCurve{kind: iccCurveTable, table: tbl}
 	}
 
-	lut.clut = make([]float64, clutSamples)
-	for i := 0; i < clutSamples; i++ {
-		lut.clut[i] = readVal()
+	if is8 {
+		lut.clut8 = make([]uint8, clutSamples)
+		copy(lut.clut8, b[pos:pos+clutSamples])
+		pos += clutSamples
+	} else {
+		lut.clut16 = make([]uint16, clutSamples)
+		for i := 0; i < clutSamples; i++ {
+			lut.clut16[i] = binary.BigEndian.Uint16(b[pos : pos+2])
+			pos += 2
+		}
 	}
 
 	lut.bCurves = make([]*iccCurve, outCh)
@@ -650,7 +880,14 @@ func parseICCMFT(b []byte, is8 bool) (*iccLUT, error) {
 	return lut, nil
 }
 
+// parseICCMAB parses an mAB tag under the per-tag CLUT sample cap alone.
 func parseICCMAB(b []byte) (*iccLUT, error) {
+	return parseICCMABLimit(b, maxICCCLUTSamples)
+}
+
+// parseICCMABLimit parses an mAB tag whose CLUT may hold at most
+// maxSamples samples (the profile's remaining budget).
+func parseICCMABLimit(b []byte, maxSamples int) (*iccLUT, error) {
 	if len(b) < 32 {
 		return nil, errInvalidICC
 	}
@@ -758,21 +995,20 @@ func parseICCMAB(b []byte) (*iccLUT, error) {
 			return nil, errInvalidICC
 		}
 		clutSamples := clutPts * outCh
-		if clutSamples > maxICCCLUTSamples {
+		if clutSamples > maxSamples || clutSamples > maxICCCLUTSamples {
 			return nil, errInvalidICC
 		}
 		dataStart := clutOff + 20
 		if clutSamples*int(prec) > len(b)-dataStart {
 			return nil, errInvalidICC
 		}
-		lut.clut = make([]float64, clutSamples)
 		if prec == 1 {
-			for i := 0; i < clutSamples; i++ {
-				lut.clut[i] = float64(b[dataStart+i]) / 255.0
-			}
+			lut.clut8 = make([]uint8, clutSamples)
+			copy(lut.clut8, b[dataStart:dataStart+clutSamples])
 		} else {
+			lut.clut16 = make([]uint16, clutSamples)
 			for i := 0; i < clutSamples; i++ {
-				lut.clut[i] = float64(binary.BigEndian.Uint16(b[dataStart+i*2:dataStart+i*2+2])) / 65535.0
+				lut.clut16[i] = binary.BigEndian.Uint16(b[dataStart+i*2 : dataStart+i*2+2])
 			}
 		}
 		lut.computeStrides()
@@ -815,16 +1051,26 @@ func (l *iccLUT) computeStrides() {
 // eval evaluates the LUT pipeline from device channels [0..1] to 3 PCS outputs [0..1].
 func (l *iccLUT) eval(in []float64) [3]float64 {
 	var cur [4]float64
-	for i := 0; i < l.inCh; i++ {
-		v := clamp01(in[i])
-		if i < len(l.aCurves) && l.aCurves[i] != nil {
-			v = l.aCurves[i].eval(v)
+	if !l.isMAB && l.hasMatrix && l.inCh == 3 {
+		mv := mat3MulVec(l.matrix, [3]float64{
+			iccClamp01(in[0]),
+			iccClamp01(in[1]),
+			iccClamp01(in[2]),
+		})
+		cur[0], cur[1], cur[2] = iccClamp01(mv[0]), iccClamp01(mv[1]), iccClamp01(mv[2])
+	} else {
+		for i := 0; i < l.inCh; i++ {
+			cur[i] = iccClamp01(in[i])
 		}
-		cur[i] = v
+	}
+	for i := 0; i < l.inCh; i++ {
+		if i < len(l.aCurves) && l.aCurves[i] != nil {
+			cur[i] = l.aCurves[i].eval(cur[i])
+		}
 	}
 
 	var mid [3]float64
-	if len(l.clut) > 0 {
+	if l.clutLen() > 0 {
 		mid = l.interpCLUT(cur[:l.inCh])
 	} else {
 		for i := 0; i < 3 && i < l.inCh; i++ {
@@ -841,9 +1087,9 @@ func (l *iccLUT) eval(in []float64) [3]float64 {
 		if l.hasMatrix {
 			mv := mat3MulVec(l.matrix, mid)
 			mid = [3]float64{
-				clamp01(mv[0] + l.offset[0]),
-				clamp01(mv[1] + l.offset[1]),
-				clamp01(mv[2] + l.offset[2]),
+				iccClamp01(mv[0] + l.offset[0]),
+				iccClamp01(mv[1] + l.offset[1]),
+				iccClamp01(mv[2] + l.offset[2]),
 			}
 		}
 	}
@@ -854,32 +1100,55 @@ func (l *iccLUT) eval(in []float64) [3]float64 {
 		if i < len(l.bCurves) && l.bCurves[i] != nil {
 			v = l.bCurves[i].eval(v)
 		}
-		out[i] = clamp01(v)
+		out[i] = iccClamp01(v)
 	}
 	return out
 }
 
-// interpCLUT performs N-dimensional (1D..4D) multilinear interpolation over l.clut.
+// interpCLUT performs N-dimensional (1D..4D) multilinear interpolation over
+// l.clut8, l.clut16 or l.clut, whichever holds the table.
 func (l *iccLUT) interpCLUT(coords []float64) [3]float64 {
 	var lo, hi [4]int
 	var frac [4]float64
 	for d := 0; d < l.inCh; d++ {
 		maxIdx := l.grid[d] - 1
-		pos := clamp01(coords[d]) * float64(maxIdx)
-		if math.IsNaN(pos) || pos <= 0 {
+		if maxIdx <= 0 {
 			lo[d], hi[d], frac[d] = 0, 0, 0
+			continue
+		}
+		pos := iccClamp01(coords[d]) * float64(maxIdx)
+		if math.IsNaN(pos) || math.IsInf(pos, -1) || pos <= 0 {
+			lo[d], hi[d], frac[d] = 0, 0, 0
+			continue
+		}
+		if math.IsInf(pos, 1) || pos >= float64(maxIdx) {
+			lo[d], hi[d], frac[d] = maxIdx, maxIdx, 0
 			continue
 		}
 		i0 := int(pos)
 		if i0 < 0 {
-			lo[d], hi[d], frac[d] = 0, 0, 0
-		} else if i0 >= maxIdx {
+			i0 = 0
+		}
+		if i0 >= maxIdx {
 			lo[d], hi[d], frac[d] = maxIdx, maxIdx, 0
 		} else {
 			lo[d], hi[d], frac[d] = i0, i0+1, pos-float64(i0)
 		}
 	}
 
+	switch {
+	case len(l.clut8) > 0:
+		return interpCLUTSamples(l, l.clut8, &lo, &hi, &frac, 1.0/255.0)
+	case len(l.clut16) > 0:
+		return interpCLUTSamples(l, l.clut16, &lo, &hi, &frac, 1.0/65535.0)
+	}
+	return interpCLUTSamples(l, l.clut, &lo, &hi, &frac, 1)
+}
+
+// interpCLUTSamples weights the 2^inCh corners of the grid cell found by
+// interpCLUT, reading samples of whichever width the table holds and
+// scaling the sum to [0, 1]. Corners outside the table are skipped.
+func interpCLUTSamples[T uint8 | uint16 | float64](l *iccLUT, samples []T, lo, hi *[4]int, frac *[4]float64, scale float64) [3]float64 {
 	var out [3]float64
 	corners := 1 << uint(l.inCh)
 	for mask := 0; mask < corners; mask++ {
@@ -894,13 +1163,19 @@ func (l *iccLUT) interpCLUT(coords []float64) [3]float64 {
 				idx += lo[d] * l.clutStride[d]
 			}
 		}
-		if w == 0 {
+		if w == 0 || math.IsNaN(w) {
 			continue
 		}
 		base := idx * l.outCh
-		out[0] += w * l.clut[base+0]
-		out[1] += w * l.clut[base+1]
-		out[2] += w * l.clut[base+2]
+		if base < 0 || base+2 >= len(samples) {
+			continue
+		}
+		out[0] += w * float64(samples[base+0])
+		out[1] += w * float64(samples[base+1])
+		out[2] += w * float64(samples[base+2])
 	}
+	out[0] *= scale
+	out[1] *= scale
+	out[2] *= scale
 	return out
 }

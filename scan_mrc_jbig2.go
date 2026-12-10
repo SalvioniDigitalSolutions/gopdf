@@ -67,7 +67,7 @@ func encodeJBIG2Generic(mask []byte, w, h int) ([]byte, error) {
 	// Byte 16: flags = 0x01 (eventually lossless, default pixel = 0 white, OR).
 	pageInfo[16] = 0x01
 	// Bytes 17..18: striping info = 0 (not striped).
-	writeJBIG2Segment(&out, 0, 48, 1, pageInfo[:])
+	writeJBIG2Segment(&out, 0, 48, pageInfo[:])
 
 	// Segment 1: Immediate Lossless Generic Region Segment (type 39, §7.4.6).
 	regPayload := make([]byte, 18, 18+2*len(jbig2MaskAT)+len(coded))
@@ -82,7 +82,7 @@ func encodeJBIG2Generic(mask []byte, w, h int) ([]byte, error) {
 		regPayload = append(regPayload, byte(int8(a[0])), byte(int8(a[1])))
 	}
 	regPayload = append(regPayload, coded...)
-	writeJBIG2Segment(&out, 1, 39, 1, regPayload)
+	writeJBIG2Segment(&out, 1, 39, regPayload)
 
 	// No end-of-page or end-of-file segment: ISO 32000-1 §7.4.7 says they
 	// shall not be used in a PDF's embedded JBIG2 stream (Poppler reports
@@ -123,21 +123,6 @@ func encodeGenericRegionTPGDON(bm *bitmap, at [][2]int) []byte {
 		}
 	}
 	return enc.flush()
-}
-
-// writeJBIG2Segment appends one JBIG2 segment header (1-byte page association,
-// 0 referred-to segments) followed by payload.
-func writeJBIG2Segment(dst *bytes.Buffer, segNum uint32, kind byte, pageAssoc byte, payload []byte) {
-	var hdr [11]byte
-	binary.BigEndian.PutUint32(hdr[0:4], segNum)
-	hdr[4] = kind & 0x3F // 1-byte page association (bit 6 = 0)
-	hdr[5] = 0x00        // 0 referred-to segments (short form)
-	hdr[6] = pageAssoc
-	binary.BigEndian.PutUint32(hdr[7:11], uint32(len(payload)))
-	dst.Write(hdr[:])
-	if len(payload) > 0 {
-		dst.Write(payload)
-	}
 }
 
 // addJBIG2MaskImage encodes mask (1 byte per pixel: 0 = white, non-zero = black)

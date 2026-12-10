@@ -44,15 +44,24 @@ func TestAuditSignByteRangeValidationAndCoversWholeFile(t *testing.T) {
 	if err := validateByteRange([]byte("0123456789<>end"), []int{0, 10, 12, 3}); err == nil {
 		t.Error("validateByteRange accepted empty hex gap <>")
 	}
-	// Whitespace-padded <hex> gap is valid and decodes identically in signatureBlob.
+	// The gap must be exactly the /Contents hex token: whitespace inside the
+	// unsigned gap is refused (fail closed), and the blob is never taken
+	// from sig["Contents"] instead.
 	data := []byte("0123456789  <ABCD>  end")
-	if err := validateByteRange(data, []int{0, 10, 20, 3}); err != nil {
-		t.Errorf("validateByteRange rejected whitespace-padded hex gap: %v", err)
+	if err := validateByteRange(data, []int{0, 10, 20, 3}); err == nil {
+		t.Error("validateByteRange accepted a whitespace-padded hex gap")
 	}
 	r := &Reader{data: data}
-	blob := r.signatureBlob(Dict{"Contents": String("WRONG")}, []int{0, 10, 20, 3})
-	if !bytes.Equal(blob, []byte{0xAB, 0xCD}) {
-		t.Errorf("signatureBlob with padded gap = %x, want abcd (must not fall back to Contents)", blob)
+	if blob := r.signatureBlob(Dict{"Contents": String("WRONG")}, []int{0, 10, 20, 3}); blob != nil {
+		t.Errorf("signatureBlob with padded gap = %x, want nil (must not fall back to Contents)", blob)
+	}
+	exact := []byte("0123456789<ABCD>end")
+	if err := validateByteRange(exact, []int{0, 10, 16, 3}); err != nil {
+		t.Errorf("validateByteRange rejected an exact hex gap: %v", err)
+	}
+	r = &Reader{data: exact}
+	if blob := r.signatureBlob(Dict{"Contents": String("WRONG")}, []int{0, 10, 16, 3}); !bytes.Equal(blob, []byte{0xAB, 0xCD}) {
+		t.Errorf("signatureBlob with exact gap = %x, want abcd", blob)
 	}
 	// Invalid ByteRange must NOT fall back to sig["Contents"].
 	if blob := r.signatureBlob(Dict{"Contents": String("WRONG")}, []int{0, 10, 20, 999}); blob != nil {
@@ -712,7 +721,7 @@ func TestAuditSerializePackedTailDynamicWidths(t *testing.T) {
 	packed := map[int]int{1: 0}
 	packedNums := []int{1}
 	packedBodies := [][]byte{[]byte("<< /Type /Catalog >>")}
-	if err := doc.writePackedTail(ow, offsets, packed, packedNums, packedBodies, 3, 4, 4, 1, 0, make([]byte, 16)); err != nil {
+	if err := doc.writePackedTail(ow, offsets, packed, packedNums, packedBodies, 3, 4, 4, 1, 0, 0, make([]byte, 16), false); err != nil {
 		t.Fatalf("writePackedTail: %v", err)
 	}
 	out := buf.Bytes()

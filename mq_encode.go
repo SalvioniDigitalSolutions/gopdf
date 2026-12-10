@@ -1,9 +1,10 @@
 package gopdf
 
-// The MQ arithmetic encoder of ITU-T T.88 Annex E (the same coder JPEG
-// 2000 uses), the counterpart of the decoder in image_jbig2.go. The scan
-// converter codes its JBIG2 masks with it, and the JBIG2 tests build
-// their streams with it.
+// The MQ arithmetic encoder of ITU-T T.88 Annex E, which is also the
+// coder of ISO/IEC 15444-1 Annex C, and the counterpart of the decoder in
+// image_jbig2.go. The JBIG2 and JPEG 2000 writers and the scan
+// converter's JBIG2 masks code with it, and the JBIG2 tests build their
+// streams with it.
 //
 // The encoder and the decoder are not mirror images: the encoder
 // propagates a carry through bytes it has already emitted and stuffs a
@@ -105,7 +106,8 @@ func (e *mqEncoder) encode(cx *mqContext, bit int) {
 
 // flush empties the encoder, which needs the remaining bits pushed out
 // and the last byte settled, and ends the data with an 0xFF 0xAC pair,
-// a marker a decoder reads as the end of the coded data.
+// a marker a decoder reads as the end of the coded data (JBIG2
+// termination, ITU-T T.88 Annex E.3.7).
 func (e *mqEncoder) flush() []byte {
 	// SETBITS.
 	temp := e.c + e.a
@@ -121,5 +123,22 @@ func (e *mqEncoder) flush() []byte {
 		e.out = append(e.out, 0xFF)
 	}
 	e.out = append(e.out, 0xAC)
+	return e.out
+}
+
+// flushJPX empties the encoder with JPEG 2000 default termination (ISO/IEC 15444-1 Annex D.4.1).
+func (e *mqEncoder) flushJPX() []byte {
+	temp := e.c + e.a
+	e.c |= 0xFFFF
+	if e.c >= temp {
+		e.c -= 0x8000
+	}
+	e.c <<= uint(e.ct)
+	e.byteOut()
+	e.c <<= uint(e.ct)
+	e.byteOut()
+	if len(e.out) > 0 && e.out[len(e.out)-1] == 0xFF {
+		e.out = e.out[:len(e.out)-1]
+	}
 	return e.out
 }

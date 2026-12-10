@@ -53,6 +53,30 @@ func (rw *rewriter) object(num int) (any, error) {
 	return rw.r.object(num)
 }
 
+// refIsLive reports whether ref points to an active object that should be kept
+// during rewriting: matching the source xref's in-use entry and generation
+// number per ISO 32000-1 §7.3.10, or targeting a newly created gen-0 object in
+// rw.replace.
+func (rw *rewriter) refIsLive(ref Ref) bool {
+	if ref.Num <= 0 || rw.drop[ref.Num] {
+		return false
+	}
+	if rw.r != nil {
+		if entry, exists := rw.r.xref[ref.Num]; exists {
+			if entry.inObjStm {
+				return ref.Gen == 0
+			}
+			if entry.offset >= 0 {
+				return ref.Gen == entry.gen
+			}
+			_, replaced := rw.replace[ref.Num]
+			return replaced && ref.Gen == 0
+		}
+	}
+	_, replaced := rw.replace[ref.Num]
+	return replaced && ref.Gen == 0
+}
+
 // reachable collects every object number the document still refers to,
 // starting from the catalog. Substitutions are followed rather than the
 // originals, so a reference a redaction removed does not keep its target
@@ -71,7 +95,7 @@ func (rw *rewriter) reachable(roots []any) (map[int]bool, error) {
 		}
 		switch t := v.(type) {
 		case Ref:
-			if seen[t.Num] || rw.drop[t.Num] {
+			if !rw.refIsLive(t) || seen[t.Num] {
 				return nil
 			}
 			seen[t.Num] = true
@@ -145,7 +169,12 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 	// A comment of high bytes marks the file as binary for transfer tools.
 	ow.Write([]byte{'%', 0xE2, 0xE3, 0xCF, 0xD3, '\n'})
 
-	ctx := &writeCtx{refsAreLiteral: true, exactReals: true}
+	ctx := &writeCtx{
+		refsAreLiteral: true,
+		exactReals:     true,
+		zeroRefGen:     true,
+		refValid:       rw.refIsLive,
+	}
 	offsets := make(map[int]int64, len(nums)+1)
 	for _, num := range nums {
 		obj, err := rw.object(num)
@@ -153,8 +182,6 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 			// Write a placeholder so the number stays defined rather
 			// than pointing at nothing.
 			obj = nil
-		} else {
-			obj, _ = normalizeRefGens(obj, 0)
 		}
 		offsets[num] = ow.n
 		ow.obj = num
@@ -169,7 +196,7 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 	newInfoNum := 0
 	if rw.info != nil {
 		newInfoNum = infoRef.Num
-		if !hasInfo || live[infoRef.Num] {
+		if !hasInfo || !rw.refIsLive(infoRef) || live[infoRef.Num] {
 			newInfoNum = maxInt(rw.r.maxObjectNumber(), maxOf(nums)) + 1
 		}
 		offsets[newInfoNum] = ow.n
@@ -209,7 +236,10 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 // version returns the version to stamp on the rewritten file, never
 // lower than the source claimed.
 func (rw *rewriter) version() string {
-	hdr := head(rw.r.data, 1024)
+	// The header may follow leading junk (common readers accept it
+	// anywhere in the first 1024 bytes), so search for it rather than
+	// assume offset 0.
+	hdr := rw.r.headBytes(1024)
 	if idx := bytes.Index(hdr, []byte("%PDF-")); idx >= 0 && idx+8 <= len(hdr) {
 		v := hdr[idx+5 : idx+8]
 		if (v[0] == '1' || v[0] == '2') && v[1] == '.' && v[2] >= '0' && v[2] <= '9' {
@@ -217,60 +247,6 @@ func (rw *rewriter) version() string {
 		}
 	}
 	return "1.7"
-}
-
-// normalizeRefGens returns a copy of v with every indirect reference's
-// generation number reset to 0, matching the generation-0 object headers
-// emitted by a full Rewrite.
-func normalizeRefGens(v any, depth int) (any, bool) {
-	if depth > maxCopyDepth {
-		return v, false
-	}
-	switch t := v.(type) {
-	case Ref:
-		if t.Gen == 0 {
-			return t, false
-		}
-		return Ref{Num: t.Num, Gen: 0}, true
-	case Dict:
-		var out Dict
-		for k, val := range t {
-			nv, changed := normalizeRefGens(val, depth+1)
-			if changed {
-				if out == nil {
-					out = cloneDict(t)
-				}
-				out[k] = nv
-			}
-		}
-		if out != nil {
-			return out, true
-		}
-		return t, false
-	case Array:
-		var out Array
-		for i, elem := range t {
-			ne, changed := normalizeRefGens(elem, depth+1)
-			if changed {
-				if out == nil {
-					out = append(Array(nil), t...)
-				}
-				out[i] = ne
-			}
-		}
-		if out != nil {
-			return out, true
-		}
-		return t, false
-	case *rawStream:
-		nd, changed := normalizeRefGens(t.dict, depth+1)
-		if changed {
-			return &rawStream{dict: nd.(Dict), data: t.data}, true
-		}
-		return t, false
-	default:
-		return v, false
-	}
 }
 
 // writeXref emits a classic cross-reference table. Objects that are gone

@@ -1,6 +1,9 @@
 package gopdf
 
-import "math"
+import (
+	"image"
+	"math"
+)
 
 // Blend modes.
 //
@@ -235,28 +238,71 @@ func setSat(c [3]float64, s float64) [3]float64 {
 
 // blended is blend with a mode applied against what is already there.
 //
+// f is element shape coverage in [0, 1] and q is element opacity in [0, 1].
 // The source colour is replaced by its blend with the backdrop, weighted
 // by how much backdrop there is: over nothing at all a Multiply has
 // nothing to multiply with and paints its own colour, which is what
 // keeps a blended paint on a transparent page from disappearing.
-func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
-	if m == blendNormal {
-		rn.blend(x, y, r, g, b, a)
+func (rn *renderer) blended(x, y int, r, g, b uint8, f, q float64, m blendMode) {
+	f = clamp01(f)
+	q = clamp01(q)
+	if f <= 0 {
 		return
 	}
-	i := rn.dst.PixOffset(x, y)
-	p := rn.dst.Pix
-	backA := float64(p[i+3]) / 255
-	cb := [3]float64{float64(p[i]) / 255, float64(p[i+1]) / 255, float64(p[i+2]) / 255}
+	if rn.knockoutBase == nil && q <= 0 {
+		return
+	}
+	if !image.Pt(x, y).In(rn.dst.Rect) {
+		return // outside a group's surface, which covers all its clip lets through
+	}
+	if rn.blendSpace == "DeviceGray" {
+		// ISO 32000-1 §11.4.7: every colour painted into a DeviceGray
+		// transparency group is converted to luminance before compositing.
+		yLum := uint8(clamp01(0.30*float64(r)/255+0.59*float64(g)/255+0.11*float64(b)/255)*255 + 0.5)
+		r, g, b = yLum, yLum, yLum
+	}
+	if m == blendNormal {
+		rn.blend(x, y, r, g, b, f, q)
+		return
+	}
+	// In a knockout group, every element blends against the group's initial
+	// backdrop (knockoutBase) rather than prior elements in dst (§11.4.6).
+	bp := rn.dst.Pix
+	bi := rn.dst.PixOffset(x, y)
+	if rn.knockoutBase != nil && image.Pt(x, y).In(rn.knockoutBase.Rect) {
+		bp = rn.knockoutBase.Pix
+		bi = rn.knockoutBase.PixOffset(x, y)
+	}
+	backA := float64(bp[bi+3]) / 255
+	cb := [3]float64{float64(bp[bi]) / 255, float64(bp[bi+1]) / 255, float64(bp[bi+2]) / 255}
 	cs := [3]float64{float64(r) / 255, float64(g) / 255, float64(b) / 255}
 
 	var mixed [3]float64
-	if m.separable() {
-		for k := range mixed {
-			mixed[k] = m.apply(cb[k], cs[k])
+	switch rn.blendSpace {
+	case "DeviceGray":
+		// ISO 32000-1 §11.4.7: DeviceGray blending operates in luminance.
+		by := 0.30*cb[0] + 0.59*cb[1] + 0.11*cb[2]
+		sy := 0.30*cs[0] + 0.59*cs[1] + 0.11*cs[2]
+		var my float64
+		if m.separable() {
+			my = m.apply(by, sy)
+		} else {
+			my = m.applyRGB([3]float64{by, by, by}, [3]float64{sy, sy, sy})[0]
 		}
-	} else {
-		mixed = m.applyRGB(cb, cs)
+		mixed = [3]float64{my, my, my}
+	default:
+		// ISO 32000-1 §11.3.5: separable blend modes in subtractive CMYK
+		// compute 1 - B(1 - c_b, 1 - c_s) on subtractive ink components.
+		// Because cb and cs are already additive RGB (1 - CMY), applying
+		// B(cb, cs) directly gives the exact subtractive result without
+		// double-complementing.
+		if m.separable() {
+			for k := range mixed {
+				mixed[k] = m.apply(cb[k], cs[k])
+			}
+		} else {
+			mixed = m.applyRGB(cb, cs)
+		}
 	}
 	// Over nothing at all a blend has nothing to blend with and paints
 	// its own colour, which keeps a blended paint on a transparent page
@@ -266,5 +312,5 @@ func (rn *renderer) blended(x, y int, r, g, b uint8, a float64, m blendMode) {
 		v := (1-backA)*cs[k] + backA*mixed[k]
 		out[k] = uint8(clamp01(v)*255 + 0.5)
 	}
-	rn.blend(x, y, out[0], out[1], out[2], a)
+	rn.blend(x, y, out[0], out[1], out[2], f, q)
 }

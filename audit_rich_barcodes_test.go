@@ -361,7 +361,7 @@ func TestAuditFormsAuthorPDFUAAndValidDAAndRadiosAndChoiceValidation(t *testing.
 			doc.SetInfo(Info{Title: "Accessible Form"})
 			doc.docLang = "en-US"
 			if mode == "PDFUA1" {
-				doc.SetPDFUA(true)
+				doc.SetPDFUA1(true)
 			} else {
 				doc.SetPDFUA2(true)
 			}
@@ -400,7 +400,7 @@ func TestAuditFormsAuthorPDFUAAndValidDAAndRadiosAndChoiceValidation(t *testing.
 
 			r := NewReaderOrFail(t, pdfBytes)
 			if mode == "PDFUA1" {
-				if issues := r.CheckPDFUA(); len(issues) != 0 {
+				if issues := CheckPDFUA(r); len(issues) != 0 {
 					t.Errorf("CheckPDFUA reported issues: %v", issues)
 				}
 			} else {

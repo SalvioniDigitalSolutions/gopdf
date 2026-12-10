@@ -294,7 +294,17 @@ func (fi *fontInfo) buildEncoder() {
 // where the code cannot be written at all.
 func (fi *fontInfo) codeBytes(code uint32) []byte {
 	if fi.cid {
-		return []byte{byte(code >> 8), byte(code)}
+		if fi.cmap != nil {
+			b, ok := fi.cmap.encodeCode(code)
+			if ok {
+				return b
+			}
+			return nil
+		}
+		if code <= 0xFFFF {
+			return []byte{byte(code >> 8), byte(code)}
+		}
+		return nil
 	}
 	if code < 256 {
 		return []byte{byte(code)}
@@ -497,11 +507,13 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 			}
 		}
 	}
-	const maxCID = 65535
-	budget := 1 << 17
+	// Cap cumulative /W and /W2 insertions per font to prevent memory/CPU DoS
+	// from repeated ranges or int64 wraparound at math.MaxInt64 / math.MinInt64.
+	const maxCIDWidthEntries = 65536
+	remEntries := maxCIDWidthEntries
 	if w, ok := r.resolve(desc["W"]).(Array); ok {
 		// /W is a sequence of either "c [w1 w2 ...]" or "cFirst cLast w".
-		for i := 0; i < len(w) && budget > 0; {
+		for i := 0; i < len(w) && remEntries > 0; {
 			start, ok := toInt(r.resolve(w[i]))
 			if !ok || i+1 >= len(w) {
 				break
@@ -509,19 +521,15 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 			switch next := r.resolve(w[i+1]).(type) {
 			case Array:
 				for j, e := range next {
-					if budget <= 0 {
+					if remEntries <= 0 {
 						break
 					}
-					cid := start + j
-					if cid < 0 {
+					if start < 0 || start > 0xFFFF || j > 0xFFFF-start {
 						continue
 					}
-					if cid > maxCID {
-						break
-					}
 					if width, ok := toFloat(r.resolve(e)); ok {
-						fi.widths[uint32(cid)] = width
-						budget--
+						fi.widths[uint32(start+j)] = width
+						remEntries--
 					}
 				}
 				i += 2
@@ -532,19 +540,10 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 					continue
 				}
 				width, ok2 := toFloat(r.resolve(w[i+2]))
-				if ok2 && end >= start {
-					lo, hi := start, end
-					if lo < 0 {
-						lo = 0
-					}
-					if hi > maxCID {
-						hi = maxCID
-					}
-					if hi >= lo && hi-lo <= maxCID {
-						for c := lo; c <= hi && budget > 0; c++ {
-							fi.widths[uint32(c)] = width
-							budget--
-						}
+				if ok2 && start >= 0 && end >= start && end <= 0xFFFF {
+					for c := uint32(start); c <= uint32(end) && remEntries > 0; c++ {
+						fi.widths[c] = width
+						remEntries--
 					}
 				}
 				i += 3
@@ -552,29 +551,25 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 		}
 	}
 	// /W2 is a sequence of either "c [w1y vx vy ...]" or "cFirst cLast w1y vx vy".
-	if w2, ok := r.resolve(desc["W2"]).(Array); ok && budget > 0 {
+	if w2, ok := r.resolve(desc["W2"]).(Array); ok && remEntries > 0 {
 		fi.w2 = make(map[uint32][3]float64)
-		for i := 0; i < len(w2) && budget > 0; {
+		for i := 0; i < len(w2) && remEntries > 0; {
 			start, ok := toInt(r.resolve(w2[i]))
 			if !ok || i+1 >= len(w2) {
 				break
 			}
 			switch next := r.resolve(w2[i+1]).(type) {
 			case Array:
-				for j := 0; j+2 < len(next) && budget > 0; j += 3 {
-					cid := start + j/3
-					if cid < 0 {
+				for j := 0; j+2 < len(next) && remEntries > 0; j += 3 {
+					if start < 0 || start > 0xFFFF || j/3 > 0xFFFF-start {
 						continue
-					}
-					if cid > maxCID {
-						break
 					}
 					w1y, ok1 := toFloat(r.resolve(next[j]))
 					vx, ok2 := toFloat(r.resolve(next[j+1]))
 					vy, ok3 := toFloat(r.resolve(next[j+2]))
 					if ok1 && ok2 && ok3 {
-						fi.w2[uint32(cid)] = [3]float64{w1y, vx, vy}
-						budget--
+						fi.w2[uint32(start+j/3)] = [3]float64{w1y, vx, vy}
+						remEntries--
 					}
 				}
 				i += 2
@@ -587,19 +582,10 @@ func (fi *fontInfo) loadCIDWidths(r *Reader, dict Dict) {
 				w1y, ok2 := toFloat(r.resolve(w2[i+2]))
 				vx, ok3 := toFloat(r.resolve(w2[i+3]))
 				vy, ok4 := toFloat(r.resolve(w2[i+4]))
-				if ok2 && ok3 && ok4 && end >= start {
-					lo, hi := start, end
-					if lo < 0 {
-						lo = 0
-					}
-					if hi > maxCID {
-						hi = maxCID
-					}
-					if hi >= lo && hi-lo <= maxCID {
-						for c := lo; c <= hi && budget > 0; c++ {
-							fi.w2[uint32(c)] = [3]float64{w1y, vx, vy}
-							budget--
-						}
+				if ok2 && ok3 && ok4 && start >= 0 && end >= start && end <= 0xFFFF {
+					for c := uint32(start); c <= uint32(end) && remEntries > 0; c++ {
+						fi.w2[c] = [3]float64{w1y, vx, vy}
+						remEntries--
 					}
 				}
 				i += 5
@@ -618,11 +604,16 @@ func (fi *fontInfo) verticalMetrics(code uint32) (w1y, vx, vy float64) {
 	if m, ok := fi.w2[cid]; ok {
 		return m[0], m[1], m[2]
 	}
-	w0 := fi.defWidth
+	return fi.dw2[1], fi.cidWidth(cid) / 2, fi.dw2[0]
+}
+
+// cidWidth returns the horizontal advance width for a mapped CID (or simple
+// character code when no CMap is attached), in 1/1000 em.
+func (fi *fontInfo) cidWidth(cid uint32) float64 {
 	if w, ok := fi.widths[cid]; ok {
-		w0 = w
+		return w
 	}
-	return fi.dw2[1], w0 / 2, fi.dw2[0]
+	return fi.defWidth
 }
 
 // codeWidth returns the advance width of one character code, in 1/1000 em.
@@ -631,10 +622,7 @@ func (fi *fontInfo) codeWidth(code uint32) float64 {
 	if fi.cmap != nil {
 		cid = fi.cmap.mapCID(code)
 	}
-	if w, ok := fi.widths[cid]; ok {
-		return w
-	}
-	return fi.defWidth
+	return fi.cidWidth(cid)
 }
 
 // codes splits an encoded string into its character codes.

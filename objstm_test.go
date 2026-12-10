@@ -152,10 +152,11 @@ func TestObjectStreamsKeepStreamsOutside(t *testing.T) {
 	}
 }
 
-// TestObjectStreamsIgnoredWhenEncrypted documents the interaction: an
-// encrypted document is written the classic way, because strings inside
-// an object stream are covered by the stream's own encryption.
-func TestObjectStreamsIgnoredWhenEncrypted(t *testing.T) {
+// TestObjectStreamsWithEncryption verifies ISO 32000-1 §7.6.1: an encrypted
+// document with CompressObjects enabled packs eligible objects into an
+// encrypted /ObjStm while keeping the /Encrypt dictionary unencrypted outside
+// any object stream, and round-trips cleanly.
+func TestObjectStreamsWithEncryption(t *testing.T) {
 	doc := New()
 	doc.CompressObjects = true
 	doc.Encrypt("pw", "", AllowAll, AES128)
@@ -164,8 +165,11 @@ func TestObjectStreamsIgnoredWhenEncrypted(t *testing.T) {
 	p.Text(60, 80, "secret")
 
 	out := docBytes(t, doc)
-	if bytes.Contains(out, []byte("/Type /ObjStm")) {
-		t.Error("objects were packed in an encrypted document")
+	if !bytes.Contains(out, []byte("/Type /ObjStm")) {
+		t.Error("expected objects to be packed in an encrypted document")
+	}
+	if !bytes.Contains(out, []byte("/Type /XRef")) {
+		t.Error("expected cross-reference stream in an encrypted object-stream document")
 	}
 	r, err := NewReaderPassword(out, "pw")
 	if err != nil {

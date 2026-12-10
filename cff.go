@@ -129,7 +129,7 @@ func parseCFFDict(data []byte) ([]cffDictEntry, error) {
 	for i := 0; i < len(data); {
 		b := data[i]
 		switch {
-		case b <= 21: // an operator ends the current entry
+		case b <= 24: // an operator ends the current entry (0..21 CFF1; 22..24 CFF2)
 			op := int(b)
 			size := 1
 			if b == 12 {
@@ -381,7 +381,7 @@ func subsetCFF(cff []byte, keep map[uint16]bool, nGlyphs int) ([]byte, error) {
 		}
 		if sub := dictEntry(priv, cffOpSubrs); sub != nil && len(sub.values) == 1 {
 			localSubrsRel = sub.values[0]
-			if localSubrsRel < 0 || localSubrsRel > len(cff)-privOff {
+			if localSubrsRel < len(privateDict) || localSubrsRel > len(cff)-privOff {
 				return nil, errCFF
 			}
 			idx, err := parseCFFIndex(cff, privOff+localSubrsRel)

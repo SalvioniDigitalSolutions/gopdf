@@ -104,11 +104,11 @@ func TestReviewPR3RenderJPXEmptyStretchesAreCounted(t *testing.T) {
 		tile.comps = append(tile.comps, tc())
 	}
 	for _, prog := range []int{2, 3, 4} {
-		d := &jpxDecoder{packetLimit: 500}
+		d := &jpxDecoder{packetSteps: 500}
 		ok := d.readStretch(tile, &jpxBits{}, jpxProgression{prog: prog, res1: 33, comp1: 32, layers: 1})
-		if ok || !d.overBudget {
+		if ok || !d.workOut {
 			t.Errorf("order %d: %d (component, resolution) pairs walked under a limit of 500 "+
-				"without running out (ok=%v, ops=%d)", prog, 32*33, ok, d.packetOps)
+				"without running out (ok=%v, ops=%d)", prog, 32*33, ok, 500-d.packetSteps)
 		}
 	}
 }
@@ -121,7 +121,7 @@ func TestReviewPR3RenderJPXPacketBudgetIsAnError(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxParts, packetLimit: 20}
+	d := &jpxDecoder{tiles: map[int]*jpxTile{}, budget: jpxMaxPartBytes, packetSteps: 20}
 	if err := d.parse(data); err != nil {
 		t.Fatal(err)
 	}

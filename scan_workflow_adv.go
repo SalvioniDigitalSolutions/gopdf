@@ -519,7 +519,10 @@ func reattachScrubbedReportJSON(pdfBytes []byte, scrubbedReport *ScanConvertRepo
 	}
 	specRef := u.AddObject(spec)
 
-	entries := u.currentAttachmentNames()
+	entries, err := u.currentAttachmentNames()
+	if err != nil {
+		return nil, fmt.Errorf("gopdf: reading the attachment tree for report.json: %w", err)
+	}
 	entries = append(entries, nameTreeEntry{key: attName, value: specRef})
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
 	flat := make(Array, 0, len(entries)*2)

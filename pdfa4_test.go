@@ -327,7 +327,14 @@ func TestPDFA4And4fAnd4eConformance(t *testing.T) {
 	buildPDFA4Doc := func(level PDFAConformance, attachJSON bool) []byte {
 		doc := New()
 		doc.SetInfo(Info{Title: "PDF/A-4 Archival Record", Author: "Archivist"})
-		doc.SetPDFA(level)
+		if attachJSON && level == PDFA4 {
+			// The writer refuses an attachment in plain PDF/A-4, so write the
+			// file as 4f and claim plain PDF/A-4 in the XMP below: the checker
+			// must catch it.
+			doc.SetPDFA(PDFA4f)
+		} else {
+			doc.SetPDFA(level)
+		}
 		p := doc.AddPageSize(A4)
 		p.SetFont(font, 12)
 		p.Text(72, 96, "PDF/A-4 ISO 19005-4:2020 compliant page.")
@@ -530,7 +537,7 @@ func TestPDFUA2XMPAndChecker(t *testing.T) {
 		doc := New()
 		doc.SetInfo(Info{Title: "ISO 14289-2 Accessible Report", Author: "Tester"})
 		doc.docLang = "en-US"
-		doc.SetPDFUA(true)
+		doc.SetPDFUA1(true)
 
 		p := doc.AddPageSize(Letter)
 		p.op("/H1 << /MCID 0 >> BDC")
@@ -573,7 +580,7 @@ func TestPDFUA2XMPAndChecker(t *testing.T) {
 		doc.SetInfo(Info{Title: "Dual PDF/A-4 + PDF/UA-2", Author: "Tester"})
 		doc.docLang = "en-US"
 		doc.SetPDFA(PDFA4)
-		doc.SetPDFUA(true)
+		doc.SetPDFUA1(true)
 		p := doc.AddPageSize(A4)
 		p.op("/P << /MCID 0 >> BDC")
 		p.SetFont(font, 12)

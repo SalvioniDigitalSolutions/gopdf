@@ -24,9 +24,10 @@ jobs:
           # Only on Linux: a binary from this toolchain carries no
           # LC_UUID, and current macOS refuses to launch one, so every
           # test binary aborts before it runs a test.
-          - os: ubuntu-latest
+          # Pin ubuntu-24.04 so apt installs Poppler 24.02 deterministically.
+          - os: ubuntu-24.04
             go: '1.22'
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             go: stable
           - os: macos-latest
             go: stable
@@ -43,10 +44,12 @@ jobs:
           check-latest: true
 
       # Several tests measure this package against independent
-      # implementations (Poppler, OpenJPEG, Tesseract, qpdf) and embed real
-      # system fonts. Installing them avoids silent skips across the suite.
-      - name: Install Poppler, OpenJPEG, Tesseract, qpdf and a font
-        if: matrix.os == 'ubuntu-latest'
+      # implementations (Poppler, qpdf, OpenJPEG, Tesseract), and several
+      # others need a real font file to embed. Each is skipped when absent
+      # rather than failing, so installing them is the difference between the
+      # suite running and quietly stepping over its most interesting parts.
+      - name: Install Poppler, qpdf, OpenJPEG, Tesseract and fonts
+        if: matrix.os == 'ubuntu-24.04'
         # A package mirror that stops answering hangs the job until the
         # whole workflow times out, which has happened. Bound it, and try
         # again rather than losing the run to one bad mirror.
@@ -54,8 +57,12 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if sudo apt-get update && sudo apt-get install -y \
-                --no-install-recommends poppler-utils libopenjp2-tools fonts-dejavu-core \
-                tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd qpdf; then
+                --no-install-recommends 'poppler-utils=24.02.*' qpdf libopenjp2-tools fonts-dejavu-core fonts-urw-base35 \
+                tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd; then
+              pdftoppm -v
+              qpdf --version
+              tesseract --version
+              command -v opj_decompress
               exit 0
             fi
             echo "apt attempt $attempt failed; retrying"
@@ -63,14 +70,18 @@ jobs:
           done
           exit 1
 
-      - name: Install Poppler, OpenJPEG, Tesseract and qpdf
+      - name: Install Poppler, qpdf, OpenJPEG and Tesseract
         if: matrix.os == 'macos-latest'
         timeout-minutes: 12
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
           for attempt in 1 2 3; do
-            if brew install poppler openjpeg tesseract qpdf; then
+            if brew install poppler qpdf openjpeg tesseract; then
+              pdftoppm -v
+              qpdf --version
+              tesseract --version
+              command -v opj_decompress
               exit 0
             fi
             echo "brew attempt $attempt failed; retrying"

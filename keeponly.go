@@ -528,7 +528,7 @@ func (k *keeper) viewerPreferences(v any) Dict {
 func (k *keeper) pageTree(rootRef Ref) any {
 	kids := make(Array, 0, len(k.r.pageRefs))
 	for i, num := range k.r.pageRefs {
-		ref := Ref{Num: num}
+		ref := k.r.refFor(num)
 		i := i
 		kept := k.indirect(ref, "page", func(v any) any { return k.page(i, rootRef, v) })
 		if kept == nil {

@@ -76,7 +76,7 @@ func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*i
 		doc.SetPDFA(opts.PDFA)
 	}
 	if opts.PDFUA {
-		doc.SetPDFUA(true)
+		doc.SetPDFUA1(true)
 	}
 	if opts.PDFUA2 {
 		doc.SetPDFUA2(true)

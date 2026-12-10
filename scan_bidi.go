@@ -24,11 +24,11 @@ type arabicForm struct {
 	medial   rune
 }
 
-// arabicForms maps base Unicode Arabic/Persian/Urdu letters to their Unicode
+// scanArabicForms maps base Unicode Arabic/Persian/Urdu letters to their Unicode
 // Presentation Forms-B (U+FE80..U+FEF4) and Forms-A (U+FB56..U+FBFF) glyphs.
 // A zero entry indicates the letter does not join on that side (e.g. non-joining
 // Hamza has only isolated; right-joining letters have only isolated and final).
-var arabicForms = map[rune]arabicForm{
+var scanArabicForms = map[rune]arabicForm{
 	// Standard Arabic letters U+0621..U+064A (excluding U+0640 Tatweel, handled as join-causing).
 	0x0621: {0xFE80, 0, 0, 0},                // ء HAMZA (U)
 	0x0622: {0xFE81, 0xFE82, 0, 0},           // آ ALEF WITH MADDA ABOVE (R)
@@ -88,9 +88,9 @@ type lamAlefPair struct {
 	final    rune
 }
 
-// lamAlefLigatures maps the Alef variant following U+0644 LAM to the mandatory
+// scanLamAlefLigatures maps the Alef variant following U+0644 LAM to the mandatory
 // Unicode Presentation Forms-B Lam-Alef ligature (isolated and final forms).
-var lamAlefLigatures = map[rune]lamAlefPair{
+var scanLamAlefLigatures = map[rune]lamAlefPair{
 	0x0622: {0xFEF5, 0xFEF6}, // لآ LAM WITH ALEF WITH MADDA ABOVE
 	0x0623: {0xFEF7, 0xFEF8}, // لأ LAM WITH ALEF WITH HAMZA ABOVE
 	0x0625: {0xFEF9, 0xFEFA}, // لإ LAM WITH ALEF WITH HAMZA BELOW
@@ -104,13 +104,13 @@ var precomputedArabicShapingRunes = func() []rune {
 			seen[r] = true
 		}
 	}
-	for _, f := range arabicForms {
+	for _, f := range scanArabicForms {
 		add(f.isolated)
 		add(f.final)
 		add(f.initial)
 		add(f.medial)
 	}
-	for _, l := range lamAlefLigatures {
+	for _, l := range scanLamAlefLigatures {
 		add(l.isolated)
 		add(l.final)
 	}
@@ -130,10 +130,10 @@ func arabicShapingRunes() []rune {
 	return out
 }
 
-// isArabicTransparent reports whether r is a combining mark that is
+// scanIsArabicTransparent reports whether r is a combining mark that is
 // transparent to Arabic contextual joining (harakat / tashkeel / Qur'anic
 // marks, including U+064B..U+065F and U+0670).
-func isArabicTransparent(r rune) bool {
+func scanIsArabicTransparent(r rune) bool {
 	return (r >= 0x064B && r <= 0x065F) ||
 		r == 0x0670 ||
 		(r >= 0x0610 && r <= 0x061A) ||
@@ -147,7 +147,7 @@ func arabicCanJoinLeft(r rune) bool {
 	if r == 0x0640 || r == 0x200D { // Tatweel / ZWJ (join-causing)
 		return true
 	}
-	f, ok := arabicForms[r]
+	f, ok := scanArabicForms[r]
 	return ok && f.initial != 0
 }
 
@@ -155,7 +155,7 @@ func arabicCanJoinRight(r rune) bool {
 	if r == 0x0640 || r == 0x200D { // Tatweel / ZWJ (join-causing)
 		return true
 	}
-	f, ok := arabicForms[r]
+	f, ok := scanArabicForms[r]
 	return ok && f.final != 0
 }
 
@@ -177,7 +177,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 	// Fast path: if no rune is in the Arabic shaping range, return unchanged.
 	hasArabic := false
 	for _, r := range runes {
-		if _, ok := arabicForms[r]; ok {
+		if _, ok := scanArabicForms[r]; ok {
 			hasArabic = true
 			break
 		}
@@ -188,7 +188,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 
 	prevBase := func(i int) rune {
 		for j := i - 1; j >= 0; j-- {
-			if !isArabicTransparent(runes[j]) {
+			if !scanIsArabicTransparent(runes[j]) {
 				return runes[j]
 			}
 		}
@@ -196,7 +196,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 	}
 	nextBaseIdx := func(i int) int {
 		for j := i + 1; j < n; j++ {
-			if !isArabicTransparent(runes[j]) {
+			if !scanIsArabicTransparent(runes[j]) {
 				return j
 			}
 		}
@@ -214,7 +214,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 	}
 
 	shapeSingle := func(r rune, joinPrev, joinNext bool) rune {
-		f, ok := arabicForms[r]
+		f, ok := scanArabicForms[r]
 		if !ok {
 			return r
 		}
@@ -240,7 +240,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 		if r == 0x200C || r == 0x200D {
 			continue
 		}
-		if isArabicTransparent(r) {
+		if scanIsArabicTransparent(r) {
 			out = append(out, r)
 			continue
 		}
@@ -252,7 +252,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 		// Mandatory Lam-Alef ligature (even across intervening transparent marks).
 		if r == 0x0644 {
 			if nextIdx := nextBaseIdx(i); nextIdx >= 0 {
-				if lig, ok := lamAlefLigatures[runes[nextIdx]]; ok {
+				if lig, ok := scanLamAlefLigatures[runes[nextIdx]]; ok {
 					joinPrev := arabicCanJoinLeft(prevBase(i))
 					chosen := lig.isolated
 					if joinPrev {
@@ -280,7 +280,7 @@ func shapeArabicWithFallback(s string, fontHasRune func(rune) bool) string {
 			}
 		}
 
-		f, ok := arabicForms[r]
+		f, ok := scanArabicForms[r]
 		if !ok {
 			out = append(out, r)
 			continue
@@ -314,7 +314,7 @@ func isStrongRTLRune(r rune) bool {
 		if r == 0x060C || r == 0x060B || r == 0x061B || r == 0x061F {
 			return false // punctuation / currency
 		}
-		return !isArabicTransparent(r) && !unicode.Is(unicode.Mn, r) && !unicode.Is(unicode.Cf, r)
+		return !scanIsArabicTransparent(r) && !unicode.Is(unicode.Mn, r) && !unicode.Is(unicode.Cf, r)
 	case (r >= 0x0700 && r <= 0x07BF) || (r >= 0x07C0 && r <= 0x07FF) ||
 		(r >= 0x0870 && r <= 0x08FF):
 		return !unicode.Is(unicode.Mn, r) && !unicode.Is(unicode.Me, r)
@@ -365,21 +365,21 @@ func mirrorRTLBracket(r rune) rune {
 	}
 }
 
-type bidiClass uint8
+type scanBidiClass uint8
 
 const (
-	bidiN  bidiClass = iota // Neutral / whitespace / punctuation / brackets
-	bidiL                   // Strong Left-to-Right (Latin, Greek, Cyrillic, CJK, etc.)
-	bidiR                   // Strong Right-to-Left (Hebrew, etc.)
-	bidiAL                  // Arabic Letter (strong RTL, influences European numbers)
-	bidiEN                  // European Number (0-9, Extended Arabic-Indic digits)
-	bidiAN                  // Arabic Number (U+0660..U+0669)
-	bidiES                  // European Number Separator (+, -)
-	bidiET                  // European Number Terminator ($, %, #, €, £, ¥, °)
-	bidiCS                  // Common Number Separator (., ,, :, /)
+	bidiN  scanBidiClass = iota // Neutral / whitespace / punctuation / brackets
+	bidiL                       // Strong Left-to-Right (Latin, Greek, Cyrillic, CJK, etc.)
+	bidiR                       // Strong Right-to-Left (Hebrew, etc.)
+	bidiAL                      // Arabic Letter (strong RTL, influences European numbers)
+	bidiEN                      // European Number (0-9, Extended Arabic-Indic digits)
+	bidiAN                      // Arabic Number (U+0660..U+0669)
+	bidiES                      // European Number Separator (+, -)
+	bidiET                      // European Number Terminator ($, %, #, €, £, ¥, °)
+	bidiCS                      // Common Number Separator (., ,, :, /)
 )
 
-func classifyBidiRune(r rune) bidiClass {
+func classifyBidiRune(r rune) scanBidiClass {
 	if isStrongRTLRune(r) {
 		if (r >= 0x0600 && r <= 0x06FF) ||
 			(r >= 0x0750 && r <= 0x077F) ||
@@ -411,7 +411,7 @@ func classifyBidiRune(r rune) bidiClass {
 
 type bidiCluster struct {
 	runes []rune
-	class bidiClass
+	class scanBidiClass
 	level int
 }
 
@@ -437,7 +437,7 @@ func shapeVisualRTLText(s string, fontHasRune func(rune) bool) (visual string, i
 	raw := []rune(shaped)
 	clusters := make([]bidiCluster, 0, len(raw))
 	for _, r := range raw {
-		isMark := isArabicTransparent(r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
+		isMark := scanIsArabicTransparent(r) || unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r)
 		if isMark && len(clusters) > 0 {
 			last := &clusters[len(clusters)-1]
 			last.runes = append(last.runes, r)
@@ -544,7 +544,7 @@ baseFound:
 	if baseLevel == 1 {
 		embedDir = bidiR
 	}
-	neutralSide := func(c bidiClass) bidiClass {
+	neutralSide := func(c scanBidiClass) scanBidiClass {
 		if c == bidiEN || c == bidiAN {
 			return bidiR
 		}

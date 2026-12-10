@@ -532,7 +532,7 @@ func TestCLIV3PDFUAImageInputOfficeAndWatchMode(t *testing.T) {
 	if issues := r.CheckPDFA(gopdf.PDFA2u); len(issues) > 0 {
 		t.Errorf("CLI PDF/A-2u issues: %v", issues)
 	}
-	if issues := r.CheckPDFUA(); len(issues) > 0 {
+	if issues := gopdf.CheckPDFUA(r); len(issues) > 0 {
 		t.Errorf("CLI PDF/UA-1 issues: %v", issues)
 	}
 

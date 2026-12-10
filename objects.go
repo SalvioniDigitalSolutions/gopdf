@@ -161,7 +161,7 @@ func (r *Reader) PageRef(index int) (Ref, bool) {
 	if !ok {
 		return Ref{}, false
 	}
-	return Ref{Num: num}, true
+	return r.refFor(num), true
 }
 
 // InheritedPageValue looks a key up on a page and then on its ancestors
@@ -194,7 +194,7 @@ func (r *Reader) Objects() []Ref {
 		if !e.inObjStm && e.offset < 0 {
 			continue // a freed entry names no object
 		}
-		out = append(out, Ref{Num: num})
+		out = append(out, r.refFor(num))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Num < out[j].Num })
 	return out

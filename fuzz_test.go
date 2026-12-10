@@ -16,33 +16,14 @@ func FuzzParseTTF(f *testing.F) {
 	f.Add([]byte("\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
 	f.Add([]byte("ttcf\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x00\x0c"))
 	f.Add([]byte("OTTO\x00\x00\x00\x00\x00\x00\x00\x00"))
-	// A CFF-based OpenType font exercises the charstring interpreter that
-	// decides which subroutines a subset still needs.
-	if data, err := os.ReadFile("/System/Library/Fonts/Supplemental/STIXGeneral.otf"); err == nil {
-		if full, err := parseTTF(data); err == nil {
-			used := map[uint16]bool{}
-			for _, r := range "Hand" {
-				used[full.cmap[r]] = true
-			}
-			if small, err := full.subset(used); err == nil {
-				f.Add(small)
-			}
-		}
+	// Seed with a clean synthetic minimal TrueType font so the mutator
+	// reaches parsing, measurement, and subsetting deterministically on
+	// every platform without embedding proprietary system fonts.
+	if synth := buildFuzzMinimalTTF(); len(synth) > 0 {
+		f.Add(synth)
 	}
-
-	// Seed with a small valid font — a subset of a system font — so the
-	// mutator reaches the success path without megabyte-sized inputs.
-	if data, err := os.ReadFile("/System/Library/Fonts/Supplemental/Arial.ttf"); err == nil {
-		f.Add(data[:2048])
-		if full, err := parseTTF(data); err == nil {
-			used := make(map[uint16]bool)
-			for _, r := range "ABCabc012" {
-				used[full.cmap[r]] = true
-			}
-			if small, err := full.subset(used); err == nil {
-				f.Add(small)
-			}
-		}
+	if synthOTF := buildFuzzMinimalOTF(); len(synthOTF) > 0 {
+		f.Add(synthOTF)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 1<<20 {
@@ -186,12 +167,8 @@ func FuzzParseCFF(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{1, 0, 4, 1})             // a bare, plausible header
 	f.Add([]byte{1, 0, 4, 4, 0, 0, 0, 0}) // and one with an empty index
-	if data, err := os.ReadFile("/System/Library/Fonts/Supplemental/STIXGeneral.otf"); err == nil {
-		if ttf, err := parseTTF(data); err == nil {
-			if cff, ok := ttf.tables["CFF "]; ok {
-				f.Add(cff)
-			}
-		}
+	if cff := buildFuzzMinimalCFF(); len(cff) > 0 {
+		f.Add(cff)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		out, err := parseCFFOutlines(data)
@@ -267,9 +244,9 @@ func FuzzFilters(f *testing.F) {
 		// The predictors read their configuration from the document, so
 		// a few plausible shapes are tried against the same bytes.
 		for _, parm := range []Dict{
-			{"Predictor": 12, "Columns": 4},
-			{"Predictor": 15, "Columns": 1, "Colors": 3},
-			{"Predictor": 2, "Columns": 8, "BitsPerComponent": 4},
+			{"Predictor": int64(12), "Columns": int64(4)},
+			{"Predictor": int64(15), "Columns": int64(1), "Colors": int64(3)},
+			{"Predictor": int64(2), "Columns": int64(8), "BitsPerComponent": int64(4)},
 		} {
 			applyPredictor(data, parm, nil)
 		}
@@ -420,5 +397,195 @@ func FuzzParseICC(f *testing.F) {
 				}
 			}
 		}
+	})
+}
+
+// buildFuzzMinimalTTF builds a small, valid synthetic TrueType font mapping
+// ASCII 'A'..'C' to simple rectangular glyphs so FuzzParseTTF reaches parsing
+// and subsetting without embedding proprietary system fonts.
+func buildFuzzMinimalTTF() []byte {
+	// Format 4 cmap mapping U+0041..U+0043 ('A'..'C') -> GID 1..3.
+	var cmap bytes.Buffer
+	// cmap header: version=0, numTables=1
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16(1))
+	// platformID=3 (Windows), encodingID=1 (Unicode BMP), offset=12
+	binary.Write(&cmap, binary.BigEndian, uint16(3))
+	binary.Write(&cmap, binary.BigEndian, uint16(1))
+	binary.Write(&cmap, binary.BigEndian, uint32(12))
+	// Format 4 subtable: segCount=2 (['A'..'C'] and sentinel 0xFFFF).
+	binary.Write(&cmap, binary.BigEndian, uint16(4))  // format
+	binary.Write(&cmap, binary.BigEndian, uint16(32)) // length
+	binary.Write(&cmap, binary.BigEndian, uint16(0))  // language
+	binary.Write(&cmap, binary.BigEndian, uint16(4))  // segCountX2
+	binary.Write(&cmap, binary.BigEndian, uint16(4))  // searchRange
+	binary.Write(&cmap, binary.BigEndian, uint16(1))  // entrySelector
+	binary.Write(&cmap, binary.BigEndian, uint16(0))  // rangeShift
+	binary.Write(&cmap, binary.BigEndian, uint16('C'))
+	binary.Write(&cmap, binary.BigEndian, uint16(0xFFFF))
+	binary.Write(&cmap, binary.BigEndian, uint16(0)) // reservedPad
+	binary.Write(&cmap, binary.BigEndian, uint16('A'))
+	binary.Write(&cmap, binary.BigEndian, uint16(0xFFFF))
+	binary.Write(&cmap, binary.BigEndian, int16(1-'A'))
+	binary.Write(&cmap, binary.BigEndian, int16(1))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+
+	head := make([]byte, 54)
+	binary.BigEndian.PutUint32(head[0:], 0x00010000)
+	binary.BigEndian.PutUint16(head[18:], 1000)
+	binary.BigEndian.PutUint16(head[50:], 0) // short loca
+	maxp := make([]byte, 6)
+	binary.BigEndian.PutUint32(maxp[0:], 0x00005000)
+	binary.BigEndian.PutUint16(maxp[4:], 4)
+	hhea := make([]byte, 36)
+	binary.BigEndian.PutUint32(hhea[0:], 0x00010000)
+	binary.BigEndian.PutUint16(hhea[4:], 800)
+	binary.BigEndian.PutUint16(hhea[6:], uint16(65336)) // -200
+	binary.BigEndian.PutUint16(hhea[34:], 4)
+	hmtx := make([]byte, 16)
+	for i := 0; i < 4; i++ {
+		binary.BigEndian.PutUint16(hmtx[i*4:], 500)
+	}
+	// Minimal 1-contour 3-point triangle glyph (24 bytes, padded to 4-byte boundary).
+	glyph := []byte{
+		0, 1, // numberOfContours = 1
+		0, 0, 0, 0, 1, 0, 1, 0, // xMin=0, yMin=0, xMax=256, yMax=256
+		0, 2, // endPtsOfContours[0] = 2 (3 points)
+		0, 0, // instructionLength = 0
+		0x33, 0x33, 0x33, // flags: onCurve + xShort + yShort + xSamePos + ySamePos
+		0, 100, 0, // dx: 0, +100, 0
+		0, 0, 100, // dy: 0, 0, +100
+		0, // pad to 24 bytes (even for short loca)
+	}
+	var glyf bytes.Buffer
+	loca := make([]byte, 5*2)
+	for i := 0; i < 4; i++ {
+		binary.BigEndian.PutUint16(loca[i*2:], uint16(glyf.Len()/2))
+		glyf.Write(glyph)
+	}
+	binary.BigEndian.PutUint16(loca[8:], uint16(glyf.Len()/2))
+	return buildMinimalSFNT(0x00010000, map[string][]byte{
+		"head": head,
+		"maxp": maxp,
+		"hhea": hhea,
+		"hmtx": hmtx,
+		"loca": loca,
+		"glyf": glyf.Bytes(),
+		"cmap": cmap.Bytes(),
+	})
+}
+
+// buildFuzzMinimalCFF builds a valid minimal 2-glyph CFF1 program (.notdef + 'A').
+func buildFuzzMinimalCFF() []byte {
+	cffIndex := func(items [][]byte) []byte {
+		var b bytes.Buffer
+		binary.Write(&b, binary.BigEndian, uint16(len(items)))
+		if len(items) == 0 {
+			return b.Bytes()
+		}
+		b.WriteByte(1) // offSize = 1
+		off := byte(1)
+		b.WriteByte(off)
+		for _, it := range items {
+			off += byte(len(it))
+			b.WriteByte(off)
+		}
+		for _, it := range items {
+			b.Write(it)
+		}
+		return b.Bytes()
+	}
+	cffInt := func(v int) []byte {
+		if v >= -107 && v <= 107 {
+			return []byte{byte(v + 139)}
+		}
+		return []byte{28, byte(v >> 8), byte(v)}
+	}
+	header := []byte{1, 0, 4, 1}
+	nameIdx := cffIndex([][]byte{[]byte("FuzzCFF")})
+	stringIdx := cffIndex(nil)
+	gsubrIdx := cffIndex(nil)
+	// Two minimal Type 2 charstrings (endchar = 14).
+	csIdx := cffIndex([][]byte{{14}, {14}})
+	charset := []byte{0, 0, 34} // format 0: GID 1 -> SID 34 ('A')
+	privDict := []byte{139, 20} // defaultWidthX = 0
+	// Two-pass Top DICT with exact offsets for charset(15), CharStrings(17), Private(18).
+	buildTop := func(csOff, chOff, pOff int) []byte {
+		var td bytes.Buffer
+		td.Write(cffInt(chOff))
+		td.WriteByte(15)
+		td.Write(cffInt(csOff))
+		td.WriteByte(17)
+		td.Write(cffInt(len(privDict)))
+		td.Write(cffInt(pOff))
+		td.WriteByte(18)
+		return cffIndex([][]byte{td.Bytes()})
+	}
+	topIdx := buildTop(100, 100, 100)
+	for pass := 0; pass < 3; pass++ {
+		base := len(header) + len(nameIdx) + len(topIdx) + len(stringIdx) + len(gsubrIdx)
+		chOff := base
+		csOff := chOff + len(charset)
+		pOff := csOff + len(csIdx)
+		topIdx = buildTop(csOff, chOff, pOff)
+	}
+	var out bytes.Buffer
+	out.Write(header)
+	out.Write(nameIdx)
+	out.Write(topIdx)
+	out.Write(stringIdx)
+	out.Write(gsubrIdx)
+	out.Write(charset)
+	out.Write(csIdx)
+	out.Write(privDict)
+	return out.Bytes()
+}
+
+// buildFuzzMinimalOTF wraps buildFuzzMinimalCFF into a minimal valid 'OTTO' OTF.
+func buildFuzzMinimalOTF() []byte {
+	head := make([]byte, 54)
+	binary.BigEndian.PutUint32(head[0:], 0x00010000)
+	binary.BigEndian.PutUint16(head[18:], 1000)
+	maxp := make([]byte, 6)
+	binary.BigEndian.PutUint32(maxp[0:], 0x00005000)
+	binary.BigEndian.PutUint16(maxp[4:], 2)
+	hhea := make([]byte, 36)
+	binary.BigEndian.PutUint32(hhea[0:], 0x00010000)
+	binary.BigEndian.PutUint16(hhea[4:], 800)
+	binary.BigEndian.PutUint16(hhea[6:], uint16(65336)) // -200
+	binary.BigEndian.PutUint16(hhea[34:], 2)
+	hmtx := make([]byte, 8)
+	binary.BigEndian.PutUint16(hmtx[0:], 500)
+	binary.BigEndian.PutUint16(hmtx[4:], 600)
+	var cmap bytes.Buffer
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16(1))
+	binary.Write(&cmap, binary.BigEndian, uint16(3))
+	binary.Write(&cmap, binary.BigEndian, uint16(1))
+	binary.Write(&cmap, binary.BigEndian, uint32(12))
+	binary.Write(&cmap, binary.BigEndian, uint16(4))
+	binary.Write(&cmap, binary.BigEndian, uint16(32))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16(4))
+	binary.Write(&cmap, binary.BigEndian, uint16(4))
+	binary.Write(&cmap, binary.BigEndian, uint16(1))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16('A'))
+	binary.Write(&cmap, binary.BigEndian, uint16(0xFFFF))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16('A'))
+	binary.Write(&cmap, binary.BigEndian, uint16(0xFFFF))
+	binary.Write(&cmap, binary.BigEndian, int16(1-'A'))
+	binary.Write(&cmap, binary.BigEndian, int16(1))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	binary.Write(&cmap, binary.BigEndian, uint16(0))
+	return buildMinimalSFNT(0x4F54544F, map[string][]byte{
+		"head": head,
+		"maxp": maxp,
+		"hhea": hhea,
+		"hmtx": hmtx,
+		"cmap": cmap.Bytes(),
+		"CFF ": buildFuzzMinimalCFF(),
 	})
 }

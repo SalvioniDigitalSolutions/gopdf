@@ -160,7 +160,7 @@ func TestLinearizeSingleAndMultiPagePDF(t *testing.T) {
 				doc.CompressObjects = compressObjs
 				doc.SetInfo(Info{Title: "Quarterly Fast Web View", Author: "gopdf"})
 				doc.SetPDFA(PDFA3u)
-				doc.SetPDFUA(true)
+				doc.SetPDFUA1(true)
 				doc.docLang = "en-US"
 
 				sharedImg, err := doc.AddImage(makeSolidImg(24, 24, color.NRGBA{30, 100, 200, 255}))

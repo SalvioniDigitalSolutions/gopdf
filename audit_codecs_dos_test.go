@@ -464,7 +464,7 @@ func TestAuditSystemFontsDedupAndWindowsDirs(t *testing.T) {
 func TestAuditSoftMaskDimensionCap(t *testing.T) {
 	base := image.NewNRGBA(image.Rect(0, 0, 65536, 1))
 	mask := image.NewGray(image.Rect(0, 0, 1, 65536))
-	out := applySoftMaskWithMatte(base, mask, nil, nil)
+	out := applySoftMaskWithMatte(base, mask, [3]float64{}, false)
 	if out.Bounds().Dx() != 65536 || out.Bounds().Dy() != 1 {
 		t.Fatalf("applySoftMaskWithMatte bounds = %v, want 65536x1", out.Bounds())
 	}
@@ -922,29 +922,33 @@ func TestAuditWebPAndJPXBombsAndFixes(t *testing.T) {
 		t.Fatal("expected errJPX for 0xFFFFFFFF xsiz in readSIZ")
 	}
 
-	// JPX COD layers cap (> jpxMaxLayers) and POC count cap (> jpxMaxPOC).
+	// JPX COD layer count: ISO 15444-1 allows up to 65535 quality layers, so
+	// 5000 parses; the work they cause is bounded by the packet budget
+	// (readStretch below). POC count cap (> jpxMaxPOC) still applies.
 	codBody := make([]byte, 10)
-	binary.BigEndian.PutUint16(codBody[2:4], 5000) // > jpxMaxLayers (1024)
+	binary.BigEndian.PutUint16(codBody[2:4], 5000)
 	d2 := &jpxDecoder{comps: []jpxComp{{depth: 8, dx: 1, dy: 1}}}
 	d2.main.cod = make([]jpxCoding, 1)
-	if err := d2.readCOD(&d2.main, codBody); err == nil {
-		t.Fatal("expected errJPX for layers=5000")
+	if err := d2.readCOD(&d2.main, codBody); err != nil {
+		t.Fatalf("layers=5000 refused: %v", err)
 	}
 	pocBody := make([]byte, 7*300) // 300 POC entries > jpxMaxPOC (256)
 	if _, err := d2.readPOC(pocBody); err == nil {
 		t.Fatal("expected errJPX for 300 POC entries")
 	}
 
-	// JPX readStretch empty POC loop must terminate promptly via packetLimit.
-	d3 := &jpxDecoder{packetLimit: 500}
+	// JPX readStretch empty POC loop must terminate promptly via the packet budget.
+	d3 := &jpxDecoder{packetSteps: 500}
 	tile := &jpxTile{
 		params: jpxParams{layers: 1000},
 		comps:  []*jpxTileComp{{res: []*jpxRes{{}}}},
 	}
 	start := time.Now()
-	ok := d3.readStretch(tile, &jpxBits{}, jpxProgression{prog: 0, res0: 0, res1: 1, comp0: 0, comp1: 1, layers: 1000})
-	if ok {
-		t.Fatal("expected readStretch to abort when packetLimit exhausted")
+	d3.readStretch(tile, &jpxBits{}, jpxProgression{prog: 0, res0: 0, res1: 1, comp0: 0, comp1: 1, layers: 1000})
+	// Layers no precinct reads are skipped rather than walked, so the 1000
+	// empty layers cost a constant amount of work, far below the budget.
+	if spent := 500 - d3.packetSteps; spent > 16 {
+		t.Fatalf("readStretch over 1000 empty layers spent %d packet steps, want a constant few", spent)
 	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("readStretch took too long: %v", time.Since(start))
@@ -994,8 +998,8 @@ func TestAuditWebPAndJPXBombsAndFixes(t *testing.T) {
 				},
 			},
 		},
-		budget:      1000,
-		packetLimit: 1000,
+		budget:      jpxMaxPartBytes,
+		packetSteps: jpxMaxPacketSteps,
 	}
 	imgClamp, err := dClamp.decode(&jpxImage{alpha: -1})
 	if err != nil {
@@ -1026,7 +1030,7 @@ func TestAuditWebPAndJPXBombsAndFixes(t *testing.T) {
 		width: 1, height: 1,
 		depth: []int{8}, signed: []bool{false},
 		planes:   [][]int32{{0}},
-		palette:  [][]int32{{128}, {128}, {128}},
+		palette:  [][]int64{{128}, {128}, {128}},
 		palDepth: []int{64, 64, 64},
 	}
 	outImg := jBadPal.own(func(c, i int) uint8 { return 0 })

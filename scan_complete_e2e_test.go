@@ -153,7 +153,7 @@ func TestScanConvertPDFAAndPDFUADualCompliance(t *testing.T) {
 	if issues := r2.CheckPDFA(PDFA2u); len(issues) > 0 {
 		t.Fatalf("CheckPDFA(2u) issues: %v", issues)
 	}
-	if issues := r2.CheckPDFUA(); len(issues) > 0 {
+	if issues := CheckPDFUA(r2); len(issues) > 0 {
 		t.Fatalf("CheckPDFUA() issues: %v", issues)
 	}
 	if xmp := r2.XMP(); !strings.Contains(string(xmp.Raw), "pdfaid") || !strings.Contains(string(xmp.Raw), "pdfuaid") {

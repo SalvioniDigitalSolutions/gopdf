@@ -161,26 +161,77 @@ func (r *Reader) PageUserUnit(page int) (float64, error) {
 	return pb.UserUnit, nil
 }
 
+func (b Box) isFinite() bool {
+	return isFiniteFloat(b.LLX) && isFiniteFloat(b.LLY) && isFiniteFloat(b.URX) && isFiniteFloat(b.URY)
+}
+
 // SetCropBox sets the page's /CropBox (visible area when displayed or printed).
-func (p *Page) SetCropBox(b Box) { n := b.Normalized(); p.cropBox = &n }
+func (p *Page) SetCropBox(b Box) {
+	if !b.isFinite() {
+		return
+	}
+	n := b.Normalized()
+	p.cropBox = &n
+}
 
 // SetBleedBox sets the page's /BleedBox (clipping region for production output).
-func (p *Page) SetBleedBox(b Box) { n := b.Normalized(); p.bleedBox = &n }
+func (p *Page) SetBleedBox(b Box) {
+	if !b.isFinite() {
+		return
+	}
+	n := b.Normalized()
+	p.bleedBox = &n
+}
 
 // SetTrimBox sets the page's /TrimBox (intended dimensions of the finished page).
-func (p *Page) SetTrimBox(b Box) { n := b.Normalized(); p.trimBox = &n }
+func (p *Page) SetTrimBox(b Box) {
+	if !b.isFinite() {
+		return
+	}
+	n := b.Normalized()
+	p.trimBox = &n
+}
 
 // SetArtBox sets the page's /ArtBox (extent of the page's meaningful content).
-func (p *Page) SetArtBox(b Box) { n := b.Normalized(); p.artBox = &n }
+func (p *Page) SetArtBox(b Box) {
+	if !b.isFinite() {
+		return
+	}
+	n := b.Normalized()
+	p.artBox = &n
+}
 
 // SetUserUnit sets the page's /UserUnit scaling factor (in multiples of 1/72 inch).
-// Values <= 0 reset to the default (1.0).
+// Non-finite or non-positive values reset to the default (1.0).
 func (p *Page) SetUserUnit(u float64) {
-	if u > 0 {
+	if isFiniteFloat(u) && u > 0 {
 		p.userUnit = u
 	} else {
 		p.userUnit = 0
 	}
+}
+
+// hasInheritedCropBox reports whether any ancestor /Pages node defines /CropBox.
+func (u *Updater) hasInheritedCropBox(pageDict Dict) bool {
+	seen := make(map[Ref]bool)
+	cur := pageDict["Parent"]
+	for depth := 0; cur != nil && depth < 64; depth++ {
+		if ref, ok := cur.(Ref); ok {
+			if seen[ref] {
+				break
+			}
+			seen[ref] = true
+		}
+		pd, ok := u.resolveForEdit(cur).(Dict)
+		if !ok {
+			break
+		}
+		if u.r.mediaBox(u.resolveForEdit(pd["CropBox"])) != nil {
+			return true
+		}
+		cur = pd["Parent"]
+	}
+	return false
 }
 
 // SetPageBoxes updates the boundary boxes and (when positive) UserUnit of
@@ -188,6 +239,22 @@ func (p *Page) SetUserUnit(u float64) {
 func (u *Updater) SetPageBoxes(page int, pb PageBoxes) error {
 	if page < 0 || page >= u.r.NumPages() {
 		return fmt.Errorf("gopdf: page %d out of range", page)
+	}
+	if !pb.MediaBox.isFinite() {
+		return fmt.Errorf("gopdf: MediaBox contains non-finite coordinates")
+	}
+	for name, b := range map[string]*Box{
+		"CropBox":  pb.CropBox,
+		"BleedBox": pb.BleedBox,
+		"TrimBox":  pb.TrimBox,
+		"ArtBox":   pb.ArtBox,
+	} {
+		if b != nil && !b.isFinite() {
+			return fmt.Errorf("gopdf: %s contains non-finite coordinates", name)
+		}
+	}
+	if !isFiniteFloat(pb.UserUnit) {
+		return fmt.Errorf("gopdf: UserUnit must be finite, got %g", pb.UserUnit)
 	}
 	num, ok := u.r.pageObjectNumber(page)
 	if !ok {
@@ -204,7 +271,22 @@ func (u *Updater) SetPageBoxes(page int, pb PageBoxes) error {
 			delete(d, key)
 		}
 	}
-	setOpt("CropBox", pb.CropBox)
+	if pb.CropBox != nil {
+		d["CropBox"] = pb.CropBox.array()
+	} else if u.hasInheritedCropBox(d) {
+		// /CropBox is inheritable from parent /Pages nodes (ISO 32000-1 Table 30);
+		// override it explicitly with the effective MediaBox so the inherited crop
+		// is cleared on this page without affecting sibling pages.
+		if pb.MediaBox.Width() > 0 && pb.MediaBox.Height() > 0 {
+			d["CropBox"] = pb.MediaBox.array()
+		} else if mb := u.r.mediaBox(u.resolveForEdit(d["MediaBox"])); mb != nil {
+			d["CropBox"] = boxFromArr4(*mb).array()
+		} else {
+			d["CropBox"] = boxFromArr4(u.r.pages[page].mediaBox).array()
+		}
+	} else {
+		delete(d, "CropBox")
+	}
 	setOpt("BleedBox", pb.BleedBox)
 	setOpt("TrimBox", pb.TrimBox)
 	setOpt("ArtBox", pb.ArtBox)
@@ -219,8 +301,8 @@ func (u *Updater) SetPageBoxes(page int, pb PageBoxes) error {
 
 // SetPageUserUnit sets /UserUnit on page (0-based) via incremental update.
 func (u *Updater) SetPageUserUnit(page int, unit float64) error {
-	if unit <= 0 {
-		return fmt.Errorf("gopdf: UserUnit must be positive, got %g", unit)
+	if !isFiniteFloat(unit) || unit <= 0 {
+		return fmt.Errorf("gopdf: UserUnit must be positive and finite, got %g", unit)
 	}
 	if unit == 1 {
 		return u.SetPageEntry(page, "UserUnit", nil)

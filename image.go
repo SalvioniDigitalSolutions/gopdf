@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"math"
 	"os"
 
 	_ "image/gif"  // register formats for AddImageReader
@@ -18,6 +19,7 @@ import (
 // Image is an image registered with a Document, ready to be placed on any
 // of its pages with Page.DrawImage.
 type Image struct {
+	doc    *Document
 	index  int
 	width  int
 	height int
@@ -34,13 +36,14 @@ type imageData struct {
 	width           int
 	height          int
 	colorSpace      string // DeviceRGB, DeviceGray or DeviceCMYK
-	bitsPerComp     int    // 0 or 8 for 8-bit samples; 1 for 1-bit CCITT Group 4
+	bitsPerComp     int    // 0 or 8 for 8-bit samples; 1 for 1-bit CCITT Group 4 and JBIG2
 	dct             bool   // data is raw JPEG (DCTDecode)
 	ccitt           bool   // data is raw CCITT Group 4 (CCITTFaxDecode, /K -1)
 	ccittBlackIs1   bool   // /BlackIs1 flag in /DecodeParms for CCITTFaxDecode
 	jbig2           bool   // data is raw 1-bit JBIG2 (JBIG2Decode)
+	jpx             bool   // data is a raw JP2 file (JPXDecode, 8 bpc)
 	invert          bool   // Adobe CMYK JPEG: samples are stored inverted
-	data            []byte // JPEG/CCITT bytes, or raw samples row by row (nil when spooled)
+	data            []byte // JPEG/CCITT/JBIG2/JP2 bytes, or raw samples row by row (nil when spooled)
 	smask           []byte // optional 8-bit alpha samples (nil when spooled)
 	hasSMask        bool   // true when an alpha soft mask exists (in memory or spooled)
 	spoolOff        int64
@@ -49,12 +52,39 @@ type imageData struct {
 	smaskOff        int64
 	smaskLen        int64
 	smaskCompressed bool
+	alternates      []imageAlternate
+	opi             *OPIDict
 }
 
 // hasSoftMask reports whether this image carries an alpha soft mask, either
 // still in memory or spooled to disk.
 func (img *imageData) hasSoftMask() bool {
 	return img.hasSMask || img.smask != nil || img.smaskLen > 0
+}
+
+// AddCCITTFaxImage registers a bi-level image compressed with CCITT Group 4
+// (ISO 32000-1 §7.4.6, K=-1). pix has length width*height where 0 is white and
+// any non-zero byte is black.
+func (d *Document) AddCCITTFaxImage(pix []byte, width, height int) (*Image, error) {
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("gopdf: CCITT image dimensions must be positive (%dx%d)", width, height)
+	}
+	if width > 1<<16 || height > 1<<20 || width > math.MaxInt/height || int64(width)*int64(height) > 1<<28 {
+		return nil, fmt.Errorf("gopdf: CCITT image dimensions out of range (%dx%d)", width, height)
+	}
+	n := width * height
+	if len(pix) < n {
+		return nil, fmt.Errorf("gopdf: CCITT image expects %d pixels, got %d", n, len(pix))
+	}
+	encoded := EncodeCCITTFaxG4(pix[:n], width, height)
+	return d.addImageData(&imageData{
+		width:       width,
+		height:      height,
+		colorSpace:  "DeviceGray",
+		bitsPerComp: 1,
+		ccitt:       true,
+		data:        encoded,
+	}), nil
 }
 
 // AddImageFile registers an image file (JPEG, PNG or GIF) with the
@@ -392,9 +422,15 @@ func (d *Document) addImageData(data *imageData) *Image {
 	if len(data.smask) > 0 {
 		data.hasSMask = true
 	}
+	// CCITT and JBIG2 data is one bit a sample, whichever way the image
+	// was registered.
+	if (data.ccitt || data.jbig2) && data.bitsPerComp == 0 {
+		data.bitsPerComp = 1
+	}
 	if d.mediaSpool != nil && d.mediaSpool.file != nil {
 		if len(data.data) > 0 {
-			if data.dct || data.ccitt || data.jbig2 {
+			// Pre-encoded data is spooled as it is, never compressed again.
+			if data.dct || data.ccitt || data.jbig2 || data.jpx {
 				if off, n, err := d.mediaSpool.write(data.data); err == nil {
 					data.spoolOff = off
 					data.spoolLen = n
@@ -437,6 +473,7 @@ func (d *Document) addImageData(data *imageData) *Image {
 	}
 	d.images = append(d.images, data)
 	return &Image{
+		doc:    d,
 		index:  len(d.images) - 1,
 		width:  data.width,
 		height: data.height,

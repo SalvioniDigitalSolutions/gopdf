@@ -41,7 +41,7 @@ func buildAccessiblePDFUADoc(t *testing.T, font *Font, compressObjs, alsoPDFA bo
 		Author: "Test Author",
 	})
 	doc.docLang = "en-US"
-	doc.SetPDFUA(true)
+	doc.SetPDFUA1(true)
 	if alsoPDFA {
 		doc.SetPDFA(PDFA2u)
 	}
@@ -101,8 +101,8 @@ func TestPDFUAAuthoringAndCompliance(t *testing.T) {
 			if issues := CheckPDFUA(r); len(issues) != 0 {
 				t.Fatalf("CheckPDFUA reported issues on conforming document: %v", issues)
 			}
-			if issues := r.CheckPDFUA(); len(issues) != 0 {
-				t.Fatalf("r.CheckPDFUA() reported issues: %v", issues)
+			if issues := CheckPDFUA(r); len(issues) != 0 {
+				t.Fatalf("CheckPDFUA(r) reported issues: %v", issues)
 			}
 
 			// Verify /ViewerPreferences << /DisplayDocTitle true >> on /Catalog.
@@ -196,18 +196,18 @@ func TestPDFUAWithPDFA2uCombined(t *testing.T) {
 	// Disabling PDF/UA after enabling removes PDF/UA entries cleanly.
 	docOff := New()
 	docOff.SetInfo(Info{Title: "Disabled UA"})
-	docOff.SetPDFUA(true)
-	docOff.SetPDFUA(false)
+	docOff.SetPDFUA1(true)
+	docOff.SetPDFUA1(false)
 	docOff.AddPage()
 	rOff := NewReaderOrFail(t, docBytes(t, docOff))
 	if rOff.Catalog()["ViewerPreferences"] != nil {
-		t.Error("ViewerPreferences emitted after SetPDFUA(false)")
+		t.Error("ViewerPreferences emitted after SetPDFUA1(false)")
 	}
 	if rOff.pages[0].dict["Tabs"] != nil {
-		t.Error("/Tabs emitted after SetPDFUA(false)")
+		t.Error("/Tabs emitted after SetPDFUA1(false)")
 	}
 	if strings.Contains(string(rOff.XMP().Raw), "pdfuaid") {
-		t.Error("pdfuaid emitted after SetPDFUA(false)")
+		t.Error("pdfuaid emitted after SetPDFUA1(false)")
 	}
 
 	if qpdfPath, err := exec.LookPath("qpdf"); err == nil {
@@ -231,7 +231,7 @@ func TestPDFUAStructElemAltAndBBoxSerialization(t *testing.T) {
 			doc := New()
 			doc.CompressObjects = compressObjs
 			doc.docLang = "en"
-			doc.SetPDFUA(true)
+			doc.SetPDFUA1(true)
 			doc.SetInfo(Info{Title: "Struct Attrs Test"})
 
 			p := doc.AddPageSize(Letter)
