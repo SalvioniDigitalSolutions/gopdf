@@ -175,6 +175,12 @@ func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*i
 			if ph <= 0 {
 				ph = Letter.H
 			}
+			// Bound the raster like the PDF acquisition path does; the page
+			// keeps its physical size and only the effective DPI drops.
+			if capped, scale := capScanDimensions(im, defaultMaxScanSide); scale < 1 {
+				im = capped
+				dpi *= scale
+			}
 			info := pageClassInfo{
 				kind:  PageScanned,
 				pageW: pw,

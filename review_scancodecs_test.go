@@ -8,6 +8,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"math/bits"
+	"sync"
 	"testing"
 )
 
@@ -308,4 +309,54 @@ func FuzzReviewScancodecsJPX(f *testing.F) {
 		}
 		_, _, _ = decodeJPXScanImage(data)
 	})
+}
+
+type reviewScancodecsSizeOCR struct {
+	mu      sync.Mutex
+	maxSide int
+}
+
+func (e *reviewScancodecsSizeOCR) Recognize(img image.Image) ([]OCRWord, error) {
+	b := img.Bounds()
+	e.mu.Lock()
+	e.maxSide = max(e.maxSide, b.Dx(), b.Dy())
+	e.mu.Unlock()
+	return nil, nil
+}
+
+// Caller-supplied (or decoded image-file) pages were never capped with
+// capScanDimensions, so a 6000 px wide input ran the whole per-page pipeline
+// (and OCR) at full size, unlike PDF input which is capped at 4200 px.
+func TestReviewScancodecsImageInputCappedLikePDFPath(t *testing.T) {
+	const w, h = 6000, 300
+	src := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for i := range src.Pix {
+		src.Pix[i] = 255
+	}
+	for y := 100; y < 200; y++ {
+		for x := 1000; x < 5000; x++ {
+			o := y*src.Stride + x*4
+			src.Pix[o], src.Pix[o+1], src.Pix[o+2] = 0, 0, 0
+		}
+	}
+	ocr := &reviewScancodecsSizeOCR{}
+	doc, rep, err := ConvertScannedImages([]*image.NRGBA{src}, []float64{300}, ScanConvertOptions{
+		OCR: ocr, NoAutoRotate: true, NoDeskew: true, Workers: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer doc.Close()
+	if ocr.maxSide == 0 || ocr.maxSide > defaultMaxScanSide {
+		t.Fatalf("OCR saw a %d px side, want <= %d", ocr.maxSide, defaultMaxScanSide)
+	}
+	if len(rep.Pages) != 1 {
+		t.Fatalf("got %d page reports", len(rep.Pages))
+	}
+	if d := rep.Pages[0].EffectiveDPI; d < 209 || d > 211 {
+		t.Fatalf("EffectiveDPI = %v, want 300*4200/6000 = 210", d)
+	}
+	if pw := doc.pages[0].w; pw < 1439 || pw > 1441 {
+		t.Fatalf("page width = %v pt, want 1440 (6000 px at 300 dpi)", pw)
+	}
 }
