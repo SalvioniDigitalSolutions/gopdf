@@ -480,7 +480,7 @@ func collectPIIPseudonymAreasFromReport(report *ScanConvertReport, tokMap map[st
 			}
 		}
 	}
-	findSpans := func(s string) [][2]int {
+	findLiterals := func(s string) [][2]int {
 		var spans [][2]int
 		for _, orig := range originals {
 			pos := 0
@@ -497,6 +497,7 @@ func collectPIIPseudonymAreasFromReport(report *ScanConvertReport, tokMap map[st
 		}
 		return spans
 	}
+	findSpans := func(s string) [][2]int { return findSpansAcrossBreaks(s, findLiterals) }
 	return collectMatchingWordAreas(report, findSpans)
 }
 
@@ -533,17 +534,9 @@ func collectMatchingWordAreas(report *ScanConvertReport, findSpans func(string) 
 			// so multi-word spans like 6-7 word grouped IBANs are never truncated.
 			matchedEnd := -1
 			for end := maxEnd; end >= start+1; end-- {
-				joined, ranges := joinConvertedWordsWindow(words, start, end, false)
-				if _, ok := spanCoversFullWindow(findSpans(joined), ranges); ok {
+				if _, _, ok := matchPIIWordWindow(words, start, end, findSpans); ok {
 					matchedEnd = end
 					break
-				}
-				if end > start+1 && windowHasTrailingHyphen(words, start, end) {
-					joinedH, rangesH := joinConvertedWordsWindow(words, start, end, true)
-					if _, ok := spanCoversFullWindow(findSpans(joinedH), rangesH); ok {
-						matchedEnd = end
-						break
-					}
 				}
 			}
 			if matchedEnd < 0 {

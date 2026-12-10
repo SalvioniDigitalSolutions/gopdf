@@ -56,6 +56,9 @@ func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*i
 	if opts.OCR == nil {
 		return nil, nil, nil, errors.New("gopdf: OCR engine is required to convert scanned images")
 	}
+	if err := checkMetadataStripConformance(opts); err != nil {
+		return nil, nil, nil, err
+	}
 
 	pageIndices, err := parsePageRanges(opts.PageRange, len(pages))
 	if err != nil {

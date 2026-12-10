@@ -31,31 +31,32 @@ const (
 
 // TIFF tag IDs (TIFF 6.0 specification).
 const (
-	tiffTagImageWidth      = 256
-	tiffTagImageLength     = 257
-	tiffTagBitsPerSample   = 258
-	tiffTagCompression     = 259
-	tiffTagPhotometric     = 262
-	tiffTagFillOrder       = 266
-	tiffTagStripOffsets    = 273
-	tiffTagOrientation     = 274
-	tiffTagSamplesPerPixel = 277
-	tiffTagRowsPerStrip    = 278
-	tiffTagStripByteCounts = 279
-	tiffTagXResolution     = 282
-	tiffTagYResolution     = 283
-	tiffTagPlanarConfig    = 284
-	tiffTagT4Options       = 292
-	tiffTagT6Options       = 293
-	tiffTagResolutionUnit  = 296
-	tiffTagPredictor       = 317
-	tiffTagColorMap        = 320
-	tiffTagTileWidth       = 322
-	tiffTagTileLength      = 323
-	tiffTagTileOffsets     = 324
-	tiffTagTileByteCounts  = 325
-	tiffTagExtraSamples    = 338
-	tiffTagJPEGTables      = 347
+	tiffTagImageWidth       = 256
+	tiffTagImageLength      = 257
+	tiffTagBitsPerSample    = 258
+	tiffTagCompression      = 259
+	tiffTagPhotometric      = 262
+	tiffTagFillOrder        = 266
+	tiffTagStripOffsets     = 273
+	tiffTagOrientation      = 274
+	tiffTagSamplesPerPixel  = 277
+	tiffTagRowsPerStrip     = 278
+	tiffTagStripByteCounts  = 279
+	tiffTagXResolution      = 282
+	tiffTagYResolution      = 283
+	tiffTagPlanarConfig     = 284
+	tiffTagT4Options        = 292
+	tiffTagYCbCrSubSampling = 530
+	tiffTagT6Options        = 293
+	tiffTagResolutionUnit   = 296
+	tiffTagPredictor        = 317
+	tiffTagColorMap         = 320
+	tiffTagTileWidth        = 322
+	tiffTagTileLength       = 323
+	tiffTagTileOffsets      = 324
+	tiffTagTileByteCounts   = 325
+	tiffTagExtraSamples     = 338
+	tiffTagJPEGTables       = 347
 )
 
 // TIFF compression schemes.
@@ -466,6 +467,15 @@ func decodeTIFFIFDWithCap(data []byte, bo binary.ByteOrder, entries map[uint16]t
 	t4Opts := tiffGetUint(entries, bo, tiffTagT4Options, 0)
 	orientation := tiffGetUint(entries, bo, tiffTagOrientation, 1)
 	extraSamples, _ := tiffGetUints(entries, bo, tiffTagExtraSamples)
+	// Subsampled YCbCr stores its chroma at a fraction of the luma
+	// resolution, in blocks this decoder does not unpack; read as full
+	// resolution, the picture came out as noise with no error. JPEG
+	// compression carries its own sampling and is decoded as JPEG.
+	if photo == tiffPhotoYCbCr && comp != tiffCompJPEG {
+		if sub, ok := tiffGetUints(entries, bo, tiffTagYCbCrSubSampling); ok && len(sub) >= 2 && (sub[0] != 1 || sub[1] != 1) {
+			return nil, 0, fmt.Errorf("unsupported YCbCr chroma subsampling %dx%d", sub[0], sub[1])
+		}
+	}
 
 	var jpegTables []byte
 	if comp == tiffCompJPEG {
@@ -960,7 +970,13 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 		}
 		align := (t4Opts & 0x4) != 0
 		opts := &ccitt.Options{Align: align, Invert: true}
-		out, err := readCCITTStream(raw, order, ccitt.Group3, w, h, expected, opts)
+		// T4Options bit 0 marks 2-D coding (rows coded relative to the row
+		// above); read as 1-D, every such file was refused.
+		sub := ccitt.Group3
+		if t4Opts&0x1 != 0 {
+			sub = ccitt.Group32D
+		}
+		out, err := readCCITTStream(raw, order, sub, w, h, expected, opts)
 		if err != nil {
 			// Some TIFF G3 writers omit the leading EOL before row 0; retry
 			// with a byte-aligned EOL prepended (0x00,0x01 MSB or 0x00,0x80 LSB).
@@ -971,7 +987,7 @@ func decompressTIFFBlock(raw []byte, comp uint32, w, h, bps, spp int, fillOrder,
 				prefixed[0], prefixed[1] = 0x00, 0x80
 			}
 			copy(prefixed[2:], raw)
-			if out2, err2 := readCCITTStream(prefixed, order, ccitt.Group3, w, h, expected, opts); err2 == nil {
+			if out2, err2 := readCCITTStream(prefixed, order, sub, w, h, expected, opts); err2 == nil {
 				return out2, nil
 			}
 			return nil, fmt.Errorf("CCITT G3 decode: %w", err)

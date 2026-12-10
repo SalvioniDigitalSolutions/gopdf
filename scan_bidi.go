@@ -524,17 +524,20 @@ baseFound:
 			clusters[i].class = bidiN
 		}
 	}
-	// W7: in LTR paragraphs, EN whose previous strong type is L becomes L.
-	if baseLevel == 0 {
-		lastStrong = bidiL
-		for i := range clusters {
-			switch clusters[i].class {
-			case bidiL, bidiR:
-				lastStrong = clusters[i].class
-			case bidiEN:
-				if lastStrong == bidiL {
-					clusters[i].class = bidiL
-				}
+	// W7: EN whose previous strong type is L becomes L, at either base
+	// level (the start of the line counts as the base direction). Applied
+	// only to LTR lines, "המכשיר iPhone 15 Pro" was laid out "Pro 15 iPhone".
+	lastStrong = bidiL
+	if baseLevel == 1 {
+		lastStrong = bidiR
+	}
+	for i := range clusters {
+		switch clusters[i].class {
+		case bidiL, bidiR:
+			lastStrong = clusters[i].class
+		case bidiEN:
+			if lastStrong == bidiL {
+				clusters[i].class = bidiL
 			}
 		}
 	}
@@ -544,6 +547,7 @@ baseFound:
 	if baseLevel == 1 {
 		embedDir = bidiR
 	}
+	resolveScanBracketPairs(clusters, embedDir)
 	neutralSide := func(c scanBidiClass) scanBidiClass {
 		if c == bidiEN || c == bidiAN {
 			return bidiR
@@ -636,4 +640,88 @@ baseFound:
 		}
 	}
 	return b.String(), true
+}
+
+// resolveScanBracketPairs applies UAX #9 N0 to a line at one embedding
+// level: a bracket pair takes the embedding direction when it encloses a
+// strong type of that direction; otherwise, when it encloses only the
+// opposite direction, it takes that direction if the text before the pair
+// is also of it. Without N0, "abc שלום (123) def" came out "abc 123) םולש) def"
+// instead of "abc (123) םולש def".
+func resolveScanBracketPairs(clusters []bidiCluster, embedDir scanBidiClass) {
+	strongSide := func(c scanBidiClass) (scanBidiClass, bool) {
+		switch c {
+		case bidiL:
+			return bidiL, true
+		case bidiR, bidiAL, bidiEN, bidiAN:
+			return bidiR, true
+		}
+		return 0, false
+	}
+	// BD16: pair brackets with a stack of at most 63 openers; a closer
+	// matches the nearest opener of its kind and discards those above it.
+	type opener struct {
+		idx   int
+		close rune
+	}
+	var stack []opener
+	var pairs [][2]int
+	for i, c := range clusters {
+		if c.class != bidiN || len(c.runes) == 0 {
+			continue
+		}
+		r := c.runes[0]
+		if closeR, ok := bidiPairedOpen[r]; ok {
+			if len(stack) >= 63 {
+				break
+			}
+			stack = append(stack, opener{i, closeR})
+		} else if bidiPairedClose[r] {
+			for k := len(stack) - 1; k >= 0; k-- {
+				if stack[k].close == r {
+					pairs = append(pairs, [2]int{stack[k].idx, i})
+					stack = stack[:k]
+					break
+				}
+			}
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i][0] < pairs[j][0] })
+	opp := bidiR
+	if embedDir == bidiR {
+		opp = bidiL
+	}
+	for _, p := range pairs {
+		foundE, foundOpp := false, false
+		for k := p[0] + 1; k < p[1]; k++ {
+			if st, ok := strongSide(clusters[k].class); ok {
+				if st == embedDir {
+					foundE = true
+					break
+				}
+				foundOpp = true
+			}
+		}
+		var resolved scanBidiClass
+		switch {
+		case foundE:
+			resolved = embedDir
+		case foundOpp:
+			ctx := embedDir // sos
+			for k := p[0] - 1; k >= 0; k-- {
+				if st, ok := strongSide(clusters[k].class); ok {
+					ctx = st
+					break
+				}
+			}
+			resolved = embedDir
+			if ctx == opp {
+				resolved = opp
+			}
+		default:
+			continue
+		}
+		clusters[p[0]].class = resolved
+		clusters[p[1]].class = resolved
+	}
 }

@@ -534,6 +534,9 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 		return nil, nil, nil, errors.New("gopdf: source document has no pages")
 	}
 	opts = opts.normalized()
+	if err := checkMetadataStripConformance(opts); err != nil {
+		return nil, nil, nil, err
+	}
 
 	pageIndices, err := parsePageRanges(opts.PageRange, nPages)
 	if err != nil {
@@ -1957,12 +1960,31 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 	if rep == nil || len(tokMap) == 0 {
 		return
 	}
-	type pair struct{ orig, tok string }
+	// find matches orig as written, across a line break ("555-321- 7788")
+	// and, in a word window, across an OCR split ("alice" "@corp.example").
+	type pair struct {
+		orig, tok string
+		find      func(string) [][2]int
+	}
 	pairs := make([]pair, 0, len(tokMap))
 	maxWords := maxPIIWordSpan
 	for tok, orig := range tokMap {
 		if orig != "" && tok != "" {
-			pairs = append(pairs, pair{orig: orig, tok: tok})
+			o := orig
+			exact := func(s string) [][2]int {
+				var spans [][2]int
+				for pos := 0; pos < len(s); {
+					idx := strings.Index(s[pos:], o)
+					if idx < 0 {
+						break
+					}
+					spans = append(spans, [2]int{pos + idx, pos + idx + len(o)})
+					pos += idx + len(o)
+				}
+				return spans
+			}
+			find := func(s string) [][2]int { return findSpansAcrossBreaks(s, exact) }
+			pairs = append(pairs, pair{orig: orig, tok: tok, find: find})
 			if nw := len(strings.Fields(orig)); nw > maxWords {
 				maxWords = nw
 			}
@@ -1977,34 +1999,21 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 	}
 	repStr := func(s string) string {
 		for _, pr := range pairs {
-			if strings.Contains(s, pr.orig) {
-				s = strings.ReplaceAll(s, pr.orig, pr.tok)
+			spans := pr.find(s)
+			if len(spans) == 0 {
+				continue
 			}
+			var b strings.Builder
+			pos := 0
+			for _, sp := range spans {
+				b.WriteString(s[pos:sp[0]])
+				b.WriteString(pr.tok)
+				pos = sp[1]
+			}
+			b.WriteString(s[pos:])
+			s = b.String()
 		}
 		return s
-	}
-	findTokenPairForWindow := func(joined string, ranges [][2]int) (pair, [2]int, bool) {
-		if len(ranges) == 0 {
-			return pair{}, [2]int{}, false
-		}
-		firstEnd := ranges[0][1]
-		lastStart := ranges[len(ranges)-1][0]
-		for _, pr := range pairs {
-			pos := 0
-			for pos < len(joined) {
-				idx := strings.Index(joined[pos:], pr.orig)
-				if idx < 0 {
-					break
-				}
-				lo := pos + idx
-				hi := lo + len(pr.orig)
-				if lo < firstEnd && hi > lastStart {
-					return pr, [2]int{lo, hi}, true
-				}
-				pos = hi
-			}
-		}
-		return pair{}, [2]int{}, false
 	}
 
 	for pi := range rep.Pages {
@@ -2033,11 +2042,17 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 			}
 			matched := false
 			for end := maxEnd; end >= start+2; end-- {
-				joined, ranges := joinConvertedWordsWindow(pg.Words, start, end, false)
-				pr, sp, ok := findTokenPairForWindow(joined, ranges)
-				if !ok && windowHasTrailingHyphen(pg.Words, start, end) {
-					joined, ranges = joinConvertedWordsWindow(pg.Words, start, end, true)
-					pr, sp, ok = findTokenPairForWindow(joined, ranges)
+				var (
+					pr     pair
+					joined string
+					sp     [2]int
+					ok     bool
+				)
+				for _, p := range pairs {
+					if j, s2, hit := matchPIIWordWindow(pg.Words, start, end, p.find); hit {
+						pr, joined, sp, ok = p, j, s2, true
+						break
+					}
 				}
 				if ok {
 					prefix := joined[:sp[0]]

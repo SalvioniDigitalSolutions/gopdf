@@ -774,6 +774,12 @@ func writeTempPNG(img image.Image) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
+	// A relative TMPDIR gives a relative path, which the child resolves
+	// against its own working directory (Options.WorkDir) and which can
+	// start with "-" and read as an option. Make it absolute.
+	if abs, aerr := filepath.Abs(dir); aerr == nil {
+		dir = abs
+	}
 	cleanup := func() { _ = os.RemoveAll(dir) }
 	in := filepath.Join(dir, "page.png")
 	f, err := os.Create(in)

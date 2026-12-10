@@ -147,13 +147,9 @@ func scrubScanConvertReportPIIWithExtras(rep *ScanConvertReport, opts PIIRedactO
 				maxEnd++
 			}
 			matched := false
+			findSpans := func(t string) [][2]int { return findPIISpansInString(t, cfg, cleanLits) }
 			for end := maxEnd; end >= start+2; end-- {
-				joined, ranges := joinConvertedWordsWindow(pg.Words, start, end, false)
-				sp, ok := spanCoversFullWindow(findPIISpansInString(joined, cfg, cleanLits), ranges)
-				if !ok && windowHasTrailingHyphen(pg.Words, start, end) {
-					joined, ranges = joinConvertedWordsWindow(pg.Words, start, end, true)
-					sp, ok = spanCoversFullWindow(findPIISpansInString(joined, cfg, cleanLits), ranges)
-				}
+				joined, sp, ok := matchPIIWordWindow(pg.Words, start, end, findSpans)
 				if ok {
 					prefix := joined[:sp[0]]
 					suffix := joined[sp[1]:]
@@ -261,8 +257,16 @@ func resolvePIIScrubConfigTolerant(opts PIIRedactOptions) piiResolvedConfig {
 
 // findPIISpansInString returns sorted, non-overlapping merged byte spans
 // [lo, hi) for every configured PII pattern, Luhn-validated credit card, and
-// literal match in s.
+// literal match in s, including matches a line break runs through
+// ("555-321- 7788", "Zephy- rus"; see piiTextViews).
 func findPIISpansInString(s string, cfg piiResolvedConfig, literals []string) [][2]int {
+	return findSpansAcrossBreaks(s, func(t string) [][2]int {
+		return findPIISpansRaw(t, cfg, literals)
+	})
+}
+
+// findPIISpansRaw is findPIISpansInString on s exactly as written.
+func findPIISpansRaw(s string, cfg piiResolvedConfig, literals []string) [][2]int {
 	if s == "" {
 		return nil
 	}
@@ -288,33 +292,7 @@ func findPIISpansInString(s string, cfg piiResolvedConfig, literals []string) []
 			}
 		}
 	}
-	if len(spans) == 0 {
-		return nil
-	}
-
-	sort.Slice(spans, func(i, j int) bool {
-		if spans[i][0] != spans[j][0] {
-			return spans[i][0] < spans[j][0]
-		}
-		return spans[i][1] > spans[j][1]
-	})
-
-	merged := make([][2]int, 0, len(spans))
-	for _, sp := range spans {
-		if len(merged) == 0 {
-			merged = append(merged, sp)
-			continue
-		}
-		last := &merged[len(merged)-1]
-		if sp[0] < last[1] {
-			if sp[1] > last[1] {
-				last[1] = sp[1]
-			}
-		} else {
-			merged = append(merged, sp)
-		}
-	}
-	return merged
+	return mergePIISpans(spans)
 }
 
 func scrubPIIString(s string, cfg piiResolvedConfig, literals []string, replacement string) (string, int) {
@@ -825,10 +803,7 @@ func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOpt
 		})
 	}
 
-	scanText := func(txt string) {
-		if txt == "" {
-			return
-		}
+	findIn := func(txt string) []piiPseudoMatch {
 		var matches []piiPseudoMatch
 		if wantCreditCard {
 			for _, idx := range piiCreditCardCandidateRe.FindAllStringIndex(txt, -1) {
@@ -857,21 +832,51 @@ func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOpt
 				}
 			}
 		}
+		return matches
+	}
+	scanText := func(txt string) {
+		if txt == "" {
+			return
+		}
+		byPosition := func(ms []piiPseudoMatch) []piiPseudoMatch {
+			sort.SliceStable(ms, func(i, j int) bool {
+				if ms[i].start != ms[j].start {
+					return ms[i].start < ms[j].start
+				}
+				return ms[i].end > ms[j].end
+			})
+			return ms
+		}
+		matches := byPosition(findIn(txt))
+		// A value a line break runs through ("555-321-\n7788",
+		// "Zephy-\nrus") is found in a joined reading of the text and
+		// recorded as that reading has it; Pseudonymize finds it across the
+		// break. Matches from the text as written come first, then the
+		// hyphen-kept reading, then the hyphen-dropped one, and a later
+		// match is taken only where no earlier one covers the same text.
+		for _, v := range piiTextViews(txt) {
+			for _, m := range byPosition(findIn(v.text)) {
+				sp := v.viewSpan([2]int{m.start, m.end})
+				m.start, m.end = sp[0], sp[1]
+				matches = append(matches, m)
+			}
+		}
 		if len(matches) == 0 {
 			return
 		}
-		sort.SliceStable(matches, func(i, j int) bool {
-			if matches[i].start != matches[j].start {
-				return matches[i].start < matches[j].start
-			}
-			return matches[i].end > matches[j].end
-		})
-		lastEnd := -1
+		var taken [][2]int
 		for _, m := range matches {
-			if m.start < lastEnd {
+			overlaps := false
+			for _, t := range taken {
+				if m.start < t[1] && t[0] < m.end {
+					overlaps = true
+					break
+				}
+			}
+			if overlaps {
 				continue
 			}
-			lastEnd = m.end
+			taken = append(taken, [2]int{m.start, m.end})
 			assignToken(m.category, m.text)
 		}
 	}
@@ -907,6 +912,27 @@ func applyPIIPseudonymizationToPDFBytes(pdfBytes []byte, opts PIIPseudonymizeOpt
 	}
 	out = buf.Bytes()
 	count = res.Total()
+	// Pseudonymize checks its result for the values as written, so a value
+	// a line break runs through ("555-321-\n7788") passes the check
+	// untouched and its line-crossing pass never runs. Look again the way
+	// the values were found, and run that pass if one is still readable.
+	if residual := residualPseudonyms(out, subs); len(residual) > 0 {
+		if r2, rerr := NewReader(out); rerr == nil {
+			if again, ok := pseudonymizeAcrossLines(r2, residual); ok {
+				out = again.out
+				count += again.count
+			}
+		}
+		// A value neither pass could replace is redacted rather than left
+		// readable: a leaked value is the worse failure.
+		if left := residualPseudonyms(out, subs); len(left) > 0 {
+			redacted, rerr := redactResidualPseudonyms(out, left)
+			if rerr != nil {
+				return nil, nil, 0, fmt.Errorf("gopdf: pseudonymizing PII: %d value(s) a line break runs through could not be replaced or redacted: %w", len(left), rerr)
+			}
+			out = redacted
+		}
+	}
 
 	if opts.StripMetadata {
 		r2, rerr := NewReader(out)
