@@ -1857,7 +1857,17 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 		// CIDToGIDMap applies only to TrueType-outlined CID fonts.
 		ow.str(" /CIDToGIDMap /Identity")
 	}
-	if len(gids) > 0 {
+	// A character the font has no glyph for is drawn with glyph 0, which
+	// is in every subset but in no usage map. Without a /W entry it took
+	// the /DW of 1000 while the text was measured, and laid out, at its
+	// own advance (1536 of 2048 in Arial): a line of Chinese set in a
+	// font without Chinese ran a third past its box, off the page.
+	wGIDs := gids
+	if len(gids) == 0 || gids[0] != 0 {
+		wGIDs = append([]uint16{0}, gids...)
+	}
+	if len(wGIDs) > 0 {
+		gids := wGIDs
 		// Group consecutive glyph IDs into single /W entries.
 		ow.str(" /W [")
 		for i := 0; i < len(gids); {
