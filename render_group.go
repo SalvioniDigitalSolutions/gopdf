@@ -143,6 +143,7 @@ func (rn *renderer) drawGroup(content []byte, resources any, inner matrix,
 		oiCMYK:          rn.oiCMYK,
 		hidden:          rn.hidden,
 		text:            textRenderer{fonts: rn.text.fonts, type3: rn.text.type3, info: rn.text.info},
+		imagesMissing:   rn.imagesMissing,
 	}
 	if !kind.isolated {
 		sub.groupShape = make([]float32, area.Dx()*area.Dy())

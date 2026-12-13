@@ -3,6 +3,7 @@ package gopdf
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -245,10 +246,31 @@ func colorSpaceName(r *Reader, v any) string {
 // applied as the alpha channel. A coding within one of those formats
 // that is not decoded is reported by name rather than guessed at.
 func (im ImageRef) Decode() (image.Image, error) {
+	return im.decode(0)
+}
+
+// decodeAtMost decodes the image like Decode, except that a JPEG 2000
+// picture too large to decode whole is decoded at a lower resolution
+// with no more than about maxPixels pixels, instead of failing. It is
+// for callers that draw or analyse the picture at a size of their own —
+// the renderer, the scan converter — and lose nothing a viewer would
+// see by having fewer pixels than the file stores; the picture returned
+// is then smaller than the image's declared Width and Height.
+func (im ImageRef) decodeAtMost(maxPixels int64) (image.Image, error) {
+	img, err := im.decode(0)
+	if err != nil && errors.Is(err, errJPXTooLarge) && maxPixels > 0 {
+		return im.decode(maxPixels)
+	}
+	return img, err
+}
+
+// decode is Decode, with a JPEG 2000 picture decoded at reduced
+// resolution within jpxPixels pixels when that is above zero.
+func (im ImageRef) decode(jpxPixels int64) (image.Image, error) {
 	if im.stream == nil || im.r == nil {
 		return nil, fmt.Errorf("gopdf: image reference is not bound to a document")
 	}
-	base, err := im.decodeBase()
+	base, err := im.decodeBaseWith(jpxPixels)
 	if err != nil {
 		return nil, err
 	}
@@ -308,6 +330,12 @@ func (im ImageRef) Decode() (image.Image, error) {
 // decodeBase decodes the image's own samples, without its soft mask.
 // A decoder that panics on a malformed stream reports an error instead.
 func (im ImageRef) decodeBase() (img image.Image, err error) {
+	return im.decodeBaseWith(0)
+}
+
+// decodeBaseWith is decodeBase; a JPEG 2000 picture is decoded at
+// reduced resolution within jpxPixels pixels when that is above zero.
+func (im ImageRef) decodeBaseWith(jpxPixels int64) (img image.Image, err error) {
 	defer func() {
 		if e := recover(); e != nil {
 			img, err = nil, fmt.Errorf("gopdf: image decode failed: %v", e)
@@ -323,7 +351,12 @@ func (im ImageRef) decodeBase() (img image.Image, err error) {
 		if err != nil {
 			return nil, err
 		}
-		j, err := decodeJPX(data)
+		var j *jpxImage
+		if jpxPixels > 0 {
+			j, err = decodeJPXReduced(data, jpxPixels)
+		} else {
+			j, err = decodeJPX(data)
+		}
 		if err != nil {
 			return nil, err
 		}

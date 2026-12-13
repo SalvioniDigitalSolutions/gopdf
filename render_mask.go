@@ -119,6 +119,7 @@ func (rn *renderer) renderMaskGroup(group *rawStream, gs *renderState,
 		oiCMYK:          rn.oiCMYK,
 		hidden:          rn.hidden,
 		text:            textRenderer{fonts: rn.text.fonts, type3: rn.text.type3, info: rn.text.info},
+		imagesMissing:   rn.imagesMissing,
 	}
 	inner := gs.ctm
 	if m := floatArray(rn.r, group.dict["Matrix"]); len(m) == 6 {
