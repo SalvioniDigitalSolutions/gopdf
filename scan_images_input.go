@@ -111,6 +111,9 @@ func convertScannedImagesContextWithCheckpointer(ctx context.Context, pages []*i
 	}
 	doc.SetInfo(info)
 	fm := newScanFontManager(doc, !opts.NoEmbedFonts, opts.FontResolver)
+	if !opts.NoEmbedFonts {
+		opts.typefaces = newTypefaceSet(fm.resolver)
+	}
 
 	type imgWork struct {
 		srcPage    int

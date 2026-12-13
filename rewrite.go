@@ -176,7 +176,12 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 		refValid:       rw.refIsLive,
 	}
 	offsets := make(map[int]int64, len(nums)+1)
-	for _, num := range nums {
+	for i, num := range nums {
+		if i%64 == 0 {
+			if err := rw.r.ctxErr(); err != nil {
+				return ow.n, err
+			}
+		}
 		obj, err := rw.object(num)
 		if err != nil || obj == nil {
 			// Write a placeholder so the number stays defined rather
@@ -213,22 +218,32 @@ func (rw *rewriter) writeTo(w io.Writer) (int64, error) {
 		sort.Ints(written)
 	}
 
+	trailer := func(ow *offsetWriter) {
+		ow.printf(" /Root %d 0 R", rootRef.Num)
+		switch {
+		case rw.info != nil:
+			ow.printf(" /Info %d 0 R", newInfoNum)
+		case hasInfo && !rw.stripInfo && live[infoRef.Num]:
+			ow.printf(" /Info %d 0 R", infoRef.Num)
+		}
+		if rw.id != nil {
+			ow.str(" /ID ")
+			writeValue(ow, rw.id, ctx)
+		} else if id, ok := rw.r.trailer["ID"].(Array); ok && len(id) == 2 && !rw.stripInfo {
+			ow.str(" /ID ")
+			writeValue(ow, id, ctx)
+		}
+	}
+	if ow.n > classicXrefMaxOffset {
+		// Objects lie past what a classic table can address.
+		num := maxOf(written) + 1
+		err := writeXrefStream(ow, num, written, func(n int) int64 { return offsets[n] }, num+1, trailer)
+		return ow.n, err
+	}
 	xrefAt := ow.n
 	rw.writeXref(ow, written, offsets)
-	ow.printf("trailer\n<< /Size %d /Root %d 0 R", maxOf(written)+1, rootRef.Num)
-	switch {
-	case rw.info != nil:
-		ow.printf(" /Info %d 0 R", newInfoNum)
-	case hasInfo && !rw.stripInfo && live[infoRef.Num]:
-		ow.printf(" /Info %d 0 R", infoRef.Num)
-	}
-	if rw.id != nil {
-		ow.str(" /ID ")
-		writeValue(ow, rw.id, ctx)
-	} else if id, ok := rw.r.trailer["ID"].(Array); ok && len(id) == 2 && !rw.stripInfo {
-		ow.str(" /ID ")
-		writeValue(ow, id, ctx)
-	}
+	ow.printf("trailer\n<< /Size %d", maxOf(written)+1)
+	trailer(ow)
 	ow.printf(" >>\nstartxref\n%d\n%%%%EOF\n", xrefAt)
 	return ow.n, ow.err
 }

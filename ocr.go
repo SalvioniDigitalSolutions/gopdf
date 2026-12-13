@@ -6,6 +6,7 @@ import (
 	"image"
 	"math"
 	"strings"
+	"unicode"
 )
 
 // Finding text that is not text.
@@ -102,6 +103,17 @@ type OCRScriptInfo struct {
 type ScriptOCREngine interface {
 	DetectScript(img image.Image) (OCRScriptInfo, error)
 	RecognizeWithLanguages(img image.Image, langs []string) (OCRPageLayout, error)
+}
+
+// ScriptHintOCREngine is an optional extension of OCREngine whose
+// WithScript returns an engine reading images known to be written in
+// script (an OCRScriptInfo.Script name such as "Arabic", "Han" or
+// "Latin") without detecting the script again. The converter uses it for
+// crops of a page whose script it knows from the words already read: a
+// crop holds too little text for script detection, and an engine set to
+// detect the language read it with its default.
+type ScriptHintOCREngine interface {
+	WithScript(script string) OCREngine
 }
 
 // ContextOCREngine is an optional extension of OCREngine that honors
@@ -562,4 +574,64 @@ func (rd *Redactor) verifyOCR(out []byte) error {
 		}
 	}
 	return nil
+}
+
+// engineForScript returns engine reading images written in script ("" when
+// unknown), through ScriptHintOCREngine when the engine has it.
+func engineForScript(engine OCREngine, script string) OCREngine {
+	if se, ok := engine.(ScriptHintOCREngine); ok && script != "" {
+		if e := se.WithScript(script); e != nil {
+			return e
+		}
+	}
+	return engine
+}
+
+// dominantWordScript returns the script most letters of words are written
+// in, as an OCRScriptInfo.Script name, or "" when no script has two thirds
+// of them. Han with any kana is "Japanese"; Hangul is "Korean".
+func dominantWordScript(words []OCRLayoutWord) string {
+	scripts := []struct {
+		name string
+		tab  *unicode.RangeTable
+	}{
+		{"Latin", unicode.Latin}, {"Cyrillic", unicode.Cyrillic}, {"Greek", unicode.Greek},
+		{"Arabic", unicode.Arabic}, {"Hebrew", unicode.Hebrew}, {"Devanagari", unicode.Devanagari},
+		{"Thai", unicode.Thai}, {"Han", unicode.Han}, {"Kana", unicode.Hiragana}, {"Kana", unicode.Katakana},
+		{"Korean", unicode.Hangul},
+	}
+	count := map[string]int{}
+	total := 0
+	for _, w := range words {
+		for _, r := range w.Text {
+			if !unicode.IsLetter(r) {
+				continue
+			}
+			total++
+			for _, s := range scripts {
+				if unicode.Is(s.tab, r) {
+					count[s.name]++
+					break
+				}
+			}
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+	if count["Kana"] > 0 {
+		count["Japanese"] = count["Han"] + count["Kana"]
+		delete(count, "Han")
+		delete(count, "Kana")
+	}
+	best, bestN := "", 0
+	for name, n := range count {
+		if n > bestN || (n == bestN && name < best) {
+			best, bestN = name, n
+		}
+	}
+	if bestN*3 < total*2 {
+		return ""
+	}
+	return best
 }

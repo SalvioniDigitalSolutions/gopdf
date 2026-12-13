@@ -869,11 +869,11 @@ func decodeAnyScanImagePagesOnce(data []byte, pb scanPageBound) ([]*image.NRGBA,
 	}
 	// WebP magic: "RIFF....WEBP"
 	if isWebPBytes(data) {
-		img, err := decodeWebP(data)
+		pages, err := decodeWebPPages(data)
 		if err != nil {
 			return nil, nil, err
 		}
-		return []*image.NRGBA{img}, []float64{0}, nil
+		return pages, make([]float64, len(pages)), nil
 	}
 	// JPEG 2000 (.jp2 / .j2k) magic
 	if isJPXBytes(data) {

@@ -337,8 +337,15 @@ func TestSelectAutoLanguages(t *testing.T) {
 			want:      []string{"eng"},
 		},
 		{
+			name:      "latin without a language reads with the latin script model",
+			info:      gopdf.OCRScriptInfo{Script: "Latin", ScriptConfidence: 12.0},
+			installed: []string{"eng", "deu", "script/Latin"},
+			fallback:  []string{"auto"},
+			want:      []string{"script/Latin"},
+		},
+		{
 			name:      "missing eng falls back to first usable text model skipping osd",
-			info:      gopdf.OCRScriptInfo{Script: "Latin", ScriptConfidence: 5.0},
+			info:      gopdf.OCRScriptInfo{Script: "", ScriptConfidence: 0},
 			installed: []string{"osd", "equ", "script/Latin", "fra"},
 			fallback:  []string{"auto"},
 			want:      []string{"fra"},
@@ -1076,7 +1083,7 @@ func TestParseTSVQuotesAndWordLevelFiltering(t *testing.T) {
 }
 
 func TestLanguageValidation(t *testing.T) {
-	valid := []string{"eng", "deu", "chi_sim", "chi_tra", "en-US", "auto", "deu_frak", "lang2"}
+	valid := []string{"eng", "deu", "chi_sim", "chi_tra", "en-US", "auto", "deu_frak", "lang2", "script/Latin", "script/HanS_vert"}
 	for _, tok := range valid {
 		if err := validateLanguageToken(tok); err != nil {
 			t.Errorf("validateLanguageToken(%q) unexpectedly failed: %v", tok, err)
@@ -1097,6 +1104,10 @@ func TestLanguageValidation(t *testing.T) {
 		"eng\nfoo",
 		"eng+deu",
 		"eng;id",
+		"script/",
+		"script/../eng",
+		"script/script/Latin",
+		"script/-l",
 	}
 	for _, tok := range invalid {
 		if err := validateLanguageToken(tok); err == nil {
@@ -1198,5 +1209,102 @@ func TestInstalledLanguagesRetriesAfterTransientErrorAndRespectsContext(t *testi
 	}
 	if time.Since(t0) > 3*time.Second {
 		t.Fatalf("installedLanguagesContext cancellation took too long: %s", time.Since(t0))
+	}
+}
+
+func TestAutoLanguageCandidates(t *testing.T) {
+	inst := []string{"eng", "chi_sim", "chi_tra", "jpn", "rus", "script/Latin"}
+	for _, tc := range []struct {
+		name     string
+		info     gopdf.OCRScriptInfo
+		fallback []string
+		want     [][]string
+	}{
+		{"han tries chinese and japanese", gopdf.OCRScriptInfo{Script: "Han", ScriptConfidence: 0.3}, []string{"auto"},
+			[][]string{{"chi_sim", "eng"}, {"jpn", "eng"}, {"chi_tra", "eng"}}},
+		{"confident han still tries japanese", gopdf.OCRScriptInfo{Script: "Han", ScriptConfidence: 6}, []string{"auto"},
+			[][]string{{"chi_sim", "eng"}, {"jpn", "eng"}, {"chi_tra", "eng"}}},
+		{"unsure cyrillic is compared with the default", gopdf.OCRScriptInfo{Script: "Cyrillic", ScriptConfidence: 1.2}, []string{"auto"},
+			[][]string{{"rus", "eng"}, {"eng"}}},
+		{"confident cyrillic", gopdf.OCRScriptInfo{Script: "Cyrillic", ScriptConfidence: 4}, []string{"auto"},
+			[][]string{{"rus", "eng"}}},
+		{"latin", gopdf.OCRScriptInfo{Script: "Latin", ScriptConfidence: 9}, []string{"auto"},
+			[][]string{{"script/Latin"}}},
+		{"explicit languages win", gopdf.OCRScriptInfo{Script: "Han", ScriptConfidence: 0.3}, []string{"auto", "jpn"},
+			[][]string{{"jpn"}}},
+	} {
+		if got := autoLanguageCandidates(tc.info, inst, tc.fallback); !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestLayoutReadScoreWeightsByCharacters(t *testing.T) {
+	right := []gopdf.OCRLayoutWord{{OCRWord: gopdf.OCRWord{Text: "取締役会は", Confidence: 0.93}}}
+	wrong := []gopdf.OCRLayoutWord{
+		{OCRWord: gopdf.OCRWord{Text: "|", Confidence: 0.99}},
+		{OCRWord: gopdf.OCRWord{Text: "IRR", Confidence: 0.2}},
+	}
+	if layoutReadScore(right) <= layoutReadScore(wrong) {
+		t.Errorf("score(right)=%v <= score(wrong)=%v", layoutReadScore(right), layoutReadScore(wrong))
+	}
+}
+
+// TestWithScriptReadsCropsInThePageScript: OSD gives up on a crop ("Too
+// few characters"), so with Languages "auto" crops of an Arabic page were
+// read with "eng". The engine WithScript returns reads them with the
+// script's models, without running OSD.
+func TestWithScriptReadsCropsInThePageScript(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell mock binary test")
+	}
+	dir := t.TempDir()
+	logf := filepath.Join(dir, "calls")
+	script := filepath.Join(dir, "tess.sh")
+	body := "#!/bin/sh\n" +
+		"echo \"$*\" >> \"" + logf + "\"\n" +
+		"case \"$*\" in *--list-langs*) printf 'List of available languages (3):\\nara\\neng\\nosd\\n'; exit 0;; esac\n" +
+		"printf 'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 80, 40))
+	for i := range img.Pix {
+		img.Pix[i] = 0xFF
+	}
+	calls := func() string {
+		b, _ := os.ReadFile(logf)
+		_ = os.Remove(logf)
+		return string(b)
+	}
+
+	auto, err := New(Options{Binary: script, Languages: []string{"auto"}, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls()
+	view := auto.WithScript("Arabic")
+	if view == gopdf.OCREngine(auto) {
+		t.Fatal("WithScript on an auto engine returned the engine itself")
+	}
+	if _, err := view.(gopdf.ContextOCREngine).RecognizeLayoutContext(context.Background(), img); err != nil {
+		t.Fatal(err)
+	}
+	if c := calls(); !strings.Contains(c, "-l ara") || strings.Contains(c, "--psm 0") {
+		t.Errorf("layout read of an Arabic crop ran:\n%s", c)
+	}
+	if _, err := view.(gopdf.OCRCropRecognizer).RecognizeCropContext(context.Background(), img, 13); err != nil {
+		t.Fatal(err)
+	}
+	if c := calls(); !strings.Contains(c, "-l ara") || !strings.Contains(c, "--psm 13") {
+		t.Errorf("raw-line read of an Arabic crop ran:\n%q", c)
+	}
+
+	named, err := New(Options{Binary: script, Languages: []string{"fra"}, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if named.WithScript("Arabic") != gopdf.OCREngine(named) || auto.WithScript("") != gopdf.OCREngine(auto) {
+		t.Error("WithScript changed an engine with named languages, or took an empty script")
 	}
 }

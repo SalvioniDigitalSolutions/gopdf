@@ -223,6 +223,9 @@ type UpdatablePage struct {
 // any form XObjects it draws become editable; every other object in the
 // file is left alone.
 func (u *Updater) Page(index int) (*UpdatablePage, error) {
+	if err := u.r.ctxErr(); err != nil {
+		return nil, err
+	}
 	if index < 0 || index >= u.r.NumPages() {
 		return nil, fmt.Errorf("gopdf: page %d out of range (document has %d pages)",
 			index, u.r.NumPages())
@@ -859,7 +862,10 @@ func (u *Updater) writeXref(ow *offsetWriter, nums []int, offsets map[int]int64,
 	}
 	idArr, _ := u.r.resolve(u.r.trailer["ID"]).(Array)
 
-	if u.r.xrefIsStream {
+	// A classic table cannot address objects past ten digits of offset:
+	// the update's section is then a stream, which a reader follows from
+	// a classic table before it through /Prev like any other section.
+	if u.r.xrefIsStream || xrefOffset > classicXrefMaxOffset {
 		return u.writeXrefStream(ow, nums, offsets, xrefOffset, size, rootRef, infoRef, idArr)
 	}
 

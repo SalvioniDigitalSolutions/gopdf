@@ -75,8 +75,19 @@ type ScanConvertOptions struct {
 	BackgroundQuality int
 
 	// Language is the BCP-47 language tag written to catalog /Lang when
-	// tagging is enabled (default: "en").
+	// tagging is enabled. Empty or "auto" (the default) uses the language
+	// of the text read: the dominant script, or for Latin script English,
+	// German, French, Spanish, Italian, Portuguese or Dutch by their
+	// common words; "en" when the text does not tell.
 	Language string
+
+	// languageAuto records that Language was empty or "auto" before
+	// normalization.
+	languageAuto bool
+
+	// typefaces is the conversion's set of typeface candidates, nil when
+	// fonts are not embedded.
+	typefaces *typefaceSet
 
 	// FontResolver optionally overrides SystemFonts() for resolving local
 	// TrueType/OpenType font bytes when embedding fonts.
@@ -316,7 +327,7 @@ func DefaultScanConvertOptions(ocr OCREngine) ScanConvertOptions {
 		OCR:           ocr,
 		DPI:           300,
 		MinConfidence: 0.25,
-		Language:      "en",
+		Language:      "auto",
 	}
 }
 
@@ -346,6 +357,7 @@ func (o ScanConvertOptions) normalized() ScanConvertOptions {
 	}
 	if out.Language == "" || strings.EqualFold(strings.TrimSpace(out.Language), "auto") {
 		out.Language = "en"
+		out.languageAuto = true
 	}
 	if out.Workers <= 0 {
 		out.Workers = runtime.NumCPU()
@@ -433,6 +445,9 @@ type PageConvertReport struct {
 
 // ScanConvertReport summarizes a full document conversion.
 type ScanConvertReport struct {
+	// Language is the document language written to catalog /Lang: the
+	// Language option, or the one detected when it is "auto".
+	Language               string              `json:"language,omitempty"`
 	TotalPages             int                 `json:"total_pages"`
 	ScannedPages           int                 `json:"scanned_pages"`
 	DigitalPages           int                 `json:"digital_pages"`
@@ -616,6 +631,9 @@ func convertScannedPDFContextWithCheckpointer(ctx context.Context, r *Reader, op
 	doc.SetInfo(srcInfo)
 
 	fm := newScanFontManager(doc, !opts.NoEmbedFonts, opts.FontResolver)
+	if !opts.NoEmbedFonts {
+		opts.typefaces = newTypefaceSet(fm.resolver)
+	}
 
 	type pageWork struct {
 		srcPage             int
@@ -1033,6 +1051,14 @@ func assembleConvertedDocument(
 	srcSigs []string,
 	opts ScanConvertOptions,
 ) (*ScanConvertReport, error) {
+	if opts.languageAuto {
+		if lg := detectDocumentLanguage(results); lg != "" {
+			opts.Language = lg
+			if doc.docLang != "" {
+				doc.docLang = lg
+			}
+		}
+	}
 	// Detect near-duplicate pages via 64-bit perceptual dHash across non-blank
 	// scanned pages, and optionally drop blank / duplicate pages before assembly.
 	hashes := make([]uint64, len(results))
@@ -1111,6 +1137,7 @@ func assembleConvertedDocument(
 	}
 
 	report := &ScanConvertReport{
+		Language:              opts.Language,
 		TotalPages:            nOut,
 		BlankPagesDropped:     blankDropped,
 		DuplicatePagesFound:   dupFound,
@@ -1756,7 +1783,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 	}
 
 	if opts.StreamMedia && opts.RedactPII != nil {
-		redPath, nMarks, cleanup, rerr := applyPIIRedactionStreamedWithAreas(doc, *opts.RedactPII, searchableRedactAreas, opts.SpoolTempDir)
+		redPath, nMarks, cleanup, rerr := applyPIIRedactionStreamedWithAreas(ctx, doc, *opts.RedactPII, searchableRedactAreas, opts.SpoolTempDir)
 		if rerr != nil {
 			return nil, report, fmt.Errorf("gopdf: redacting PII: %w", rerr)
 		}
@@ -1766,7 +1793,10 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 			return nil, report, fmt.Errorf("gopdf: reading redacted spool file: %w", err)
 		}
 		report.PIIRedactions = nMarks
-		scrubbed, _ := scrubScanConvertReportPII(report, *opts.RedactPII)
+		scrubbed, _, serr := scrubScanConvertReportPIIContext(ctx, report, *opts.RedactPII)
+		if serr != nil {
+			return nil, report, serr
+		}
 		if scrubbed != nil {
 			*report = *scrubbed
 		}
@@ -1781,18 +1811,24 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		}
 	} else {
 		var buf bytes.Buffer
-		if _, err := doc.WriteTo(&buf); err != nil {
+		if _, err := doc.WriteToContext(ctx, &buf); err != nil {
+			if ctx.Err() != nil {
+				return nil, report, ctx.Err()
+			}
 			return nil, nil, fmt.Errorf("gopdf: serializing editable PDF: %w", err)
 		}
 		out = buf.Bytes()
 		if opts.RedactPII != nil {
-			redacted, nMarks, rerr := applyPIIRedactionToPDFBytesWithAreas(out, *opts.RedactPII, searchableRedactAreas)
+			redacted, nMarks, rerr := applyPIIRedactionToPDFBytesContext(ctx, out, *opts.RedactPII, searchableRedactAreas)
 			if rerr != nil {
 				return nil, report, fmt.Errorf("gopdf: redacting PII: %w", rerr)
 			}
 			out = redacted
 			report.PIIRedactions = nMarks
-			scrubbed, _ := scrubScanConvertReportPII(report, *opts.RedactPII)
+			scrubbed, _, serr := scrubScanConvertReportPIIContext(ctx, report, *opts.RedactPII)
+			if serr != nil {
+				return nil, report, serr
+			}
 			if scrubbed != nil {
 				*report = *scrubbed
 			}
@@ -1815,7 +1851,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		return nil, report, err
 	}
 	if opts.PseudonymizePII != nil {
-		pseudoBytes, tokMap, nPseudo, perr := applyPIIPseudonymizationToPDFBytes(out, *opts.PseudonymizePII)
+		pseudoBytes, tokMap, nPseudo, perr := applyPIIPseudonymizationToPDFBytesContext(ctx, out, *opts.PseudonymizePII)
 		if perr != nil {
 			return nil, report, fmt.Errorf("gopdf: pseudonymizing PII: %w", perr)
 		}
@@ -1852,7 +1888,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		if opts.OutputEncryption != nil {
 			report.Warnings = append(report.Warnings, "linearization skipped because output encryption is enabled")
 		} else {
-			linBytes, lerr := LinearizePDF(out)
+			linBytes, lerr := linearizePDFContext(ctx, out)
 			if lerr != nil {
 				if !opts.BestEffort {
 					return nil, report, fmt.Errorf("gopdf: linearizing PDF: %w", lerr)
@@ -1869,7 +1905,7 @@ func finalizeConvertedPDFBytes(ctx context.Context, doc *Document, report *ScanC
 		return nil, report, err
 	}
 	if !opts.NoVerify {
-		if err := verifyConvertedPDF(out, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
+		if err := verifyConvertedPDF(ctx, out, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
 			return out, report, err
 		}
 	}
@@ -1961,7 +1997,7 @@ func finalizeConvertedPDFToFile(ctx context.Context, doc *Document, outPath stri
 			if err != nil {
 				return report, fmt.Errorf("gopdf: verification read-back failed: %w", err)
 			}
-			if err := verifyConvertedReader(r2, report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
+			if err := verifyConvertedReader(r2.withContext(ctx), report, opts.PDFA, opts.PDFUA, opts.BestEffort); err != nil {
 				return report, err
 			}
 		}
@@ -2185,15 +2221,18 @@ func replacePseudonymsInReport(rep *ScanConvertReport, tokMap map[string]string)
 // verifyConvertedPDF reads back the generated PDF bytes with gopdf.NewReader
 // to guarantee 0 parse errors, exact page count, extractable text, live
 // editable Flow counts, and optional PDF/A & PDF/UA conformance checks.
-func verifyConvertedPDF(pdfBytes []byte, report *ScanConvertReport, pdfa PDFAConformance, pdfua bool, bestEffort bool) error {
+func verifyConvertedPDF(ctx context.Context, pdfBytes []byte, report *ScanConvertReport, pdfa PDFAConformance, pdfua bool, bestEffort bool) error {
 	r2, err := NewReader(pdfBytes)
 	if err != nil {
 		return fmt.Errorf("gopdf: verification read-back failed: %w", err)
 	}
-	return verifyConvertedReader(r2, report, pdfa, pdfua, bestEffort)
+	return verifyConvertedReader(r2.withContext(ctx), report, pdfa, pdfua, bestEffort)
 }
 
 func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConformance, pdfua bool, bestEffort bool) error {
+	if err := r2.ctxErr(); err != nil {
+		return err
+	}
 	if r2.NumPages() != report.TotalPages {
 		return fmt.Errorf("gopdf: verification page count mismatch: got %d, want %d",
 			r2.NumPages(), report.TotalPages)
@@ -2213,6 +2252,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 		}
 	}
 	if pdfa != "" {
+		if err := r2.ctxErr(); err != nil {
+			return err
+		}
 		issues := r2.CheckPDFA(pdfa)
 		if len(issues) == 0 {
 			report.PDFAVerified = true
@@ -2232,6 +2274,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 	if pdfua {
 		// Both of gopdf's checkers: the package-level one checks the
 		// document, the method the structure tree (TH /Scope and the like).
+		if err := r2.ctxErr(); err != nil {
+			return err
+		}
 		issues := append(CheckPDFUA(r2), r2.CheckPDFUA()...)
 		if len(issues) == 0 {
 			report.PDFUAVerified = true
@@ -2249,6 +2294,9 @@ func verifyConvertedReader(r2 *Reader, report *ScanConvertReport, pdfa PDFAConfo
 		}
 	}
 	if report.PDFUA2 {
+		if err := r2.ctxErr(); err != nil {
+			return err
+		}
 		issues := r2.CheckPDFUA2()
 		if len(issues) == 0 {
 			report.PDFUA2Verified = true
@@ -2529,6 +2577,10 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 	// OCR pass missed them.
 	rawWords = augmentDarkRegionOCRContext(ctx, img, effDPI, bg, opts.OCR, rawWords)
 
+	// Lines of dark text the main pass left out entirely (a large title
+	// taken for a picture) are read again on their own.
+	rawWords = recoverUnreadTextLines(ctx, img, effDPI, bg, opts.OCR, rawWords)
+
 	// Optional 2nd-pass targeted crop + 2x-3x bicubic + Sauvola re-OCR on
 	// low-confidence words to recover blurry digits, serial numbers, and footnotes.
 	if opts.ReOCRWeakWords && len(rawWords) > 0 && ctx.Err() == nil {
@@ -2562,6 +2614,7 @@ func processAcquiredPageContext(ctx context.Context, page, spreadHalf int, info 
 
 	// Analyze local ink/background colors, tight bounds, and typography.
 	analyzed := analyzeOCRWords(img, rawWords, sl, opts.MinConfidence)
+	applyPageTypefaces(opts.typefaces, img, analyzed)
 
 	// Protect detected 1D/2D barcodes & QR codes from OCR hallucinations so
 	// spurious tokens inside barcode modules never inpaint or corrupt scannable codes.
@@ -3363,7 +3416,7 @@ func augmentDarkRegionOCRContext(ctx context.Context, img *image.NRGBA, effDPI f
 		}
 
 		var subWords []OCRLayoutWord
-		if lay, err := recognizeLayoutContext(ctx, engine, invCrop); err == nil {
+		if lay, err := recognizeLayoutContext(ctx, engineForScript(engine, dominantWordScript(existing)), invCrop); err == nil {
 			subWords = lay.Words
 		}
 
@@ -3967,7 +4020,7 @@ func emitConvertedLineTagged(doc *Document, p *Page, fm *scanFontManager,
 	// BiDi reordering to the emitted PDF glyphs while keeping logical Unicode
 	// intact in /ActualText, Blocks, and programmatic exports.
 	fullLogical := linePlainText(line)
-	if shapeBiDi && len(scriptByWord) == 0 && containsStrongRTL(fullLogical) {
+	if shapeBiDi && len(scriptByWord) == 0 && needsBidiReorder(fullLogical) {
 		uniformStyle := true
 		baseStyle := line.spans[0].style
 		baseColor := line.spans[0].color
@@ -4099,6 +4152,19 @@ func emitConvertedLineTagged(doc *Document, p *Page, fm *scanFontManager,
 			tz = math.Max(50.0, math.Min(200.0, ratio))
 		} else if math.Abs(ratio-100.0) > 3.0 {
 			tz = math.Max(88.0, math.Min(112.0, ratio))
+			// A line that would still be wider than the scan's is set in
+			// a smaller size rather than left to run past its box: the
+			// size of CJK text, whose characters fill their em, came out a
+			// quarter too large, and the end of each line ran off the page,
+			// where viewers and text extraction lose it.
+			if ratio < 88.0 {
+				k := ratio / 88.0
+				for i := range segs {
+					segs[i].fontSize *= k
+					segs[i].risePt *= k
+				}
+				naturalW *= k
+			}
 		}
 	}
 

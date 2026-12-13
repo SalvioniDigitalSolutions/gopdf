@@ -1576,7 +1576,8 @@ func primaryBCP47(langs []string) string {
 	}
 	for _, l := range langs {
 		low := strings.ToLower(strings.TrimSpace(l))
-		if low == "" || low == "auto" {
+		// Script models name no language.
+		if low == "" || low == "auto" || strings.HasPrefix(low, "script/") {
 			continue
 		}
 		if code, ok := m[low]; ok {
@@ -1584,7 +1585,8 @@ func primaryBCP47(langs []string) string {
 		}
 		return l
 	}
-	return "en"
+	// No language named: the converter takes it from the text it reads.
+	return "auto"
 }
 
 func applyPresetDefaults(

@@ -34,6 +34,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/SalvioniDigitalSolutions/gopdf"
 )
@@ -52,7 +53,11 @@ type Options struct {
 	// Languages are the trained models to use, most likely first, for
 	// example {"eng"} or {"deu", "fra"}. It defaults to {"eng"}.
 	// Including "auto" enables automatic script detection and local model
-	// selection.
+	// selection: a Latin page is read with "script/Latin" when it is
+	// installed (accents included), and a Han page, or one whose script
+	// detection is unsure, is read with each candidate model, keeping the
+	// most confident reading. Script models may also be named directly,
+	// as "script/Latin".
 	Languages []string
 	// PageSegMode is tesseract's --psm. The default, 3, suits a page of
 	// mixed text; 6 treats the image as one block, 11 as scattered text.
@@ -90,6 +95,7 @@ var (
 	_ gopdf.ScriptOCREngine             = (*Engine)(nil)
 	_ gopdf.ContextScriptOCREngine      = (*Engine)(nil)
 	_ gopdf.OCRCropRecognizer           = (*Engine)(nil)
+	_ gopdf.ScriptHintOCREngine         = (*Engine)(nil)
 )
 
 // New checks that tesseract can be run and returns an engine.
@@ -253,6 +259,15 @@ func validateLanguageToken(tok string) error {
 	if tok == "" {
 		return fmt.Errorf("tesseract: invalid empty language code")
 	}
+	// Script models live in tessdata/script/ and are named by their
+	// directory: "script/Latin" reads every Latin-script language,
+	// accents included.
+	if rest, ok := strings.CutPrefix(tok, "script/"); ok {
+		if rest == "" || strings.HasPrefix(rest, "script/") {
+			return fmt.Errorf("tesseract: invalid language code %q", tok)
+		}
+		tok = rest
+	}
 	if tok[0] == '-' {
 		return fmt.Errorf("tesseract: invalid language code %q: must not start with '-'", tok)
 	}
@@ -396,13 +411,45 @@ func (e *Engine) RecognizeLayoutContext(ctx context.Context, img image.Image) (g
 	if b.Dx() <= 0 || b.Dy() <= 0 {
 		return gopdf.OCRPageLayout{}, nil
 	}
+	return e.recognizeLayoutImage(ctx, img, "")
+}
 
+// recognizeLayoutImage reads img with the configured languages; with
+// "auto" and a script, with the models for that script.
+func (e *Engine) recognizeLayoutImage(ctx context.Context, img image.Image, script string) (gopdf.OCRPageLayout, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	if img == nil {
+		return gopdf.OCRPageLayout{}, nil
+	}
+	if b := img.Bounds(); b.Dx() <= 0 || b.Dy() <= 0 {
+		return gopdf.OCRPageLayout{}, nil
+	}
 	in, cleanup, err := writeTempPNG(img)
 	if err != nil {
 		return gopdf.OCRPageLayout{}, err
 	}
 	defer cleanup()
 
+	if script != "" && e.isAutoLanguage() {
+		in = safeInputPath(in)
+		cands, info, err := e.scriptLanguages(ctx, script)
+		if err != nil {
+			return gopdf.OCRPageLayout{}, err
+		}
+		if len(cands) > 1 {
+			return e.recognizeBestOf(ctx, in, cands, info)
+		}
+		res, err := e.runLayout(ctx, in, cands[0])
+		if err != nil {
+			return gopdf.OCRPageLayout{}, err
+		}
+		return e.withOrientation(ctx, in, res, info, true)
+	}
 	return e.recognizeFile(ctx, in, e.opts.Languages, e.isAutoLanguage())
 }
 
@@ -448,6 +495,68 @@ func (e *Engine) RecognizeWithLanguagesContext(ctx context.Context, img image.Im
 	return e.recognizeFile(ctx, in, langs, hasAutoLanguage(langs))
 }
 
+// WithScript returns the engine reading images written in script (an OSD
+// script name such as "Arabic" or "Han"). With Languages "auto" its models
+// are chosen for that script as for a page OSD reported it on, without
+// running OSD: OSD gives up on a crop ("Too few characters"), and crops
+// of non-Latin pages were read with "eng". With languages named, or no
+// script, it is e. It satisfies gopdf.ScriptHintOCREngine.
+func (e *Engine) WithScript(script string) gopdf.OCREngine {
+	script = strings.TrimSpace(script)
+	if script == "" || !e.isAutoLanguage() {
+		return e
+	}
+	return &scriptEngine{e: e, script: script}
+}
+
+// scriptEngine is an Engine reading images in a known script.
+type scriptEngine struct {
+	e      *Engine
+	script string
+}
+
+var (
+	_ gopdf.OCREngine         = (*scriptEngine)(nil)
+	_ gopdf.LayoutOCREngine   = (*scriptEngine)(nil)
+	_ gopdf.ContextOCREngine  = (*scriptEngine)(nil)
+	_ gopdf.OCRCropRecognizer = (*scriptEngine)(nil)
+)
+
+func (s *scriptEngine) Recognize(img image.Image) ([]gopdf.OCRWord, error) {
+	lay, err := s.RecognizeLayoutContext(context.Background(), img)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]gopdf.OCRWord, len(lay.Words))
+	for i, w := range lay.Words {
+		out[i] = w.OCRWord
+	}
+	return out, nil
+}
+
+func (s *scriptEngine) RecognizeLayout(img image.Image) (gopdf.OCRPageLayout, error) {
+	return s.RecognizeLayoutContext(context.Background(), img)
+}
+
+func (s *scriptEngine) RecognizeLayoutContext(ctx context.Context, img image.Image) (gopdf.OCRPageLayout, error) {
+	return s.e.recognizeLayoutImage(ctx, img, s.script)
+}
+
+func (s *scriptEngine) RecognizeCropContext(ctx context.Context, img image.Image, psm int) ([]gopdf.OCRWord, error) {
+	return s.e.recognizeCrop(ctx, img, psm, s.script)
+}
+
+// scriptLanguages returns the language sets to read a page in script with,
+// as autoLanguageCandidates chooses them for an OSD report of script.
+func (e *Engine) scriptLanguages(ctx context.Context, script string) ([][]string, gopdf.OCRScriptInfo, error) {
+	info := gopdf.OCRScriptInfo{Script: script, ScriptConfidence: 100}
+	installed, err := e.installedLanguagesContext(ctx)
+	if err != nil && ctx.Err() != nil {
+		return nil, info, ctx.Err()
+	}
+	return autoLanguageCandidates(info, installed, e.opts.Languages), info, nil
+}
+
 func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, auto bool) (gopdf.OCRPageLayout, error) {
 	if err := ctx.Err(); err != nil {
 		return gopdf.OCRPageLayout{}, err
@@ -478,7 +587,11 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 		if err != nil && ctx.Err() != nil {
 			return gopdf.OCRPageLayout{}, ctx.Err()
 		}
-		effLangs = selectAutoLanguages(info, installed, langs)
+		cands := autoLanguageCandidates(info, installed, langs)
+		if len(cands) > 1 {
+			return e.recognizeBestOf(ctx, in, cands, info)
+		}
+		effLangs = cands[0]
 	} else {
 		for _, l := range langs {
 			l = strings.TrimSpace(l)
@@ -490,6 +603,65 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 			effLangs = []string{"eng"}
 		}
 	}
+	res, err := e.runLayout(ctx, in, effLangs)
+	if err != nil {
+		return gopdf.OCRPageLayout{}, err
+	}
+	return e.withOrientation(ctx, in, res, osdInfo, osdRan)
+}
+
+// recognizeBestOf reads the page with each candidate language set and keeps
+// the reading tesseract is most confident in.
+func (e *Engine) recognizeBestOf(ctx context.Context, in string, cands [][]string, osdInfo gopdf.OCRScriptInfo) (gopdf.OCRPageLayout, error) {
+	var (
+		best      gopdf.OCRPageLayout
+		bestScore = -1.0
+		lastErr   error
+	)
+	for _, langs := range cands {
+		res, err := e.runLayout(ctx, in, langs)
+		if err != nil {
+			if ctx.Err() != nil {
+				return gopdf.OCRPageLayout{}, ctx.Err()
+			}
+			lastErr = err
+			continue
+		}
+		if s := layoutReadScore(res.Words); s > bestScore {
+			best, bestScore = res, s
+		}
+	}
+	if bestScore < 0 {
+		return gopdf.OCRPageLayout{}, lastErr
+	}
+	return e.withOrientation(ctx, in, best, osdInfo, true)
+}
+
+// layoutReadScore is the mean word confidence weighted by each word's
+// letters and digits. The model that matches the page's language reads it
+// with high confidence (Chinese read as Chinese 0.85-0.93, as Japanese
+// 0.36-0.57; Japanese read as Japanese 0.92-0.93, as Chinese 0.11-0.34), and a model of the
+// wrong script turns characters into a few low-confidence fragments.
+func layoutReadScore(words []gopdf.OCRLayoutWord) float64 {
+	var sum, n float64
+	for _, w := range words {
+		k := 0
+		for _, r := range w.Text {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				k++
+			}
+		}
+		sum += w.Confidence * float64(k)
+		n += float64(k)
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / n
+}
+
+// runLayout runs tesseract once with effLangs and parses its word layout.
+func (e *Engine) runLayout(ctx context.Context, in string, effLangs []string) (gopdf.OCRPageLayout, error) {
 	if err := validateLanguages(effLangs); err != nil {
 		return gopdf.OCRPageLayout{}, err
 	}
@@ -530,10 +702,15 @@ func (e *Engine) recognizeFile(ctx context.Context, in string, langs []string, a
 	if err != nil {
 		return gopdf.OCRPageLayout{}, err
 	}
-	res := gopdf.OCRPageLayout{
+	return gopdf.OCRPageLayout{
 		Words: words,
 		DPI:   float64(e.imageDPI(ctx)),
-	}
+	}, nil
+}
+
+// withOrientation adds the page rotation to res when the engine detects
+// orientation, reusing the OSD answer the auto-language pass already has.
+func (e *Engine) withOrientation(ctx context.Context, in string, res gopdf.OCRPageLayout, osdInfo gopdf.OCRScriptInfo, osdRan bool) (gopdf.OCRPageLayout, error) {
 	if e.opts.DetectOrientation {
 		if osdRan {
 			res.RotationDeg = osdInfo.RotationDeg
@@ -722,6 +899,13 @@ func (e *Engine) RecognizeCrop(ctx context.Context, img image.Image, psm int) ([
 // honoring caller context cancellation and deadlines. It satisfies
 // gopdf.OCRCropRecognizer.
 func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm int) ([]gopdf.OCRWord, error) {
+	return e.recognizeCrop(ctx, img, psm, "")
+}
+
+// recognizeCrop reads a crop with the configured languages; with "auto"
+// and a script, with the first language set chosen for that script, and
+// otherwise with "eng".
+func (e *Engine) recognizeCrop(ctx context.Context, img image.Image, psm int, script string) ([]gopdf.OCRWord, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -756,6 +940,13 @@ func (e *Engine) RecognizeCropContext(ctx context.Context, img image.Image, psm 
 		if l != "" && !isAutoToken(l) {
 			effLangs = append(effLangs, l)
 		}
+	}
+	if len(effLangs) == 0 && script != "" && e.isAutoLanguage() {
+		cands, _, err := e.scriptLanguages(ctx, script)
+		if err != nil {
+			return nil, err
+		}
+		effLangs = cands[0]
 	}
 	if len(effLangs) == 0 {
 		effLangs = []string{"eng"}
@@ -965,6 +1156,14 @@ func selectAutoLanguages(info gopdf.OCRScriptInfo, installed, fallback []string)
 		}
 	}
 
+	// A Latin page with no language given is read with the Latin script
+	// model when it is installed: "eng" alone drops umlauts and accents
+	// (German and French lost 3-6% of their characters), and the script
+	// model reads English as well as "eng" does.
+	if scriptKey == "latin" && len(cleanFallback) == 0 && hasInstalledList && isAvail(latinScriptModel) {
+		return []string{latinScriptModel}
+	}
+
 	if len(cleanFallback) > 0 {
 		var availFB []string
 		for _, l := range cleanFallback {
@@ -987,6 +1186,76 @@ func selectAutoLanguages(info gopdf.OCRScriptInfo, installed, fallback []string)
 		}
 	}
 	return []string{"eng"}
+}
+
+// latinScriptModel is tesseract's model for every Latin-script language.
+const latinScriptModel = "script/Latin"
+
+// hanScriptModels are the models tried on a page OSD reports as Han, in
+// order of preference on a tie. OSD reports Japanese text as Han too, with
+// low confidence (0.3-0.8 on clean scans), so the script alone cannot tell
+// the languages apart.
+var hanScriptModels = []string{"chi_sim", "jpn", "chi_tra"}
+
+// autoLanguageCandidates returns the language sets to read a page with when
+// the language is "auto": one set when the detected script decides it, or
+// several, to be compared by how confidently each reads the page, when it
+// does not.
+func autoLanguageCandidates(info gopdf.OCRScriptInfo, installed, fallback []string) [][]string {
+	base := selectAutoLanguages(info, installed, fallback)
+	installedSet := make(map[string]bool, len(installed))
+	for _, l := range installed {
+		installedSet[strings.TrimSpace(l)] = true
+	}
+	avail := func(code string) bool { return len(installedSet) == 0 || installedSet[code] }
+	explicit := false
+	for _, l := range fallback {
+		if l = strings.TrimSpace(l); l != "" && !isAutoToken(l) {
+			explicit = true
+		}
+	}
+	withEng := func(m string) []string {
+		if m != "eng" && avail("eng") {
+			return []string{m, "eng"}
+		}
+		return []string{m}
+	}
+	script := strings.ToLower(strings.TrimSpace(info.Script))
+	var cands [][]string
+	add := func(set []string) {
+		for _, c := range cands {
+			if strings.Join(c, "+") == strings.Join(set, "+") {
+				return
+			}
+		}
+		cands = append(cands, set)
+	}
+	switch {
+	case explicit:
+		// The caller named the languages: they are used as given.
+	case script == "han" || script == "hans" || script == "hant" || script == "chinese" || script == "japanese":
+		for _, m := range hanScriptModels {
+			if avail(m) {
+				add(withEng(m))
+			}
+		}
+	case script != "" && script != "latin" && info.ScriptConfidence < 1.5:
+		// An unsure non-Latin script: read it both as that script and as
+		// the default, and keep the better reading.
+		for _, m := range scriptPreferredLangs[script] {
+			if avail(m) {
+				add(withEng(m))
+				break
+			}
+		}
+		if len(cands) > 0 {
+			add(base)
+		}
+	}
+	if len(cands) == 0 {
+		return [][]string{base}
+	}
+	return cands
 }
 
 // parseTSV reads tesseract's tab-separated word list into plain OCRWord slices.

@@ -15,6 +15,9 @@ type fontStyleKey struct {
 	mono   bool
 	bold   bool
 	italic bool
+	// face is the typeface family the page's scan matched for this
+	// style's class (sans-serif or serif), "" for the default.
+	face string
 }
 
 // analyzedWord pairs an OCR word with visual measurements extracted directly

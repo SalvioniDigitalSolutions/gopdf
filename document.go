@@ -19,6 +19,7 @@ package gopdf
 import (
 	"bufio"
 	"compress/zlib"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -196,7 +197,10 @@ type Document struct {
 	// by the scan converter. It is written only when no StructTag tree was
 	// authored through EnableTagging (see Document.useDocStructElems).
 	// docLang is the catalog /Lang used when lang is unset.
-	docLang     string
+	docLang string
+	// writeCtx, set for one WriteToContext call, stops serialization at
+	// the next object once it is cancelled.
+	writeCtx    context.Context
 	structElems []docStructElem
 
 	// mediaSpool stores encoded image streams on disk when EnableMediaSpool
@@ -517,13 +521,48 @@ func (d *Document) Close() error {
 // Close after Save (and any additional WriteTo calls) to delete the temporary
 // spool file.
 func (d *Document) Save(path string) error {
+	return d.saveContext(context.Background(), path)
+}
+
+// saveContext is Save stopping once ctx is cancelled.
+func (d *Document) saveContext(ctx context.Context, path string) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	if _, err := d.WriteTo(f); err != nil {
+	if _, err := d.WriteToContext(ctx, f); err != nil {
 		f.Close()
 		return err
 	}
 	return f.Close()
+}
+
+// WriteToContext is WriteTo stopping once ctx is cancelled: it returns
+// ctx.Err() at the next object written, so cancelling a large document
+// does not wait for the whole file to be serialized and compressed.
+func (d *Document) WriteToContext(ctx context.Context, w io.Writer) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	prev := d.writeCtx
+	d.writeCtx = ctx
+	defer func() { d.writeCtx = prev }()
+	return d.WriteTo(w)
+}
+
+// writeCanceled carries a cancellation out of the serializer, which has
+// no error path at each object.
+type writeCanceled struct{ err error }
+
+// checkWriteCtx stops serialization when the WriteToContext context is
+// cancelled; WriteTo turns the panic back into the error.
+func (d *Document) checkWriteCtx() {
+	if d.writeCtx != nil {
+		if err := d.writeCtx.Err(); err != nil {
+			panic(writeCanceled{err})
+		}
+	}
 }

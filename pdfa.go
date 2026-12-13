@@ -239,17 +239,28 @@ func (d *Document) checkRawResourcesFontsEmbedded(resObj any, seenRaw map[int]bo
 				}
 				seenRaw[int(rr)] = true
 			}
-			fd, ok := d.resolveRaw(entry).(Dict)
+			val := d.resolveRaw(entry)
+			fd, ok := val.(Dict)
 			if !ok {
+				// A reference to nothing is an absent entry; anything else
+				// is a damaged font object, which no reader can draw with.
+				if val != nil {
+					return fmt.Errorf("gopdf: a PDF/A-%s document must embed every font, "+
+						"and imported font /%s is not a font dictionary", d.pdfa, name)
+				}
 				continue
 			}
+			base := string(name)
+			if bf, ok := d.resolveRaw(fd["BaseFont"]).(Name); ok && bf != "" {
+				base = string(bf)
+			}
 			if !d.rawFontIsEmbedded(fd) {
-				base := string(name)
-				if bf, ok := d.resolveRaw(fd["BaseFont"]).(Name); ok && bf != "" {
-					base = string(bf)
-				}
 				return fmt.Errorf("gopdf: a PDF/A-%s document must embed every font, "+
 					"and imported font /%s (%s) is not embedded", d.pdfa, name, base)
+			}
+			if p := d.rawFontProgramProblem(fontDescriptorOf(d.resolveRaw, fd)); p != "" {
+				return fmt.Errorf("gopdf: a PDF/A-%s document must embed valid font programs, "+
+					"and imported font /%s (%s) is damaged: %s", d.pdfa, name, base, p)
 			}
 		}
 	}
@@ -807,8 +818,16 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 		for _, sc := range scopes {
 			fonts, _ := r.resolve(sc.res["Font"]).(Dict)
 			for name, v := range fonts {
-				d, ok := r.resolve(v).(Dict)
+				val := r.resolve(v)
+				d, ok := val.(Dict)
 				if !ok {
+					// A reference to nothing is an absent entry; anything
+					// else is a damaged font object.
+					if key := fmt.Sprint(page, sc.where, name); val != nil && !seen[key] {
+						seen[key] = true
+						add(page, "every font must be embedded",
+							fmt.Sprintf("/%s is not a font dictionary%s", name, sc.suffix()))
+					}
 					continue
 				}
 				base := baseFontName(r, d)
@@ -820,6 +839,9 @@ func (r *Reader) CheckPDFA(level PDFAConformance) []PDFAIssue {
 				if !fontIsEmbedded(r, d) {
 					add(page, "every font must be embedded",
 						fmt.Sprintf("/%s is %s, which the file does not carry%s", name, base, sc.suffix()))
+				} else if p := readerFontProgramProblem(r, fontDescriptorOf(r.resolve, d)); p != "" {
+					add(page, "embedded font programs must be valid",
+						fmt.Sprintf("/%s (%s): %s%s", name, base, p, sc.suffix()))
 				} else {
 					// ISO 19005-1 §6.3.5-6.3.6 / 19005-2 §6.2.11.4-5: check embedded glyph
 					// widths against /W or /Widths, /CIDToGIDMap, and /CIDSet completeness.

@@ -74,8 +74,18 @@ func (d *Document) useDocStructElems() bool {
 }
 
 // WriteTo serializes the document as a complete PDF file.
-func (d *Document) WriteTo(w io.Writer) (int64, error) {
+func (d *Document) WriteTo(w io.Writer) (n int64, err error) {
 	// WriteTo serializes the document as a complete PDF file.
+	defer func() {
+		if rec := recover(); rec != nil {
+			wc, ok := rec.(writeCanceled)
+			if !ok {
+				panic(rec)
+			}
+			n, err = 0, wc.err
+		}
+	}()
+	d.checkWriteCtx()
 	if d.Linearize {
 		return d.writeLinearized(w)
 	}
@@ -490,6 +500,7 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 	var capture bytes.Buffer
 
 	beginObj := func(num int) {
+		d.checkWriteCtx()
 		ow.obj = num
 		if useObjStm {
 			capture.Reset()
@@ -1649,26 +1660,44 @@ func (d *Document) WriteTo(w io.Writer) (int64, error) {
 		return ow.n, ow.err
 	}
 
-	xrefOffset := ow.n
-	ow.printf("xref\n0 %d\n", totalObjs+1)
-	ow.str("0000000000 65535 f \n")
-	for num := 1; num <= totalObjs; num++ {
-		ow.printf("%010d 00000 n \n", offsets[num])
-	}
-	ow.printf("trailer\n<< /Size %d /Root %d 0 R",
-		totalObjs+1, catalogNum)
-	if infoNum != 0 {
-		ow.printf(" /Info %d 0 R", infoNum)
-	}
-	// The file identifier is not encrypted, even in a protected document.
-	ow.printf(" /ID [<%X> <%X>]", docID, docID)
-	if crypt != nil {
-		ow.printf(" /Encrypt %d 0 R", encryptNum)
-		if crypt.macAlg != MACNone {
-			ow.str(formatAuthCodePlaceholder())
+	trailer := func(ow *offsetWriter) {
+		ow.printf(" /Root %d 0 R", catalogNum)
+		if infoNum != 0 {
+			ow.printf(" /Info %d 0 R", infoNum)
+		}
+		// The file identifier is not encrypted, even in a protected document.
+		ow.printf(" /ID [<%X> <%X>]", docID, docID)
+		if crypt != nil {
+			ow.printf(" /Encrypt %d 0 R", encryptNum)
+			if crypt.macAlg != MACNone {
+				ow.str(formatAuthCodePlaceholder())
+			}
 		}
 	}
-	ow.printf(" >>\nstartxref\n%d\n%%%%EOF\n", xrefOffset)
+	if ow.n > classicXrefMaxOffset {
+		// Objects lie past what a classic table can address.
+		if d.pdfa == PDFA1a || d.pdfa == PDFA1b {
+			return ow.n, fmt.Errorf("gopdf: a PDF/A-1 file cannot be larger than %d bytes: "+
+				"a classic cross-reference table cannot address it and PDF/A-1 forbids cross-reference streams", int64(classicXrefMaxOffset))
+		}
+		nums := make([]int, totalObjs)
+		for i := range nums {
+			nums[i] = i + 1
+		}
+		if err := writeXrefStream(ow, totalObjs+1, nums, func(n int) int64 { return offsets[n] }, totalObjs+2, trailer); err != nil {
+			return ow.n, err
+		}
+	} else {
+		xrefOffset := ow.n
+		ow.printf("xref\n0 %d\n", totalObjs+1)
+		ow.str("0000000000 65535 f \n")
+		for num := 1; num <= totalObjs; num++ {
+			ow.printf("%010d 00000 n \n", offsets[num])
+		}
+		ow.printf("trailer\n<< /Size %d", totalObjs+1)
+		trailer(ow)
+		ow.printf(" >>\nstartxref\n%d\n%%%%EOF\n", xrefOffset)
+	}
 	if ow.err != nil {
 		return ow.n, ow.err
 	}
@@ -1828,7 +1857,17 @@ func (d *Document) writeEmbeddedFont(ow *offsetWriter, f *Font, refs fontRefs, u
 		// CIDToGIDMap applies only to TrueType-outlined CID fonts.
 		ow.str(" /CIDToGIDMap /Identity")
 	}
-	if len(gids) > 0 {
+	// A character the font has no glyph for is drawn with glyph 0, which
+	// is in every subset but in no usage map. Without a /W entry it took
+	// the /DW of 1000 while the text was measured, and laid out, at its
+	// own advance (1536 of 2048 in Arial): a line of Chinese set in a
+	// font without Chinese ran a third past its box, off the page.
+	wGIDs := gids
+	if len(gids) == 0 || gids[0] != 0 {
+		wGIDs = append([]uint16{0}, gids...)
+	}
+	if len(wGIDs) > 0 {
+		gids := wGIDs
 		// Group consecutive glyph IDs into single /W entries.
 		ow.str(" /W [")
 		for i := 0; i < len(gids); {
@@ -2139,41 +2178,80 @@ end
 	return []byte(b.String())
 }
 
-// writePackedTail emits the object stream holding the document's
+// Bounds on one object stream. A reader decodes a whole object stream to
+// reach any object in it, and gopdf's reader refuses a stream that
+// decodes past 64 MiB or lists more than 2^19 objects: a document with
+// enough objects packed in a single stream could not be read back.
+const (
+	objStmMaxObjects = 10000
+	objStmMaxBytes   = 8 << 20
+)
+
+// writePackedTail emits the object streams holding the document's
 // dictionaries, then the cross-reference stream that indexes everything.
+// The first object stream is objStmNum; when the objects need more than
+// one, the others take the numbers after totalObjs.
 func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	packed map[int]int, packedNums []int, packedBodies [][]byte,
 	objStmNum, xrefStmNum, totalObjs, catalogNum, infoNum, encryptNum int, docID []byte, withMAC bool) error {
 
-	// The object stream is a header of number/offset pairs followed by
-	// the objects themselves.
-	var header, body bytes.Buffer
-	for i, num := range packedNums {
-		fmt.Fprintf(&header, "%d %d ", num, body.Len())
-		body.Write(packedBodies[i])
-		body.WriteByte('\n')
+	type location struct{ stm, idx int }
+	where := make(map[int]location, len(packedNums))
+	var extraNums []int
+	extraOffsets := map[int]int64{}
+	maxIdx := 0
+	for start := 0; start < len(packedNums) || start == 0; {
+		end, size := start, 0
+		for end < len(packedNums) && end-start < objStmMaxObjects &&
+			(end == start || size+len(packedBodies[end])+1 <= objStmMaxBytes) {
+			size += len(packedBodies[end]) + 1
+			end++
+		}
+		stmNum := objStmNum
+		if start > 0 {
+			stmNum = totalObjs + 1 + len(extraNums)
+			extraNums = append(extraNums, stmNum)
+		}
+		// An object stream is a header of number/offset pairs followed
+		// by the objects themselves.
+		var header, body bytes.Buffer
+		for i := start; i < end; i++ {
+			num := packedNums[i]
+			fmt.Fprintf(&header, "%d %d ", num, body.Len())
+			body.Write(packedBodies[i])
+			body.WriteByte('\n')
+			where[num] = location{stmNum, i - start}
+			maxIdx = max(maxIdx, i-start)
+		}
+		payload := append(header.Bytes(), body.Bytes()...)
+		if stmNum == objStmNum {
+			offsets[stmNum] = ow.n
+		} else {
+			extraOffsets[stmNum] = ow.n
+		}
+		ow.obj = stmNum
+		ow.printf("%d 0 obj\n", stmNum)
+		extra := fmt.Sprintf("/Type /ObjStm /N %d /First %d ", end-start, header.Len())
+		if err := ow.writeStream(extra, payload, d.Compress); err != nil {
+			return err
+		}
+		ow.str("endobj\n")
+		if end == start {
+			break
+		}
+		start = end
 	}
-	payload := append(header.Bytes(), body.Bytes()...)
-
-	offsets[objStmNum] = ow.n
-	ow.obj = objStmNum
-	ow.printf("%d 0 obj\n", objStmNum)
-	extra := fmt.Sprintf("/Type /ObjStm /N %d /First %d ", len(packedNums), header.Len())
-	if err := ow.writeStream(extra, payload, d.Compress); err != nil {
-		return err
-	}
-	ow.str("endobj\n")
+	lastNum := totalObjs + len(extraNums)
 
 	// The cross-reference stream indexes every object: those in the file
-	// body by offset, those in the object stream by their index in it.
+	// body by offset, those in an object stream by their index in it.
 	xrefOffset := ow.n
 	// Field 2 holds byte offsets, which outgrow four bytes in a file past
-	// 4 GiB. Field 3 of a packed entry is the object's index in the stream,
-	// which outgrows two bytes once more than 65536 objects are packed; it
-	// grows a byte at a time so the index never wraps.
+	// 4 GiB. Field 3 of a packed entry is the object's index in its
+	// stream; it grows a byte at a time so the index never wraps.
 	maxF2 := xrefOffset
-	if int64(objStmNum) > maxF2 {
-		maxF2 = int64(objStmNum)
+	if int64(lastNum) > maxF2 {
+		maxF2 = int64(lastNum)
 	}
 	for num := 1; num <= totalObjs; num++ {
 		if offsets[num] > maxF2 {
@@ -2185,7 +2263,7 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 		w2 = 8
 	}
 	w3 := 2
-	for n := len(packedNums) - 1; n > 0xFFFF; n >>= 8 {
+	for n := maxIdx; n > 0xFFFF; n >>= 8 {
 		w3++
 	}
 	var table bytes.Buffer
@@ -2200,13 +2278,15 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 		writeBE(uint64(f3), w3)
 	}
 	put(0, 0, 0xFFFF) // the free head of the chain
-	for num := 1; num <= totalObjs; num++ {
-		idx, isPacked := packed[num]
+	for num := 1; num <= lastNum; num++ {
+		loc, isPacked := where[num]
 		switch {
 		case num == xrefStmNum:
 			put(1, xrefOffset, 0)
 		case isPacked:
-			put(2, int64(objStmNum), int64(idx))
+			put(2, int64(loc.stm), int64(loc.idx))
+		case num > totalObjs:
+			put(1, extraOffsets[num], 0)
 		default:
 			put(1, offsets[num], 0)
 		}
@@ -2219,7 +2299,7 @@ func (d *Document) writePackedTail(ow *offsetWriter, offsets []int64,
 	}
 	ow.obj = xrefStmNum
 	ow.printf("%d 0 obj\n<< /Type /XRef /Size %d /W [1 %d %d] /Root %d 0 R",
-		xrefStmNum, totalObjs+1, w2, w3, catalogNum)
+		xrefStmNum, lastNum+1, w2, w3, catalogNum)
 	if infoNum != 0 {
 		ow.printf(" /Info %d 0 R", infoNum)
 	}
